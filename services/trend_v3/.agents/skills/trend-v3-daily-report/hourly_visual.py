@@ -16,6 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import sleep
 from types import SimpleNamespace
+from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
 from collection import (
@@ -979,6 +980,9 @@ def board_observation(state, args, board, observed):
         boards = eligible_observations(boards, end - timedelta(days=1), end, observed)
         retained, _ = project_visual_board(boards, args.day)
         for row in (retained or {}).get("rows", ()):
+            if is_btc_class(row["name"], row.get("market")):
+                histories[row["name"]] = list(crypto_board_history(boards))
+                continue
             if since := row.get("direction_since"):
                 histories[row["name"]] = [[
                     since, since, True, verified_parent_direction(row),
@@ -1219,6 +1223,7 @@ def board_observation(state, args, board, observed):
             ):
                 del tracker[name]
     candidates, classes, class_decisions = {}, [], []
+    crypto_progress = {}
     for row in rows:
         name = row["name"]
         row_date = valid_date(row.get("row_date"))
@@ -1231,8 +1236,10 @@ def board_observation(state, args, board, observed):
             key = ["class", retained_version]
         if key[0] == "class" and settled_indicator(row):
             state["class_versions"][name] = key[1]
+        btc_class = is_btc_class(name, row.get("market"))
         candidate = None if name in stale_observed_classes else drilldown_candidate(
-            state, row, updated, key, row_date, require_temperature=require_temperature,
+            state, row, updated, key, row_date,
+            require_temperature=require_temperature,
         )
         previous_row = prior_rows.get(name)
         if (
@@ -1295,6 +1302,14 @@ def board_observation(state, args, board, observed):
         same_selection = (
             prior_selection.get("version"), prior_selection.get("row_date"),
         ) == (key, row_date)
+        if btc_class and candidate is not None:
+            crypto_progress, _ = crypto_live_progress(
+                args, candidate, observed,
+                continuous_since=crypto_continuity_start(histories.get(name, ())),
+            )
+            if crypto_progress["complete"] and reason is None:
+                candidates.pop(name, None)
+                candidate, reason = None, "already_completed"
         class_decisions.append(class_drilldown_decision(
             state, board, row, args.day, updated, observed, key=key, update=update,
             require_temperature=require_temperature, candidate=candidate,
@@ -1330,7 +1345,7 @@ def board_observation(state, args, board, observed):
             item["name"]: item["reason"]
             for item in class_decisions if item["drilldown"]
         },
-    }
+    } | ({"crypto_tree": crypto_progress} if crypto_progress else {})
 
 
 IDENTITY = ("market", "instrument_type", "instrument_id")
@@ -1342,6 +1357,7 @@ SERIES_COMPONENTS = "series_components"
 SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_group"})
 SUBPOOL_DIRECTORY_FIELDS = ("directory_group", "breadcrumb")
 SUBPOOL_COMPONENTS = "subpool_components"
+CRYPTO_COMPONENTS = "crypto_components"
 TARGET_SIGNAL = {"long": "温转热", "short": "凉转寒"}
 MEMBER_RISK_FLAGS = ("inverse_proxy", "leveraged")
 SUBPOOL_METADATA = (
@@ -2021,7 +2037,7 @@ def live_candidate_members(buckets, raw, parent):
 
 def drilldown_candidates(
     members, group, direction, *, subpool=None, subpool_identity=None,
-    proxy_mode="direct", delivery_path=None, publication_path=None,
+    proxy_mode="direct", delivery_path=None, publication_path=None, btc_page=False,
 ):
     candidates = []
     for member in members:
@@ -2035,15 +2051,18 @@ def drilldown_candidates(
         )
         if candidate is None:
             continue
-        if member.get("calendar_verified") is False:
+        risk_excluded = btc_page and any(
+            member.get(flag) is True for flag in MEMBER_RISK_FLAGS
+        )
+        if risk_excluded or member.get("calendar_verified") is False:
             invalidation = member.get("calendar_invalidation_reason")
             side = "short" if direction == "short" else "long"
             candidate.update(
                 channel="read_only", execution_mode="read_only",
                 action=f"observe_{side}",
                 reason=(
-                    "close_floor_not_met"
-                    if invalidation == "close_floor_not_met"
+                    "unsupported_channel_read_only" if risk_excluded
+                    else "close_floor_not_met" if invalidation == "close_floor_not_met"
                     else "unverified_market_calendar_read_only"
                 ),
             )
@@ -2540,6 +2559,460 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     return result
 
 
+def is_btc_class(name, market):
+    return name == "BTC" and cash_calendar_market(market) == "CRYPTO"
+
+
+def crypto_page_name(name):
+    return " ".join(normalize("NFKC", name).split()).casefold()
+
+
+def crypto_page_key(prefix, parts):
+    encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()
+    return prefix + hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def crypto_page_scope(candidate):
+    return [candidate["version"], candidate["row_date"],
+            candidate.get("direction_since"), candidate["direction"]]
+
+
+def crypto_continuity_start(history):
+    _, _, since = direction_epoch_state(
+        (at, page, complete, direction, ["page", page], day)
+        for at, page, complete, direction, _, day in history
+    )
+    return instant(since)
+
+
+def crypto_board_history(boards):
+    for board in boards:
+        row = next((row for row in board["rows"] if row["name"] == "BTC"), None)
+        if row is None:
+            if board["complete"] and board.get("page_indicator") in (None, "green"):
+                yield board_withdrawal_epoch(
+                    board["observed_at"], board["page_timestamp"],
+                )
+            continue
+        strength = strength_value(row.get("strength"))
+        if not (
+            board_text(row.get("source")) and settled_indicator(row)
+            and valid_date(row.get("row_date"))
+            and (strength is not None or row_disqualified_without_strength(row))
+        ):
+            continue
+        require_temperature = any("temperature" in item for item in board["rows"])
+        direction = (
+            strength_direction(strength)
+            if is_btc_class("BTC", row.get("market")) and parent_temperature_eligible(
+                strength, row, require_temperature=require_temperature,
+            )
+            else None
+        )
+        yield (
+            board["observed_at"], board["page_timestamp"], board["complete"], direction,
+            class_version_key(row, board["page_timestamp"]), row.get("row_date"),
+        )
+
+
+def crypto_candidate_from_history(history, parent):
+    _, (direction, version, row_date), since = direction_epoch_state(history)
+    if (
+        direction is None or row_date != parent.get("row_date")
+        or not same_class_version(
+            version, row_date, tuple(parent["version_key"]), row_date,
+        )
+    ):
+        return None
+    return {
+        "version": parent["version_key"], "row_date": row_date,
+        "direction_since": since, "direction": direction,
+    }
+
+
+def crypto_page_progress(
+    records, candidate, store, observed, *,
+    checkpoint=None, gap_at=None, include_committed_stops=False,
+):
+    """Follow committed page edges in order, with one checkpoint per child."""
+    binding = crypto_page_scope(candidate)
+    by_task = {}
+    for record in records:
+        if instant(record["observed_at"]) <= observed and same_checkpoint_binding(
+            record["binding"], binding,
+        ):
+            by_task[record["task_id"]] = record
+    seen_pages = set()
+    seen_names = set()
+    pending, readings, gaps = [], [], []
+    pending_at = gap_at or observed
+    root = {
+        "task_id": "root", "entered_via": {"page_id": "board", "row": "BTC"},
+        "parent_breadcrumb": ["资产组合", "大类资产"], "navigation": [],
+    }
+    todo = [root]
+    while todo:
+        step = todo.pop()
+        task_id = step["task_id"]
+        name = crypto_page_name(step["entered_via"]["row"])
+        record = by_task.get(task_id)
+        if record:
+            readings.append(record)
+            gaps.extend(record["member_gaps"])
+        if record and record["complete"]:
+            page_id = record["page_id"]
+            if page_id in seen_pages:
+                raise DailyJsonCorruptError("duplicate committed BTC page identity")
+            seen_pages.add(page_id)
+            seen_names.add(name)
+            path = [*step["navigation"], record["breadcrumb"][-1]]
+            todo.extend({
+                "task_id": crypto_page_key("t", [page_id, crypto_page_name(child)]),
+                "entered_via": {"page_id": page_id, "row": child},
+                "parent_breadcrumb": record["breadcrumb"], "navigation": path,
+            } for child in reversed(record["children"]))
+            continue
+        if name in seen_names and record is None:
+            continue
+        scope = f"BTC/{task_id}"
+        status = (
+            checkpoint[1] if checkpoint is not None and checkpoint[0] == scope
+            else store.load(scope)
+        )
+        capped = status["skipped"] and (
+            include_committed_stops or instant(status["observed_at"]) <= observed
+        )
+        if not capped:
+            pending.append(step)
+        elif include_committed_stops:
+            pending_at = max(pending_at, instant(status["observed_at"]))
+        gaps.append({
+            "scope": scope, "reason": "retry_cap" if capped else "subpools_pending",
+            "detected_at": status["observed_at"] if capped else (
+                record["observed_at"] if record else None
+            ),
+        })
+    for gap in gaps:
+        if gap["detected_at"] is None:
+            gap["detected_at"] = pending_at.isoformat()
+    return {
+        "next": pending[0] if pending else None, "complete": not gaps,
+        "gaps": list({(gap["scope"], gap["reason"]): gap for gap in gaps}.values()),
+    }, readings
+
+
+def crypto_committed_records(args):
+    if getattr(args, "unsealed_commit", False):
+        pool = load_interrupted_writer_pool(args.state.parent, args.day)
+    else:
+        pool = read_visual_pool(daily_pool_dir(args.state.parent, args.day), args.day)
+    return pool.get("crypto_page_observations", ())
+
+
+def crypto_bound_progress(
+    evidence, day, records, candidate, observed, *,
+    checkpoint=None, continuous_since=None, gap_at=None, include_committed_stops=False,
+):
+    binding = crypto_page_scope(candidate)
+    store = PageCheckpointStore(evidence, day, binding=binding)
+    progress, readings = crypto_page_progress(
+        records, candidate, store, observed, checkpoint=checkpoint, gap_at=gap_at,
+        include_committed_stops=include_committed_stops,
+    )
+    if progress["complete"] or continuous_since is None:
+        return progress, readings
+    # Reuse a finished same-day tree after a board version advance.
+    # Each incomplete tree still belongs to a single exact collection binding.
+    for record in reversed(records):
+        previous = record["binding"]
+        if (
+            record["task_id"] != "root" or not record["complete"]
+            or previous[1] != binding[1] or previous[3] != binding[3]
+            or instant(record["observed_at"]) < continuous_since
+            or same_checkpoint_binding(previous, binding)
+        ):
+            continue
+        version, row_date, since, direction = previous
+        prior = {
+            "version": version, "row_date": row_date,
+            "direction_since": since, "direction": direction,
+        }
+        prior_store = PageCheckpointStore(evidence, day, binding=previous)
+        retained, prior_readings = crypto_page_progress(
+            records, prior, prior_store, observed,
+            include_committed_stops=include_committed_stops,
+        )
+        if retained["complete"]:
+            return retained, prior_readings
+    return progress, readings
+
+
+def crypto_live_progress(
+    args, candidate, observed, records=None, *,
+    checkpoint=None, continuous_since=None, include_committed_stops=False,
+):
+    records = crypto_committed_records(args) if records is None else records
+    if getattr(args, "action", None) != "checkpoint" and not getattr(
+        args, "unsealed_commit", False,
+    ):
+        evidence = args.state.parent
+        committed = committed_operation_binding(
+            evidence.parent, evidence, args.day, "BTC",
+        )
+        binding = committed[0] if committed is not None else {}
+        operation = binding.get("operation_proof", {})
+        scope = operation.get("scope_key") or ""
+        if operation.get("action") == "checkpoint" and re.fullmatch(
+            r"BTC/(?:root|t[0-9a-f]{12})", scope,
+        ):
+            checkpoint_binding = binding["checkpoint_transition"]["binding"]
+            store = PageCheckpointStore(evidence, args.day, binding=checkpoint_binding)
+            saved = store.load(scope)
+            if not saved["skipped"] or (
+                operation["hard_stop"] and not saved["hard_stop"]
+            ):
+                raise DailyJsonCorruptError(
+                    "committed checkpoint stop has not synchronized",
+                )
+    return crypto_bound_progress(
+        args.state.parent, args.day, records, candidate, observed,
+        checkpoint=checkpoint, continuous_since=continuous_since,
+        include_committed_stops=include_committed_stops,
+    )
+
+
+def crypto_page_location(payload, step):
+    crumb = payload.get("breadcrumb")
+    if not (isinstance(crumb, list) and len(crumb) >= 3 and all(
+        safe_identity(part, None) for part in crumb
+    )):
+        return None
+    normalized = list(map(crypto_page_name, crumb))
+    entered_via = payload.get("entered_via")
+    if step is None or step["entered_via"] != entered_via:
+        return None
+    if normalized[-1] != crypto_page_name(entered_via["row"]):
+        return None
+    if step["task_id"] == "root":
+        if normalized != ["金融资产", "加密币", "btc"]:
+            return None
+    elif normalized[:2] != ["资产组合", "加密币组合"]:
+        return None
+    return crypto_page_key("p", normalized)
+
+
+def crypto_page_sections(payload):
+    sections, rows = payload.get("sections"), payload.get("members")
+    if not (
+        isinstance(sections, list) and sections and isinstance(rows, list)
+        and all(isinstance(section, dict) and safe_identity(section.get("name"), None)
+                for section in sections)
+        and all(isinstance(row, dict) and safe_identity(row.get("section"), None)
+                for row in rows)
+    ):
+        return False
+    counts = Counter(row["section"] for row in rows)
+    names = {section["name"] for section in sections}
+    return (
+        len(names) == len(sections) and counts.keys() <= names
+        and all(count_reconciled(
+            {"source": payload.get("source"), "tail_seen": section.get("tail_seen"),
+             "tail_evidence": section.get("tail_evidence")},
+            section.get("count"), counts[section["name"]], allow_zero_visible=True,
+        ) for section in sections)
+    )
+
+
+def crypto_member_details(row, candidate, page_stamp, observed, day):
+    detail_at = instant(row.get("observed_at"))
+    data_date = valid_date(row.get("data_date"))
+    if not (
+        detail_at and page_stamp <= detail_at <= observed
+        and data_date and data_date <= page_stamp.date().isoformat()
+        and board_text(row.get("detail_source"))
+    ):
+        return None
+    market = row["market"]
+    proofs = candidate.get("target_evidence")
+    targets = candidate.get("member_targets")
+    bucket, fields = resolve_member_date_status(
+        {"group": "BTC", "section_groups": True}, market, data_date,
+        candidate["row_date"], member_targets=targets, page_stamp=page_stamp,
+        calendar_proofs=proofs, report_day=day, observed=detail_at,
+        allow_unmapped_parent_match=True, has_detail_source=True,
+    )
+    if bucket != "members":
+        return None
+    target = member_target_for_market(targets or {}, market, candidate["row_date"])
+    verified = bool(close_floor_proof(proofs, market, target, day, detail_at))
+    return fields | {
+        "observed_at": detail_at.isoformat(), "calendar_verified": verified,
+    }
+
+
+def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
+    """Validate counts and rows before offering children or selecting candidates."""
+    if payload.get("strength_column") not in ("加密币内排名", "页面内排名"):
+        return None
+    if not crypto_page_sections(payload):
+        return None
+    self_row = payload.get("self_row")
+    if self_row is not None and not (
+        isinstance(self_row, dict) and safe_identity(self_row.get("name"), None)
+        and crypto_page_name(self_row["name"]) == crypto_page_name(path[-1])
+    ):
+        return None
+    children, members, gaps = [], [], []
+    navigation_names = set()
+    direction = candidate["direction"]
+    for row in payload["members"]:
+        kind, name = row.get("row_type"), row.get("name")
+        market = cash_calendar_market(row.get("market"))
+        if kind not in ("list", "group", "instrument") or not safe_identity(
+            name, market if kind == "instrument" else None,
+        ):
+            return None
+        key = crypto_page_name(name)
+        if kind != "instrument":
+            if key in navigation_names:
+                return None
+            navigation_names.add(key)
+            if key == "大类资产":
+                continue
+        raw_strength = row.get("crypto_strength")
+        if kind != "instrument" and (
+            raw_strength == "-" or (kind == "list" and raw_strength is None)
+        ):
+            children.append(name)
+            continue
+        score = strength_score(raw_strength)
+        signals = row.get("signals")
+        temperature = row.get("temperature")
+        if not (
+            score is not None and temperature in TEMPERATURES
+            and isinstance(signals, list)
+            and all(safe_identity(signal, None) for signal in signals)
+        ):
+            return None
+        in_range = strength_meets_direction(score, direction)
+        if kind != "instrument":
+            if in_range and parent_temperature_direction_ok(
+                temperature, direction, row,
+            ):
+                children.append(name)
+            continue
+        if not (
+            safe_identity(row.get("market"), None)
+            and safe_identity(row.get("instrument_type"), None)
+            and not is_subpool_type(row["instrument_type"])
+            and safe_identity(row.get("instrument_id"), market)
+            and (row.get("code") in (None, "")
+                 or safe_identity(row["code"], market))
+            and type(row.get("removed")) is bool
+            and ("withdrawn" not in row or type(row["withdrawn"]) is bool)
+            and ("currency" not in row or (
+                isinstance(row["currency"], str)
+                and re.fullmatch(r"[A-Z][A-Z0-9]{1,11}", row["currency"])
+            ))
+        ):
+            return None
+        flags = member_risk_flags(row)
+        if flags is None:
+            return None
+        members.append(select_fields(row, (
+            *IDENTITY, *FIELDS, *MEMBER_CHANNEL_FIELDS, "name", "data_date", "code",
+            "source", "detail_source", "observed_at", "removed", "withdrawn",
+            "section",
+        )) | flags | {"strength": str(score), "hit": in_range
+                      and TARGET_SIGNAL[direction] in signals})
+        if row.get("status") == CONFLICTING_IDENTITY:
+            members[-1]["status"] = CONFLICTING_IDENTITY
+    identified = [(tuple(row[field] for field in IDENTITY), row) for row in members]
+    raw_conflicts, alias_conflicts = member_identity_conflicts(identified)
+    conflicts = raw_conflicts | alias_conflicts
+    selected, retained = [], []
+    for identity, row in identified:
+        reason = None
+        if identity in conflicts:
+            reason = "conflicting_identity"
+        elif row.get("withdrawn") is True and (row["hit"] or not row.get("data_date")):
+            reason = "member_withdrawn"
+        elif row["hit"] and not row["removed"] and row.get("withdrawn") is not True:
+            details = crypto_member_details(row, candidate, page_stamp, observed, day)
+            if details is None:
+                reason = "missing_date_proof_on_signal"
+            else:
+                row.update(details)
+                selected.append(row)
+                retained.append(row)
+        if reason:
+            retained.append(row)
+            gaps.append({
+                "scope": daily_gap_scope(path, row), "reason": reason,
+                "detected_at": observed.isoformat(),
+            })
+    return children, members, retained, selected, gaps
+
+
+def crypto_page_observation(args, payload, candidate, page_stamp, observed):
+    records = crypto_committed_records(args)
+    binding = crypto_page_scope(candidate)
+    # A late observation cannot reuse a task from older committed progress.
+    latest = max((
+        instant(record["observed_at"]) for record in records
+        if same_checkpoint_binding(record["binding"], binding)
+    ), default=observed)
+
+    def reject():
+        progress, _ = crypto_live_progress(
+            args, candidate, max(latest, observed), records,
+            include_committed_stops=True,
+        )
+        return {"status": "unverified", "complete": False, "crypto_tree": progress}
+
+    if observed < latest:
+        return reject()
+    progress, readings = crypto_live_progress(args, candidate, observed, records)
+    step = progress["next"]
+    if (page_id := crypto_page_location(payload, step)) is None:
+        return reject()
+    if not board_text(payload.get("source")) or any(
+        record["complete"] and record["page_id"] == page_id for record in readings
+    ):
+        return reject()
+    checkpoint = PageCheckpointStore(args.state.parent, args.day, binding=binding)
+    stop = checkpoint.load(f"BTC/{step['task_id']}")
+    if stop["skipped"]:
+        return reject()
+    path = [*step["navigation"], payload["breadcrumb"][-1]]
+    rows = crypto_page_rows(payload, candidate, path, page_stamp, observed, args.day)
+    children, members, retained, selected, gaps = rows or ([], [], [], [], [])
+    record = {
+        **select_fields(payload, (
+            "page", "group", "source", "breadcrumb", "entered_via",
+            "sections", "strength_column", "self_row",
+        )),
+        "task_id": step["task_id"], "page_id": page_id, "path": path,
+        "binding": binding,
+        "page_timestamp": page_stamp.isoformat(), "observed_at": observed.isoformat(),
+        "complete": rows is not None and not gaps,
+        "children": children, "members": retained, "selected_members": selected,
+        "member_gaps": gaps,
+    }
+    progress, _ = crypto_live_progress(args, candidate, observed, [*records, record])
+    args.crypto_page_record = record
+    return {
+        "status": ("complete" if progress["complete"] else
+                   "subpools_pending" if record["complete"] else "partial"),
+        "complete": progress["complete"], "crypto_tree": progress,
+        "raw_members": members,
+        "drilldown_candidates": drilldown_candidates(
+            selected if record["complete"] else (), "BTC", candidate["direction"],
+            delivery_path=path, btc_page=True,
+        ),
+    }
+
+
 def members_observation(state, args, payload, observed):
     active = state.get("active", {})
     name = payload.get("group")
@@ -2551,6 +3024,12 @@ def members_observation(state, args, payload, observed):
     ):
         return {"status": "unverified", "complete": False}
     candidate = active["candidates"][name]
+    btc_class = is_btc_class(name, candidate["market"])
+    if btc_class and payload.get("page") != CRYPTO_COMPONENTS:
+        return {
+            "status": "unverified", "complete": False,
+            "required_page": CRYPTO_COMPONENTS,
+        }
     proof_version = payload.get("class_version")
     page_stamp = page_time(payload)
     scope = read_probe_scope(state, args)
@@ -2566,6 +3045,10 @@ def members_observation(state, args, payload, observed):
     ):
         return {"status": "version_unverified", "complete": False}
     page = payload.get("page")
+    if btc_class:
+        return crypto_page_observation(args, payload, candidate, page_stamp, observed)
+    if page == CRYPTO_COMPONENTS:
+        return {"status": "unverified", "complete": False}
     if page == SUBPOOL_COMPONENTS or is_subpool_directory(payload):
         return subpool_observation(
             state, scope, args, payload, candidate, page_stamp, observed,
@@ -3045,6 +3528,9 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             record["withdrawn_markets"] = sorted(withdrawn)
         if conflicting := conflicting_calendar_families(payload, args.day, observed):
             record["conflicting_calendar_families"] = sorted(conflicting)
+    elif args.action == "members" and getattr(args, "crypto_page_record", None):
+        kind = "crypto_page_observations"
+        record = args.crypto_page_record
     elif (
         args.action == "members"
         and status in {"complete", "partial", "series_pending", "subpools_pending"}
@@ -4701,13 +5187,27 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             require_temperature=require_temperature,
         )
     }
-    if any(drilldown_candidate(
-        state, row, updated, class_version_key(row, current),
-        valid_date(row.get("row_date")), require_temperature=require_temperature,
-    ) for row in baseline["rows"] if (
-        row["name"] in eligible_classes
-        and row["name"] not in scope.get("passive_rank_classes", ())
-    )):
+    passive = scope.get("passive_rank_classes", ())
+    for row in baseline["rows"]:
+        name = row["name"]
+        if name not in eligible_classes or name in passive:
+            continue
+        pending = drilldown_candidate(
+            state, row, updated, class_version_key(row, current),
+            valid_date(row.get("row_date")), require_temperature=require_temperature,
+        )
+        if pending is None:
+            continue
+        if is_btc_class(name, row.get("market")):
+            history = list(crypto_board_history(boards))
+            parent = row | {"version_key": pending["version"]}
+            if candidate := crypto_candidate_from_history(history, parent):
+                progress, _ = crypto_live_progress(
+                    args, candidate, observed, pool.get("crypto_page_observations", ()),
+                    continuous_since=crypto_continuity_start(history),
+                )
+                if progress["complete"]:
+                    continue
         return "pending_candidates"
     board = baseline
     if "applicability" in payload:
@@ -4986,6 +5486,28 @@ def export_visual_evidence(args, *, writer_pool=None, calendar=None):
         scans, board, series_scans, subpool_scans=subpool_scans, report_day=day,
         publication=calendar is not None,
     )
+    btc = any(is_btc_class(row["name"], row.get("market")) for record in boards
+              for row in record["rows"])
+    if btc:
+        current_btc = next((row for row in (board or {}).get("rows", ())
+                            if row["name"] == "BTC"), None)
+        if current_btc is None or is_btc_class("BTC", current_btc.get("market")):
+            classes.pop("BTC", None)
+            historical.pop("BTC", None)
+        def legacy_btc_scan(scan):
+            if scan["group"] != "BTC":
+                return False
+            at = instant(scan["observed_at"])
+            market = scan["market"] if "market" in scan else next((
+                market for seen, market in reversed(board_markets.get("BTC", ()))
+                if seen <= at
+            ), None)
+            return is_btc_class("BTC", market)
+
+        scans, series_scans, subpool_scans = (
+            [scan for scan in readings if not legacy_btc_scan(scan)]
+            for readings in (scans, series_scans, subpool_scans)
+        )
     result = {
         "schema_version": 1, "report_date": day, "launch": launch,
         "launched_at": launched.isoformat(), "cutoff": cutoff.isoformat(),
@@ -5028,11 +5550,17 @@ def daily_class_path(name, scan):
 
 def daily_candidate_items(projected):
     candidates, gaps = {}, list(projected.get("daily_gaps", ()))
+    risk_exclusions = {}
+    crypto_tree = projected.get("crypto_page_tree")
     for row in projected.get("drilldown_candidates", ()):
         item = select_fields(row, (
             "path", "name", "signals", "channel", "instrument_id", "market",
             "code", "instrument_type", "data_date", "direction", "action", "reason",
         ))
+        if crypto_tree:
+            item.update(select_fields(row, ("temperature", "currency", "observed_at")))
+            if not safe_identity(item["name"], None):
+                item["name"] = None
         score = strength_score(row["strength"])
         item["strength"] = int(score) if score == int(score) else float(score)
         if not item["code"] and item["instrument_type"] in ("future", "futures"):
@@ -5043,15 +5571,23 @@ def daily_candidate_items(projected):
                 "reason": "missing_candidate_code",
                 "detected_at": projected["observed_at"],
             })
-        key = item["market"], item["instrument_type"], item["instrument_id"]
+        key = (
+            candidate_member_identity(item) if crypto_tree
+            else (item["market"], item["instrument_type"], item["instrument_id"])
+        )
+        # Any verified path may exclude trading for the same BTC instrument.
+        if crypto_tree and any(row.get(flag) is True for flag in MEMBER_RISK_FLAGS):
+            risk_exclusions[key] = select_fields(item, ("channel", "action", "reason"))
         candidates.setdefault(key, {})[tuple(item["path"])] = item
 
     assets, observations = [], []
     if gaps or not projected.get("complete"):
         return assets, observations, gaps
-    for matches in candidates.values():
+    for key, matches in candidates.items():
         paths = sorted(matches)
         item = matches[paths[0]]
+        if key in risk_exclusions:
+            item.update(risk_exclusions[key])
         if len(paths) > 1:
             item["paths"] = [list(path) for path in paths]
         (observations if item["channel"] == "read_only" else assets).append(item)
@@ -5063,7 +5599,50 @@ def daily_candidate_items(projected):
     return assets, observations, gaps
 
 
-def project_daily_class_snapshots(evidence, day, *, pool_inputs=None):
+def project_crypto_daily_class(evidence, day, pool, boards, parent, end, checkpoint):
+    history = list(crypto_board_history(boards))
+    candidate = crypto_candidate_from_history(history, parent)
+    if candidate is None:
+        return {}
+    direction = candidate["direction"]
+    records = pool.get("crypto_page_observations", ())
+    observed = max(
+        (instant(parent["observed_at"]), *(instant(record["observed_at"])
+                                          for record in records)),
+    )
+    if checkpoint is not None:
+        observed = max(observed, instant(checkpoint[1]["observed_at"]))
+    progress, readings = crypto_bound_progress(
+        evidence, day, records, candidate, end, checkpoint=checkpoint, gap_at=observed,
+        continuous_since=crypto_continuity_start(history),
+    )
+    observed = max((observed, *(
+        instant(gap["detected_at"]) for gap in progress["gaps"]
+    )))
+    candidates = []
+    for record in readings:
+        selected = record["selected_members"] if record["complete"] else ()
+        for row in selected:
+            accepted = drilldown_candidates(
+                [row], "BTC", direction, delivery_path=record["path"], btc_page=True,
+            )
+            candidates.extend(
+                item | select_fields(row, (
+                    "temperature", "currency", "observed_at", *MEMBER_RISK_FLAGS,
+                ))
+                for item in accepted
+            )
+    return {
+        "crypto_page_tree": True, "complete": progress["complete"],
+        "direction": direction,
+        "daily_readings": readings, "daily_gaps": progress["gaps"],
+        "drilldown_candidates": candidates, "observed_at": observed.isoformat(),
+        "completed_at": max((row["observed_at"] for row in readings),
+                            key=instant, default=None),
+    }
+
+
+def project_daily_class_snapshots(evidence, day, *, pool_inputs=None, checkpoint=None):
     pool, files = (
         load_rebuild_pool(evidence, day) if pool_inputs is None else pool_inputs
     )
@@ -5103,7 +5682,12 @@ def project_daily_class_snapshots(evidence, day, *, pool_inputs=None):
     snapshots = {}
     for parent in board["rows"]:
         name = parent["name"]
-        projected = classes.get(name, {})
+        if is_btc_class(name, parent.get("market")):
+            projected = project_crypto_daily_class(
+                evidence, day, pool, boards, parent, end, checkpoint,
+            )
+        else:
+            projected = classes.get(name, {})
         assets, observations, gaps = daily_candidate_items(projected)
         complete = projected.get("complete", False) and not gaps
         readings = projected.get("daily_readings", ())
@@ -5115,7 +5699,8 @@ def project_daily_class_snapshots(evidence, day, *, pool_inputs=None):
             entry for entry in boards if "member_targets" in entry
         ]
         at = max(
-            (parent["observed_at"], *(entry["observed_at"] for entry in readings)),
+            (projected.get("observed_at", parent["observed_at"]),
+             parent["observed_at"], *(entry["observed_at"] for entry in readings)),
             key=instant,
         )
         completed = (
@@ -5133,7 +5718,8 @@ def project_daily_class_snapshots(evidence, day, *, pool_inputs=None):
             "status": "complete" if complete else "interrupted",
             "temperature": parent.get("temperature"),
             "strength": float(score) if score is not None else None,
-            "direction": verified_parent_direction(parent),
+            "direction": projected["direction"] if projected.get("crypto_page_tree")
+            else verified_parent_direction(parent),
             "assets": assets, "observations": observations, "gaps": [],
         }
         if not complete:
@@ -5220,6 +5806,17 @@ def daily_checkpoint_target(args, payload, state):
         if not scope or "/" not in scope:
             return None
         name, child = scope.rsplit("/", 1)
+        btc = candidates.get(name, {})
+        if is_btc_class(name, btc.get("market")):
+            if not re.fullmatch(r"root|t[0-9a-f]{12}", child):
+                return None
+            at = (instant(payload["observed_at"]) if "observed_at" in payload
+                  else current_time())
+            progress, _ = crypto_live_progress(args, btc, at)
+            step = progress["next"]
+            if step is not None and child == step["task_id"]:
+                return name, crypto_page_scope(btc)
+            return None
         pending = candidates.get(name, {}).get("subpools", {})
         if (
             child not in pending.get("specs", {})
@@ -5303,8 +5900,9 @@ def sync_daily_json_from_hourly(
 
     def build_updates(previous, watermark, references, interrupted):
         pool_inputs = project_operation_pool(evidence, args.day, watermark, references)
+        btc_checkpoint = getattr(args, "crypto_checkpoint", None)
         projected = project_daily_class_snapshots(
-            evidence, args.day, pool_inputs=pool_inputs,
+            evidence, args.day, pool_inputs=pool_inputs, checkpoint=btc_checkpoint,
         )
         retry_board = action == "board" and bool(interrupted)
         targets = set(interrupted if retry_board else names)
@@ -5336,6 +5934,12 @@ def sync_daily_json_from_hourly(
                 decision = decisions[name]
                 reason = decision["reason"]
                 prior = previous.get(name, {})
+                btc = is_btc_class(name, decision.get("market"))
+                if (
+                    btc and reason == "already_completed" and not retry_board
+                    and prior.get("status") == "complete"
+                ):
+                    continue
                 if partial_board and not retry_board and prior.get(
                     "status",
                 ) == "complete":
@@ -5389,6 +5993,7 @@ def sync_daily_json_from_hourly(
                     )
                 elif not (
                     retry_board or applicability_changed or restored
+                    or (btc and decision["drilldown"])
                     or reason in DAILY_PENDING_REASONS
                     or reason == "ineligible_strength_or_temperature"
                 ):
@@ -5409,10 +6014,11 @@ def sync_daily_json_from_hourly(
                         and at == instant(snapshot["observed_at"]))
                 ):
                     continue
-                snapshot = incomplete_daily_snapshot(
-                    snapshot, "interrupted", reason, at.isoformat(),
-                )
-                snapshot["gaps"][0]["scope"] = args.scope_key
+                if btc_checkpoint is None:
+                    snapshot = incomplete_daily_snapshot(
+                        snapshot, "interrupted", reason, at.isoformat(),
+                    )
+                    snapshot["gaps"][0]["scope"] = args.scope_key
             yield snapshot, refs
 
     sync_classes(
@@ -5526,6 +6132,16 @@ def checkpoint_command(args, payload, state=None):
         elif not (before["skipped"] or before["hard_stop"]) or args.op == "skip":
             store.commit_state(scope, {key: value for key, value in result.items()
                                        if key != "retry_cap_reached"})
+        if target and is_btc_class(
+            target[0], state["active"]["candidates"][target[0]]["market"],
+        ):
+            candidate = state["active"]["candidates"][target[0]]
+            if getattr(args, "checkpoint_write", None):
+                args.crypto_checkpoint = scope, next_state
+            progress, _ = crypto_live_progress(
+                args, candidate, instant(observed), checkpoint=(scope, result),
+            )
+            result = result | {"crypto_tree": progress}
         return result
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
@@ -5640,6 +6256,46 @@ def reuse_command(state, args, payload, observed, launched_at):
     scope = read_probe_scope(state, args)
     parents = {row["name"]: row for row in board["rows"]}
     for name, decision in plan["classes"].items():
+        parent = parents.get(name, {})
+        if is_btc_class(name, parent.get("market")):
+            pool = writer_pool if writer_pool is not None else read_visual_pool(
+                path, args.day, args.launch,
+            )
+            history = list(crypto_board_history(
+                record for record in pool["board_observations"]
+                if instant(record["observed_at"]) <= observed
+            ))
+            live = active.get("candidates", {}).get(name)
+            supplied = next((row for row in rows if row["name"] == name), {})
+            updated = page_time(payload)
+            supplied_version = class_version_key(supplied, updated.isoformat())
+            supplied_candidate = drilldown_candidate(
+                {}, supplied, updated, supplied_version,
+                valid_date(supplied.get("row_date")),
+                require_temperature=any("temperature" in row for row in rows),
+            ) if is_btc_class(name, supplied.get("market")) else None
+            candidate = live if apply and live else crypto_candidate_from_history(
+                history, parent,
+            )
+            if (
+                candidate and supplied_candidate
+                and instant(board["page_timestamp"]) == updated
+                and supplied_candidate["row_date"] == candidate["row_date"]
+                and supplied_candidate["direction"] == candidate["direction"]
+                and same_class_version(
+                    supplied_version, supplied_candidate["row_date"],
+                    candidate["version"], candidate["row_date"],
+                )
+            ):
+                tree, _ = crypto_live_progress(
+                    args, candidate, observed, pool.get("crypto_page_observations", ()),
+                    continuous_since=crypto_continuity_start(history),
+                )
+                plan["crypto_tree"] = tree
+                decision.update(
+                    action="reuse" if tree["complete"] else "collect", subpools={},
+                )
+            continue
         proof = classes.get(name, {})
         if not proof.get("raw_coverage_complete"):
             decision["action"] = "collect"

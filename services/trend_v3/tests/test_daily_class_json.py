@@ -26,6 +26,7 @@ from test_collection_recovery import (
     private,
 )
 from test_daily_tab_schedule import (
+    CRYPTO_CLASS,
     SERVICE,
     board,
     capture_command,
@@ -1072,10 +1073,10 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(
                data_date=TRADE, version="v2")
     equity_options = group(option, market="CN", data_date=TRADE,
                            temperature="热", version="v2")
-    btc = group("BTC", market="加密币", strength=0, temperature="平",
+    btc = group(CRYPTO_CLASS, market="加密币", strength=0, temperature="平",
                 data_date=TRADE, version="v2", signals=["龙头已死"])
     assert set(submit_boards(run, hk, equity_options, btc)["candidates"]) == {
-        NAME, option, "BTC",
+        NAME, option, CRYPTO_CLASS,
     }
     inverse = "香港反向做空ETF"
     wrapper = subpool_row(inverse, 100, "热", kind="etf_group", inverse_proxy=True)
@@ -1128,13 +1129,14 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(
         detail_source="frames/BTC-detail.png",
     ) | {"code": pair, "currency": "USDT"}
     assert run("members", membership(
-        "BTC", f"{TRADE}T17:36", [direct], page_timestamp=STAMP, class_version="v2",
+        CRYPTO_CLASS, f"{TRADE}T17:36", [direct], page_timestamp=STAMP,
+        class_version="v2",
         subpool_directory=False, directory_group="加密币",
         breadcrumb="金融资产 > 加密币",
     ))["complete"]
-    assets = read_daily_json(reports, evidence, DAY)["classes"]["BTC"]["assets"]
+    assets = read_daily_json(reports, evidence, DAY)["classes"][CRYPTO_CLASS]["assets"]
     [crypto] = assets
-    assert crypto["path"] == ["金融资产", "加密币", "BTC"]
+    assert crypto["path"] == ["金融资产", "加密币", CRYPTO_CLASS]
     assert crypto["code"] == crypto["instrument_id"] == pair
     assert crypto["name"] == "Fan Token"
     withdrawal = board(f"{TRADE}T18:01", mark("17:59"), [hk, equity_options, btc])
@@ -2211,15 +2213,15 @@ def test_code_less_crypto_member_is_archived_and_exported_with_code(
 ):
     reports, run = hourly_command(tmp_path)
     evidence = reports / "_evidence"
-    parent = group("BTC", market="CRYPTO", data_date=TRADE, strength=13,
+    parent = group(CRYPTO_CLASS, market="CRYPTO", data_date=TRADE, strength=13,
                    temperature="寒", version="v2")
     payload = board(f"{TRADE}T17:31", STAMP, [parent])
     del payload["applicability"]
-    assert run("board", payload)["candidates"] == ["BTC"]
+    assert run("board", payload)["candidates"] == [CRYPTO_CLASS]
     row = member("XPL", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
                  strength=15, signals=["凉转寒"], detail_source="frames/XPL-detail.png")
     live = run("members", membership(
-        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        CRYPTO_CLASS, f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
         subpool_directory=False,
     ))
     assert live["complete"]
@@ -2245,7 +2247,7 @@ def test_code_less_crypto_member_is_archived_and_exported_with_code(
                         input=None, output=None),
         writer_pool=committed["pool"], calendar=calendar,
     )
-    [candidate] = export["classes"]["BTC"]["drilldown_candidates"]
+    [candidate] = export["classes"][CRYPTO_CLASS]["drilldown_candidates"]
     assert candidate["calendar_verified"] is True
     assert candidate["channel"] == "binance_demo"
     records = (raw_member, archived_member, candidate)
@@ -2304,9 +2306,9 @@ def test_unsupported_crypto_quote_stays_read_only_after_code_fill(visual):  # no
 
 def test_stale_crypto_pairs_keep_full_date_gap_scopes(tmp_path):
     reports, run = hourly_command(tmp_path)
-    parent = group("BTC", market="加密币", data_date=TRADE, strength=13,
+    parent = group(CRYPTO_CLASS, market="加密币", data_date=TRADE, strength=13,
                    temperature="寒", version="v2")
-    assert submit_boards(run, parent)["publishable_classes"] == ["BTC"]
+    assert submit_boards(run, parent)["publishable_classes"] == [CRYPTO_CLASS]
     pairs = ("BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT")
     rows = [
         member(pair, market="加密币", instrument_type="crypto spot",
@@ -2315,15 +2317,16 @@ def test_stale_crypto_pairs_keep_full_date_gap_scopes(tmp_path):
         for pair in pairs
     ]
     live = run("members", membership(
-        "BTC", f"{TRADE}T17:32", rows, page_timestamp=STAMP, class_version="v2",
+        CRYPTO_CLASS, f"{TRADE}T17:32", rows, page_timestamp=STAMP, class_version="v2",
         subpool_directory=False,
     ))
     assert {row["instrument_id"] for row in live["stale_members"]} == set(pairs)
-    saved = read_daily_json(reports, reports / "_evidence", DAY)["classes"]["BTC"]
+    classes = read_daily_json(reports, reports / "_evidence", DAY)["classes"]
+    saved = classes[CRYPTO_CLASS]
     assert saved["status"] == "interrupted"
     assert len(saved["gaps"]) == 3
     assert {(gap["scope"], gap["reason"]) for gap in saved["gaps"]} == {
-        (f"BTC/{pair}", "missing_date_proof_on_signal") for pair in pairs
+        (f"{CRYPTO_CLASS}/{pair}", "missing_date_proof_on_signal") for pair in pairs
     }
 
 
@@ -2337,18 +2340,18 @@ def test_interrupted_crypto_member_requires_original_missing_code_request(
     pool = evidence / DAY / "pool"
     watermark = evidence / ".daily-json" / f"{DAY}.commit-meta.json"
     host.tick(f"{TRADE}T17:00:00")
-    parent = group("BTC", market="CRYPTO", data_date=TRADE, strength=13,
+    parent = group(CRYPTO_CLASS, market="CRYPTO", data_date=TRADE, strength=13,
                    temperature="寒", version="v2")
     assert host.skill("board", board(f"{TRADE}T17:31", STAMP, [parent]))[
         "candidates"
-    ] == ["BTC"]
+    ] == [CRYPTO_CLASS]
     previous_watermark = watermark.read_bytes()
     hourly = capture_command(host.actions.events[-1][1])
     observed = mark("17:32")
     row = member("XPL", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
                  strength=15, signals=["凉转寒"], detail_source="frames/XPL-detail.png")
     original = register_fixture_frames(host.home, hourly, membership(
-        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        CRYPTO_CLASS, f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
         subpool_directory=False,
     ), observed, host.run_offline)
     [registered_row] = original["members"]
@@ -2378,7 +2381,7 @@ def test_interrupted_crypto_member_requires_original_missing_code_request(
     assert recovered.returncode == 0, recovered.stderr
     assert json.loads(recovered.stdout)["complete"] is True
     committed = daily_class_store.read_committed_capture(reports, evidence, DAY)
-    assert committed["watermark"]["completed_classes"] == ["BTC"]
+    assert committed["watermark"]["completed_classes"] == [CRYPTO_CLASS]
     assert watermark.read_bytes() != previous_watermark
     [scan] = committed["pool"]["member_observations"]
     assert [row["instrument_id"] for row in scan["members"]] == ["XPL"]
@@ -2389,16 +2392,16 @@ def test_interrupted_crypto_member_requires_original_missing_code_request(
 @pytest.mark.parametrize("pair", ["BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT", "XPL"])
 def test_crypto_pair_survives_missing_code_gap(tmp_path, pair):
     reports, run = hourly_command(tmp_path)
-    parent = group("BTC", market="加密币", data_date=TRADE, strength=13,
+    parent = group(CRYPTO_CLASS, market="加密币", data_date=TRADE, strength=13,
                    temperature="寒", version="v2")
     submit_boards(run, parent)
     row = member(pair, market="加密币", instrument_type="crypto spot", data_date=TRADE,
                  strength=15, signals=["凉转寒"], detail_source="frames/BTC-detail.png")
     assert run("members", membership(
-        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        CRYPTO_CLASS, f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
         subpool_directory=False,
     ))["complete"]
-    saved = read_in_new_process(reports / DAY / f"{DAY}.json")["classes"]["BTC"]
+    saved = read_in_new_process(reports / DAY / f"{DAY}.json")["classes"][CRYPTO_CLASS]
     assert saved["status"] == "complete"
     assert saved["gaps"] == []
     [asset] = saved["assets"]

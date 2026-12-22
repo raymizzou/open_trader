@@ -55,6 +55,7 @@ ITEM_FIELDS = frozenset({
     "path", "name", "signals", "channel", "instrument_id", "market", "code",
     "instrument_type", "data_date", "direction", "action", "reason", "strength",
 })
+BTC_ITEM_FIELDS = frozenset({"temperature", "currency", "observed_at"})
 SENSITIVE = re.compile(
     r"[/\\]|://|\b(?:bearer|authorization|credential|password|passwd|api[-_ ]?key|"
     r"secret|access[-_ ]?token|refresh[-_ ]?token|broker[-_ ]?order|"
@@ -88,9 +89,12 @@ def _finite_score(value):
     return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
-def _validate_item(item, allowed_channels, action):
+def _validate_item(item, allowed_channels, action, *, btc=False):
+    allowed_fields = ITEM_FIELDS | {"paths"}
+    if btc:
+        allowed_fields |= BTC_ITEM_FIELDS
     if not (
-        isinstance(item, dict) and ITEM_FIELDS <= item.keys() <= ITEM_FIELDS | {"paths"}
+        isinstance(item, dict) and ITEM_FIELDS <= item.keys() <= allowed_fields
         and _safe_text(item["market"]) and _safe_text(item["instrument_type"])
         and safe_identity(item["instrument_id"], item["market"])
         and (item["code"] is None or safe_identity(item["code"], item["market"]))
@@ -105,6 +109,15 @@ def _validate_item(item, allowed_channels, action):
         and _finite_score(item["strength"])
     ):
         raise ValueError("invalid or sensitive daily class candidate")
+    if btc and (
+        ("temperature" in item and item["temperature"] not in TEMPERATURES)
+        or ("currency" in item and not (
+            isinstance(item["currency"], str)
+            and re.fullmatch(r"[A-Z][A-Z0-9]{1,11}", item["currency"])
+        ))
+        or ("observed_at" in item and not instant(item["observed_at"]))
+    ):
+        raise ValueError("invalid BTC daily class candidate fields")
     if "paths" in item and not (
         isinstance(item["paths"], list) and len(item["paths"]) >= 2
         and all(map(_safe_path_list, item["paths"])) and item["path"] in item["paths"]
@@ -141,12 +154,13 @@ def validate_class_snapshot(snapshot):
         snapshot["assets"] or snapshot["observations"]
     ):
         raise ValueError("incomplete daily class has candidates")
+    btc = snapshot["class_id"] == "BTC"
     for item in snapshot["assets"]:
-        _validate_item(item, {"futu_simulate", "binance_demo"}, "open")
+        _validate_item(item, {"futu_simulate", "binance_demo"}, "open", btc=btc)
         if item["code"] is None:
             raise ValueError("daily class asset has no verified code")
     for item in snapshot["observations"]:
-        _validate_item(item, {"read_only"}, "observe")
+        _validate_item(item, {"read_only"}, "observe", btc=btc)
     for gap in snapshot["gaps"]:
         if not (
             isinstance(gap, dict) and gap.keys() == {"scope", "reason", "detected_at"}

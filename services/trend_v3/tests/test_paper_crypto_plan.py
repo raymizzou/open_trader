@@ -2385,3 +2385,281 @@ def test_binance_only_weekend_plan_validates_frozen_futures_multiplier(
     )
     fallback = CompositePaperBroker([futu_route(scope_only)])
     assert fallback.attempt_route_name(prior, line) == target_route
+
+
+def daily_json_btc_bridge(
+    home, *, name="BTC", marked=True, coverage="complete", hit=True,
+):
+    root, live, _, revision, selection = frozen_bridge(
+        home,
+        [("RSR", "CRYPTO", "qualified")],
+        group_name=name,
+        cutoff_at=NOW,
+    )
+    report = json.loads((revision / "reader-projection.json").read_bytes())
+    [group] = report.pop("long")
+    [asset] = group["direct"]
+    [row] = selection["daily_bridge"]["observations"]
+    asset.update(
+        instrument_id="RSR",
+        data_date=DATA_DAY,
+        trend="寒",
+        local_strength=20,
+        signal_events=["凉转寒"],
+        watch_eligible=True,
+    )
+    collection = report["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(
+        market="CRYPTO",
+        temperature="凉",
+        strength=20,
+        version=report["board_version"],
+    )
+    collection["target_evidence"]["CRYPTO"]["kind"] = "continuous"
+    report["short"] = [group]
+    report["long"] = []
+    group.update(
+        board_strength=20,
+        coverage={
+            "state": coverage,
+            "instrument_ids": ["RSR"] if hit else [],
+        },
+    )
+    row.update(identity="RSR", direction="short", projection_path="/short/0/direct/0")
+    scope = f"{DAY}/{revision.name}/class-snapshots.json"
+    locator = f"{scope}#$.classes.BTC.assets[0]"
+    row["facts"] = {
+        "labels": {"value": ["凉转寒"], "source": f"{locator}#signals"},
+        "current": {"value": "寒", "source": f"{locator}#temperature"},
+    }
+    row["class_page_evidence"] = {
+        "state": "verified",
+        "class_page_strength": 20,
+        "source": f"{locator}#strength",
+        "version": "v2",
+    }
+    if marked:
+        for entry in (row, asset, group):
+            entry["class_source"] = "daily_class_json"
+    if not hit:
+        group["direct"] = []
+        selection["daily_bridge"]["observations"] = []
+    entry = {
+        "path": ["BTC"],
+        "name": asset["name"],
+        "signals": ["凉转寒"],
+        "channel": "binance_demo",
+        "instrument_id": "RSR",
+        "market": "CRYPTO",
+        "code": "RSR",
+        "instrument_type": "crypto",
+        "data_date": DATA_DAY,
+        "direction": "short",
+        "action": "open_short",
+        "reason": "connected_crypto",
+        "strength": 20,
+        "temperature": "寒",
+        "currency": "USD",
+        "observed_at": (NOW - timedelta(minutes=1)).isoformat(),
+    }
+    snapshot = {
+        "class_id": "BTC",
+        "data_date": DATA_DAY,
+        "status": coverage,
+        "assets": [entry] if hit else [],
+        "observations": [],
+    }
+    frozen = {
+        "report_date": DAY,
+        "revision": revision.name,
+        "cutoff": NOW.isoformat(),
+        "classes": {"BTC": snapshot},
+    }
+    path = private_input(revision, "class-snapshots.json", frozen)
+    row["sources"] = [{"path": scope, "sha256": sha256(path.read_bytes()).hexdigest()}]
+    save_bridge_fixture(revision, report, selection)
+    return root, live, revision, report, selection, frozen
+
+
+def daily_json_bridge_info(revision):
+    return json.loads((revision / "report-verification.json").read_bytes())
+
+
+def test_daily_json_btc_candidate_skips_source_rereading(tmp_path):
+    root, _, revision, report, selection, _ = daily_json_btc_bridge(tmp_path)
+    evidence = root / "reports/_evidence"
+    [row] = selection["daily_bridge"]["observations"]
+    assert retained_bridge(
+        report,
+        selection,
+        daily_json_bridge_info(revision),
+        evidence,
+        for_paper=True,
+    ) == [row]
+    assert verify_member_page_strength(report, selection, row, evidence)
+    for bad in (21, None, True):
+        wrong = row | {
+            "class_page_evidence": row["class_page_evidence"]
+            | {
+                "class_page_strength": bad,
+            }
+        }
+        assert not verify_member_page_strength(report, selection, wrong, evidence)
+
+
+@pytest.mark.parametrize(
+    ("group_name", "marked"),
+    [
+        ("BTC", False),
+        ("Other crypto", True),
+    ],
+    ids=["unmarked", "non-btc"],
+)
+def test_untagged_or_non_btc_candidates_are_still_reverified(
+    tmp_path, group_name, marked
+):
+    root, _, revision, report, selection, frozen = daily_json_btc_bridge(
+        tmp_path,
+        name=group_name,
+        marked=marked,
+    )
+    evidence = root / "reports/_evidence"
+    [row] = selection["daily_bridge"]["observations"]
+    frozen["classes"]["BTC"]["assets"][0]["signals"] = ["龙头已死"]
+    changed = private_input(revision, "class-snapshots.json", frozen)
+    row["sources"][0]["sha256"] = sha256(changed.read_bytes()).hexdigest()
+    save_bridge_fixture(revision, report, selection)
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        retained_bridge(
+            report,
+            selection,
+            daily_json_bridge_info(revision),
+            evidence,
+            for_paper=True,
+        )
+    assert not verify_member_page_strength(report, selection, row, evidence)
+
+
+def test_tampered_class_snapshot_digest_is_rejected(tmp_path):
+    root, _, revision, report, selection, frozen = daily_json_btc_bridge(tmp_path)
+    evidence = root / "reports/_evidence"
+    info = daily_json_bridge_info(revision)
+    assert retained_bridge(report, selection, info, evidence, for_paper=True)
+    frozen["classes"]["BTC"]["assets"][0]["temperature"] = "沸"
+    private_input(revision, "class-snapshots.json", frozen)
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        retained_bridge(report, selection, info, evidence, for_paper=True)
+
+
+def test_daily_json_btc_candidate_passes_previous_close_gap_with_item_time(tmp_path):
+    from trend_v3.paper_facts import previous_close_gap
+
+    root, _, revision, report, selection, frozen = daily_json_btc_bridge(tmp_path)
+    evidence = root / "reports/_evidence"
+    [row] = retained_bridge(
+        report,
+        selection,
+        daily_json_bridge_info(revision),
+        evidence,
+        for_paper=True,
+    )
+    assert previous_close_gap(report, row, evidence) is None
+    del frozen["classes"]["BTC"]["assets"][0]["observed_at"]
+    private_input(revision, "class-snapshots.json", frozen)
+    assert previous_close_gap(report, row, evidence) == "observation_time_unverified"
+
+
+def test_daily_json_btc_opening_binds_kelly_receipt_and_frozen_exit(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    from test_kelly_binance import collect_and_sync, new_ledger, sql
+    from test_paper_crypto_exec import (
+        binance_writes,
+        configure_tab,
+        demo_execution_http,
+        fill_orders,
+        positions_on_fill,
+        tab_command,
+    )
+    from test_paper_crypto_exit import prepare_exits
+    from test_paper_entry import RELEASE, tab_record
+
+    from trend_v3.paper_exit import retained_exits
+
+    fixture = daily_json_btc_bridge(tmp_path)
+    root = fixture[0]
+    symbol = "RSRUSDT"
+    http = demo_execution_http()
+    risk = http.responses["GET", "/fapi/v2/positionRisk"]({"symbol": "BTCUSDT"})[0]
+    risk.update(symbol=symbol, markPrice="1", leverage="1")
+    http.responses["GET", "/fapi/v2/positionRisk"] = lambda params: [risk]
+    http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"].append(
+        market_rules("RSR", "1", "1", "5", maximum="100000"),
+    )
+    http.responses["GET", "/fapi/v1/ticker/price"] = {"symbol": symbol, "price": "1"}
+    http.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": symbol,
+        "markPrice": "1",
+    }
+    plan, database, clock = configure_tab(tmp_path, fixture, http, monkeypatch, capsys)
+    [line] = plan["lines"]
+    assert (line["code"], line["direction"]) == ("CC.RSRUSDT", "short")
+    quantity = str(line["quantity"])
+    fill_orders(http, {symbol: (73601, quantity, quantity)})
+    positions_on_fill(http, {symbol: ("-" + quantity, "1", "0")})
+    tab_record(tmp_path, "user", "确认全部", clock.at)
+    assert tab_command("cycle", plan["id"]) == 0
+    cycle = capsys.readouterr().out
+    requests = [
+        payload
+        for endpoint, payload in binance_writes(http)
+        if endpoint == "/fapi/v1/order"
+    ]
+    assert len(requests) == 1, cycle
+    [request] = requests
+    order = http.responses["GET", "/fapi/v1/order"](
+        {"origClientOrderId": request["newClientOrderId"]},
+    )
+    opened = SimpleNamespace(root=root, database=database, clock=clock, home=tmp_path)
+    ledger = new_ledger(opened, capsys)
+    receipts = tmp_path / "marked-btc-receipts"
+    receipts.mkdir(mode=0o700)
+    result = collect_and_sync(
+        opened,
+        monkeypatch,
+        capsys,
+        receipts,
+        ledger,
+        [(order, clock.at, "0.05")],
+    )
+    assert result["open_rounds"] == 1
+    assert sql(
+        ledger, "SELECT instrument_key, direction, source_group FROM rounds"
+    ) == [
+        ("CC.RSRUSDT", "short", "BTC"),
+    ]
+    release = tmp_path / ".config/trend-animals/skill-releases" / RELEASE
+    release.mkdir(parents=True, exist_ok=True)
+    discipline = release / "纪律.md"
+    discipline.write_text("# 趋势交易纪律 v3.3（测试）\n")
+    discipline.chmod(0o600)
+    frozen = prepare_exits(
+        root,
+        clock.at + timedelta(minutes=3),
+        "v03",
+        [
+            {
+                "code": "CC.RSRUSDT",
+                "instrument_id": "RSR",
+                "temperature": "寒",
+            }
+        ],
+    )
+    [exit_row] = retained_exits(*frozen)
+    assert "origin" in exit_row, exit_row
+    assert (exit_row["instrument_id"], exit_row["state"]) == ("RSR", "clear")
+    assert exit_row["origin"]["attempt"] == request["newClientOrderId"]
+    assert exit_row["origin"]["group"] == "BTC"

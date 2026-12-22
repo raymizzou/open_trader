@@ -186,6 +186,10 @@ def verify_component_strength(report, selection, row, root, cutoff):
     return True
 
 
+def _uses_btc_class_snapshot(row):
+    return row.get("group") == "BTC" and row.get("class_source") == "daily_class_json"
+
+
 def verify_member_page_strength(report, selection, row, root):
     inverse = hk_inverse_observation(row)
     direction = effective_direction(row.get("direction"), inverse=bool(inverse))
@@ -195,6 +199,8 @@ def verify_member_page_strength(report, selection, row, root):
         or observation_removed(row) or row.get("withdrawn") is True
     ):
         return False
+    if _uses_btc_class_snapshot(row):
+        return member_page_strength_eligible(row)
     try:
         component = row.get("class_page_evidence")
         if component is not None and not verify_component_strength(
@@ -1578,14 +1584,19 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         checked = {}
         originals, documents = {}, {}
         for row in rows:
-            if "inverse_factor" in row:
+            btc_snapshot = _uses_btc_class_snapshot(row)
+            if "inverse_factor" in row and not btc_snapshot:
                 verify_proxy(
                     root / report["date"] / info["revision"], report, selection, row,
                     require_strength=False,
                 )
                 continue
             row_sources = {}
-            strength_only = member_strength_only_paths(row, report["date"])
+            strength_only = (
+                set()
+                if btc_snapshot
+                else member_strength_only_paths(row, report["date"])
+            )
             sources = sorted(
                 row["sources"],
                 key=lambda item: Path(item["path"]).parts[1:2] == ("frames",),
@@ -1611,14 +1622,17 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     original = private_bytes(root / path)
                     checked[path] = sha256(original).hexdigest()
                     originals[path] = original
-                    if for_paper and path.parts[1] != "frames":
-                        document = strict_json(original)
-                        documents[path] = document
-                        envelope_times(document, cutoff)
                 if checked[path] != source["sha256"]:
                     raise ValueError("observation source digest mismatch")
+                if (
+                    for_paper and not btc_snapshot and path.parts[1] != "frames"
+                    and path not in documents
+                ):
+                    document = strict_json(originals[path])
+                    envelope_times(document, cutoff)
+                    documents[path] = document
                 row_sources[path] = source
-            if row["state"] == "qualified":
+            if row["state"] == "qualified" and not btc_snapshot:
                 facts = row["facts"]
                 fields = ("labels", "current", "previous")
                 eligibility = facts.get("eligibility")

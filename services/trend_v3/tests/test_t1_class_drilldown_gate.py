@@ -2611,3 +2611,164 @@ def test_member_gaining_series_requirement_revokes_prior_direct_hit(visual, tmp_
     assert later["complete"] is False
     after = export_at(visual, args, f"{basis}T17:40+08:00")["classes"][name]
     assert after["drilldown_candidates"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "hit",
+        "zero",
+        "incomplete",
+        "pending-sibling",
+        "old-btc",
+        "other-marked",
+    ],
+)
+def test_wave_readiness_btc_from_daily_json_group(tmp_path, case):
+    from datetime import timedelta
+
+    from test_paper_crypto_plan import (
+        DATA_DAY,
+        DAY,
+        NOW,
+        PlanningOpenD,
+        bridge_plan,
+        composite,
+        daily_json_bridge_info,
+        daily_json_btc_bridge,
+        demo_http,
+        market_rules,
+        public_plan,
+    )
+    from test_paper_entry import save_bridge_fixture
+
+    from trend_v3.collection_recovery import write_pool_record
+
+    name = "Other crypto" if case == "other-marked" else "BTC"
+    ready = case in {"hit", "zero", "pending-sibling"}
+    candidate = case in {"hit", "pending-sibling"}
+    fixture = daily_json_btc_bridge(
+        tmp_path,
+        name=name,
+        marked=case != "old-btc",
+        hit=candidate,
+        coverage="pending" if case == "incomplete" else "complete",
+    )
+    root, _, revision, report, selection, _ = fixture
+    parents = report["collection"]["parent_board"]["groups"]
+    if case == "pending-sibling":
+        parents.append(
+            group(
+                "港股",
+                market="HK",
+                data_date=DATA_DAY,
+                strength=86,
+                temperature="热",
+                version="v2",
+            )
+        )
+        report["long"] = [
+            {
+                "name": "港股",
+                "coverage": {"state": "pending"},
+                "direct": [],
+                "searchable": [],
+                "related": [],
+            }
+        ]
+        report["collection"]["targets"]["HK"] = DATA_DAY
+        save_bridge_fixture(revision, report, selection)
+    evidence = root / "reports/_evidence"
+    pool = evidence / DAY / "pool"
+    for version, offset in (("v1", 10), ("v2", 5)):
+        observed = (NOW - timedelta(minutes=offset)).isoformat()
+        write_pool_record(
+            pool,
+            DAY,
+            "board_observations",
+            {
+                "page_timestamp": observed,
+                "observed_at": observed,
+                "complete": True,
+                "page_indicator": "green",
+                "rows": [
+                    row | {"version": version, "source": "fixture/board-row"}
+                    for row in parents
+                ],
+            },
+        )
+    info = daily_json_bridge_info(revision)
+    readiness = wave_readiness(DAY, (report, selection, info), NOW, [pool])
+    assert (name in readiness["ready_classes"]) is ready
+    expected_pending = (
+        ["港股"] if case == "pending-sibling" else [] if ready else [name]
+    )
+    assert readiness["pending_drill_classes"] == expected_pending
+    assert wave_allows_class(readiness, name) is ready
+    if not ready:
+        return
+    sdk, http = PlanningOpenD(), demo_http()
+    http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"].append(
+        market_rules("RSR", "1", "1", "5", maximum="100000"),
+    )
+    http.responses["GET", "/fapi/v1/ticker/price"] = {"symbol": "RSRUSDT", "price": "1"}
+    http.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": "RSRUSDT",
+        "markPrice": "1",
+    }
+    plan = bridge_plan(fixture, composite(sdk, http), tmp_path / "wave.sqlite")
+    display = public_plan(plan)
+    assert [line["code"] for line in display["lines"]] == (
+        ["CC.RSRUSDT"] if candidate else []
+    ), display["skipped"]
+    if candidate:
+        from trend_v3.kelly_report import _opening_label
+        from trend_v3.paper_exit import original_signal_consistent
+
+        [line] = plan["lines"]
+        retained = SimpleNamespace(projection=report, selection=selection, info=info)
+        assert _opening_label(retained, line, evidence) == (
+            "BTC",
+            report["short"][0]["direct"][0]["name"],
+            "RSR",
+        )
+        assert original_signal_consistent(retained, line, evidence)
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("class_market", ["CRYPTO", "US"])
+def test_marked_btc_still_waits_for_the_parent_date(tmp_path, class_market):
+    from test_paper_crypto_plan import (
+        DAY,
+        NOW,
+        daily_json_bridge_info,
+        daily_json_btc_bridge,
+    )
+
+    from trend_v3.collection_recovery import write_pool_record
+
+    root, _, revision, report, selection, _ = daily_json_btc_bridge(tmp_path, hit=False)
+    [parent] = report["collection"]["parent_board"]["groups"]
+    parent["market"], parent["row_date"] = class_market, "2026-11-20"
+    report["collection"]["targets"][class_market] = "2026-11-23"
+    pool = root / "reports/_evidence" / DAY / "pool"
+    write_pool_record(
+        pool,
+        DAY,
+        "board_observations",
+        {
+            "page_timestamp": NOW.isoformat(),
+            "observed_at": NOW.isoformat(),
+            "complete": True,
+            "page_indicator": "green",
+            "rows": [parent],
+        },
+    )
+    readiness = wave_readiness(
+        DAY,
+        (report, selection, daily_json_bridge_info(revision)),
+        NOW,
+        [pool],
+    )
+    assert readiness["waiting_classes"] == ["BTC"]
+    assert readiness["ready_classes"] == []

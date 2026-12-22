@@ -4,8 +4,28 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
+from test_crypto_page_tree import (
+    BASIS as CRYPTO_BASIS,
+)
+from test_crypto_page_tree import (
+    CAP,
+    instrument,
+    list_row,
+    start,
+    submit,
+    time,
+)
+from test_crypto_page_tree import (
+    DAY as CRYPTO_DAY,
+)
 from test_daily_class_json import hourly_command, submit_boards
-from test_daily_tab_schedule import group, member, membership, read_pool_fixture
+from test_daily_tab_schedule import (
+    group,
+    make_scheduled_host,
+    member,
+    membership,
+    read_pool_fixture,
+)
 from test_t1_class_drilldown_gate import (
     board_read,
     member_read,
@@ -479,7 +499,8 @@ def test_scenario(capture_builder, scenario, openable):
     from test_daily_tab_schedule import board
 
     _, _, run, build = capture_builder
-    name = {"inverse": "香港ETF", "breadcrumb": "BTC"}.get(scenario, "测试组合")
+    names = {"inverse": "香港ETF", "breadcrumb": "测试加密大类"}
+    name = names.get(scenario, "测试组合")
     market = {
         "composite": None,
         "inverse": "HK",
@@ -642,7 +663,7 @@ def test_scenario(capture_builder, scenario, openable):
         assert [row["instrument_id"] for row in section["direct"]] == ["TEST-OPTION"]
         assert session["series_observations"][0]["series_identity"][-1] == "TEST-SERIES"
     if scenario == "breadcrumb":
-        assert draft["instruments"][0]["path"] == ["金融资产", "加密币", "BTC"]
+        assert draft["instruments"][0]["path"] == ["金融资产", "加密币", name]
     if scenario in {"breadcrumb", "subpool"}:
         [page] = report["signal_search"]["component_pages"]
         [unverified, verified] = page["members"]
@@ -933,3 +954,266 @@ def test_composite_retains_actual_lagging_date_without_openings(capture_builder)
     assert report["long"][0]["data_date"] == actual
     assert report["collection"]["pending_classes"][name] == "market_date_pending"
     assert not any(row["selected_new_position"] for row in draft["instruments"])
+
+
+@pytest.fixture
+def btc_capture_builder(visual, tmp_path, monkeypatch):  # noqa: F811
+    from trend_v3.report_inputs import build_report_inputs
+
+    host = make_scheduled_host(tmp_path / "btc-capture", monkeypatch)
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+
+    def build(label="btc-input", **updates):
+        options = {
+            "day": CRYPTO_DAY,
+            "cutoff": time("09:40:00"),
+            "launch": "f" * 32,
+            "launched_at": f"{CRYPTO_BASIS}T16:00:00+08:00",
+            "revision": "v01",
+            "release": "a" * 40,
+            "source_release": "b" * 40,
+        }
+        return build_report_inputs(
+            reports, evidence, tmp_path / label, **(options | updates)
+        )
+
+    return host, build
+
+
+def btc_late_calendar():
+    calendar = builtin_applicability(CRYPTO_DAY)
+    return calendar | {
+        "target_evidence": {
+            key: value | {"acquired_at": time("09:39")}
+            for key, value in calendar["target_evidence"].items()
+        }
+    }
+
+
+def test_btc_group_uses_daily_class_json_with_frozen_snapshot_proofs(
+    btc_capture_builder,
+):
+    from collection import dated_projection, field_proof_matches
+
+    from trend_v3.daily_class_store import read_committed_capture
+    from trend_v3.paper_facts import location_value
+
+    host, build = btc_capture_builder
+    start(host)
+    assert submit(
+        host, "BTC", [instrument("RSR", 20), instrument("XRP", 15, hit=False)]
+    )["complete"]
+    edition = build()
+    projection, draft, visuals = _read_directory(edition)
+    [group] = projection["short"]
+    assert group.get("class_source") == "daily_class_json"
+    [card] = group["direct"]
+    assert card["class_source"] == "daily_class_json"
+    assert (card["code"], card["data_date"], card["watch_eligible"]) == (
+        "RSR",
+        CRYPTO_BASIS,
+        True,
+    )
+    assert group["coverage"] == {"state": "complete", "instrument_ids": ["RSR"]}
+    frozen_path = edition / "class-snapshots.json"
+    frozen = json.loads(frozen_path.read_bytes())
+    captured = read_committed_capture(
+        host.root / "reports",
+        host.root / "reports/_evidence",
+        CRYPTO_DAY,
+    )
+    assert frozen == {
+        "report_date": CRYPTO_DAY,
+        "revision": "v01",
+        "cutoff": time("09:40:00"),
+        "classes": {"BTC": captured["daily_json"]["classes"]["BTC"]},
+    }
+    assert draft["sources"]["class-snapshots.json"] == "class-snapshots.json"
+    assert (
+        draft["source_sha256"]["class-snapshots.json"]
+        == sha256(frozen_path.read_bytes()).hexdigest()
+    )
+    proofs = projection["collection"]["evidence"]
+    for field, value in (("board_strength", 0), ("coverage", group["coverage"])):
+        proof = proofs[f"/short/0/{field}"]
+        file, _, locator = proof["source"].partition("#")
+        assert (file, locator.partition("#")[0], proof["value"]) == (
+            "class-snapshots.json",
+            "$.classes.BTC",
+            value,
+        )
+    for field in ("local_strength", "signal_events", "trend"):
+        proof = proofs[f"/short/0/direct/0/{field}"]
+        assert field_proof_matches(card, field, proof, CRYPTO_BASIS)
+        file, _, locator = proof["source"].partition("#")
+        assert file == "class-snapshots.json"
+        record = location_value(frozen, locator.partition("#")[0])
+        assert record["instrument_id"] == "RSR"
+        assert record["observed_at"] == proof["observed_at"] == time("09:31:00")
+    dated, _ = dated_projection(projection)
+    [dated_btc] = dated["short"]
+    assert dated_btc["_coverage_pending"] is False
+    [dated_card] = dated_btc["direct"]
+    assert (
+        dated_card["trend"],
+        dated_card["signal_events"],
+        dated_card["local_strength"],
+    ) == (
+        "寒",
+        ["凉转寒"],
+        20,
+    )
+    assert dated_card["watch_eligible"] is True
+    assert "BTC" not in visuals["classes"]
+    assert projection["signal_search"]["component_pages"] == []
+    assert not (edition / "component-observations.json").exists()
+    originals = json.loads((edition / "visual-originals.json").read_bytes())
+    assert {
+        (edition.parent / row["path"]).read_bytes() for row in originals["records"]
+    }.isdisjoint(
+        {
+            b"fixture/BTC-page",
+            b"fixture/RSR-detail",
+            "fixture/BTC-关联品种-tail".encode(),
+        }
+    )
+
+
+def test_btc_incomplete_snapshot_keeps_group_pending(btc_capture_builder):
+    host, build = btc_capture_builder
+    start(host)
+    assert not submit(host, "BTC", [list_row(CAP), instrument("RSR", 20)])["complete"]
+    edition = build()
+    report, draft, _ = _read_directory(edition)
+    [group] = report["short"]
+    assert group.get("class_source") == "daily_class_json"
+    assert group["coverage"]["state"] == "pending"
+    assert group["coverage_note"] == "成分覆盖待核"
+    assert group["direct"] == draft["instruments"] == []
+    frozen = json.loads((edition / "class-snapshots.json").read_bytes())
+    assert frozen["classes"]["BTC"]["status"] == "interrupted"
+
+
+def test_btc_zero_hit_complete_snapshot_is_complete(btc_capture_builder):
+    host, build = btc_capture_builder
+    start(host)
+    assert submit(host, "BTC", [instrument("XRP", 15, hit=False)])["complete"]
+    report, draft, _ = _read_directory(build())
+    [group] = report["short"]
+    assert group["coverage"] == {"state": "complete", "instrument_ids": []}
+    assert "BTC" not in report["collection"]["pending_classes"]
+    assert group["direct"] == draft["instruments"] == []
+
+
+def test_btc_not_upgraded_by_late_calendar(btc_capture_builder):
+    host, build = btc_capture_builder
+    start(host, calendar=False)
+    assert submit(host, "BTC", [instrument("RSR", 20)])["complete"]
+    report, draft, _ = _read_directory(build(calendar=btc_late_calendar()))
+    [group] = report["short"]
+    assert report["collection"]["targets"]["加密币"] == CRYPTO_BASIS
+    assert [(card["code"], card["watch_eligible"]) for card in group["direct"]] == [
+        ("RSR", False),
+    ]
+    [row] = draft["instruments"]
+    assert row["channel"] == "read_only" and row["selected_new_position"] is False
+
+
+def test_other_classes_keep_visual_projection_and_late_calendar(btc_capture_builder):
+    host, build = btc_capture_builder
+    sibling = group(
+        "测试股票",
+        market="CN",
+        data_date=CRYPTO_BASIS,
+        strength=86,
+        temperature="温",
+        version="v2",
+    )
+    start(host, calendar=False, siblings=[sibling])
+    assert submit(host, "BTC", [instrument("RSR", 20)])["complete"]
+    assert host.skill(
+        "members",
+        membership(
+            sibling["name"],
+            f"{CRYPTO_DAY}T09:32",
+            [_stock() | {"data_date": CRYPTO_BASIS}],
+        ),
+    )["complete"]
+    before, _, _ = _read_directory(build("without-calendar"))
+    assert before["long"][0]["direct"][0]["watch_eligible"] is False
+    report, draft, visuals = _read_directory(
+        build("with-calendar", calendar=btc_late_calendar())
+    )
+    [stock] = report["long"]
+    assert stock["direct"][0]["watch_eligible"] is True
+    assert stock["direct"][0]["code"] == "600999.SH"
+    assert "class_source" not in stock and stock["name"] in visuals["classes"]
+    assert {
+        row["id"] for row in draft["instruments"] if row["selected_new_position"]
+    } == {
+        "600999.SH",
+    }
+    assert [card["code"] for card in report["short"][0]["direct"]] == ["RSR"]
+
+
+@pytest.mark.parametrize(
+    ("target_date", "strength", "direction"),
+    [
+        (CRYPTO_DAY, 0, "short"),
+        (CRYPTO_BASIS, 85, "long"),
+    ],
+    ids=["date-advance", "direction-change"],
+)
+def test_btc_snapshot_requires_current_parent_date_and_direction(
+    btc_capture_builder,
+    target_date,
+    strength,
+    direction,
+):
+    from test_crypto_page_tree import btc_parent, goto, snapshot
+    from test_daily_tab_schedule import board
+
+    host, build = btc_capture_builder
+    sibling = group(
+        "测试股票",
+        market="CN",
+        data_date=CRYPTO_BASIS,
+        strength=86,
+        temperature="温",
+        version="v2",
+    )
+    start(host, siblings=[sibling])
+    assert submit(host, "BTC", [instrument("RSR", 20)])["complete"]
+    assert host.skill(
+        "members",
+        membership(
+            sibling["name"],
+            f"{CRYPTO_DAY}T09:32",
+            [_stock() | {"data_date": CRYPTO_BASIS}],
+        ),
+    )["complete"]
+    before, _, _ = _read_directory(build("matching-parent"))
+    assert [card["code"] for card in before["short"][0]["direct"]] == ["RSR"]
+
+    changed = btc_parent(strength, row_date=target_date, version="v3")
+    del changed["temperature"]
+    goto(host, "10:00")
+    result = host.skill(
+        "board",
+        board(f"{CRYPTO_DAY}T10:01", time("09:59"), [changed], complete=False),
+        extra=("--builtin-calendars",),
+    )
+    assert result["status"] == "partial"
+    assert snapshot(host)["status"] == "complete"
+    edition = build("changed-parent", cutoff=time("10:02"))
+    report, draft, _ = _read_directory(edition)
+    [btc] = [row for row in report[direction] if row["name"] == "BTC"]
+    assert btc["coverage"]["state"] == "pending" and btc["direct"] == []
+    assert btc["data_date"] == target_date
+    assert not (edition / "class-snapshots.json").exists()
+    assert [
+        row["id"] for row in draft["instruments"] if row["selected_new_position"]
+    ] == [
+        "600999.SH",
+    ]

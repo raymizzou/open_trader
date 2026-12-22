@@ -104,6 +104,50 @@ def _capture_status(captured, name, cutoff):
     return row["status"], row.get("gaps", ())
 
 
+def _btc_class(parent):
+    market = cash_calendar_market(parent.get("market"))
+    return parent["name"] == "BTC" and market == "CRYPTO"
+
+
+def _btc_snapshot(captured, board, cutoff):
+    parent = next(
+        (row for row in (board or {}).get("rows", ()) if _btc_class(row)), None,
+    )
+    snapshot = (captured or {}).get("classes", {}).get("BTC")
+    if (
+        parent is not None and snapshot is not None
+        and snapshot["data_date"] == parent.get("row_date")
+        and strength_meets_direction(parent.get("strength"), snapshot["direction"])
+        and instant(snapshot["observed_at"]) <= cutoff
+    ):
+        return snapshot
+    return None
+
+
+def _btc_snapshot_scan(snapshot):
+    if snapshot is None:
+        return {}
+    source = "class-snapshots.json#$.classes.BTC"
+    scan = {"source": source, "observed_at": snapshot["observed_at"]}
+    if snapshot["status"] != "complete":
+        return scan
+    candidates = []
+    for bucket, mode in (("assets", "connected_paper"), ("observations", "read_only")):
+        for index, row in enumerate(snapshot[bucket]):
+            item_source = f"{source}.{bucket}[{index}]"
+            candidates.append(row | {
+                "execution_mode": mode,
+                "proxy_mode": "direct",
+                "subpool": None,
+                "observation": {
+                    "name": row["name"], "temperature": row.get("temperature"),
+                    "signals": row["signals"], "currency": row.get("currency"),
+                    "detail_source": item_source, "observed_at": row.get("observed_at"),
+                },
+            })
+    return scan | {"complete": True, "drilldown_candidates": candidates}
+
+
 def _class_reason(parent, scan, status, gaps, targets):
     from hourly_visual import settled_indicator
 
@@ -353,7 +397,7 @@ def _component_page(visual, parent, scan, direction, edition, cards):
     }
 
 
-def _reader_projection(visual, captured, revision, frame_hashes):
+def _reader_projection(visual, captured, revision, frame_hashes, *, btc_snapshot=None):
     board = visual["board"] or {}
     day, cutoff = visual["report_date"], visual["cutoff"]
     targets = board.get("calendar_targets", {})
@@ -430,18 +474,33 @@ def _reader_projection(visual, captured, revision, frame_hashes):
         )
         for index, parent in enumerate(ordered):
             name = parent["name"]
-            scan = visual["classes"].get(name, {})
-            status, gaps = _capture_status(captured, name, instant(cutoff))
-            reason = _class_reason(parent, scan, status, gaps, targets)
+            btc = _btc_class(parent)
+            group_parent = parent
+            if btc:
+                scan = _btc_snapshot_scan(btc_snapshot)
+                reason = None if scan.get("complete") else "partial_coverage"
+                if btc_snapshot is not None:
+                    group_parent = parent | {
+                        "strength": btc_snapshot["strength"],
+                        "row_date": btc_snapshot["data_date"],
+                    }
+            else:
+                scan = visual["classes"].get(name, {})
+                status, gaps = _capture_status(captured, name, instant(cutoff))
+                reason = _class_reason(parent, scan, status, gaps, targets)
             if reason:
                 pending[name] = reason
                 parent["state"] = "pending"
                 if text(parent.get("source")):
                     parent["board_state"] = "verified"
-            group, details = _direction_group(parent, scan, reason)
+            group, details = _direction_group(group_parent, scan, reason)
+            if btc:
+                group["class_source"] = "daily_class_json"
+                for card in group["direct"]:
+                    card["class_source"] = group["class_source"]
             group["seat"] = index + 1
             projection[direction].append(group)
-            page = _component_page(
+            page = None if btc else _component_page(
                 visual, parent, scan, direction, version, group["direct"]
             )
             if page is not None:
@@ -457,17 +516,15 @@ def _reader_projection(visual, captured, revision, frame_hashes):
                     evidence,
                     f"{prefix}/{field}",
                     group[field],
-                    parent.get("source")
-                    if field == "board_strength"
-                    else scan.get("source"),
+                    scan.get("source") if btc or field == "coverage"
+                    else parent.get("source"),
                     version,
                     group["data_date"],
                     name,
                     "BOARD",
                     observed_at=(
-                        parent["observed_at"]
-                        if field == "board_strength"
-                        else scan.get("observed_at")
+                        scan.get("observed_at") if btc or field == "coverage"
+                        else parent["observed_at"]
                     ),
                 )
             for offset, ((candidate, fact), card) in enumerate(
@@ -619,11 +676,13 @@ def build_report_inputs(
         "source_release": source_release,
     }
     frame_hashes = {row["path"]: row["sha256"] for row in originals}
+    btc_snapshot = _btc_snapshot(capture["daily_json"], visuals["board"], cutoff_at)
     projection, instruments = _reader_projection(
         visuals,
         capture["daily_json"],
         revision,
         frame_hashes,
+        btc_snapshot=btc_snapshot,
     )
     documents = {
         "visual-session.json": visuals,
@@ -638,6 +697,11 @@ def build_report_inputs(
         "reader-projection.json": projection,
         "fees.json": {"total": 0},
     }
+    if btc_snapshot is not None:
+        documents["class-snapshots.json"] = {
+            "report_date": day, "revision": revision, "cutoff": visuals["cutoff"],
+            "classes": {"BTC": btc_snapshot},
+        }
     components = component_observations(projection)
     if components.get("records"):
         documents["component-observations.json"] = components
