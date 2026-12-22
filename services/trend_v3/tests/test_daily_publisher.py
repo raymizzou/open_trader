@@ -5,17 +5,20 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from test_daily_class_json import submit_boards
-from test_daily_tab_schedule import group
+from test_daily_tab_schedule import board, group
 from test_paper_entry import delivery_host as delivery_host
 from test_report_inputs import BASIS, DAY, _stock, _submit_members
 from test_report_inputs import capture_builder as capture_builder
 from test_report_inputs import visual as visual
 from test_wechat_probe_recovery import alert_config
 
+from trend_v3.daily_class_store import read_capture_watermark, read_daily_json
+from trend_v3.market_calendars import builtin_applicability
 from trend_v3.paper_authority import read_json
 from trend_v3.paper_report import atomic_private
 
@@ -126,6 +129,347 @@ print(json.dumps(receipt))
         "测试股票", market="CN", data_date=BASIS, temperature="热", version="v2"
     )
     return home, reports, evidence, run, publish, release, parent
+
+
+def publisher_calls(reports):
+    return [
+        json.loads(line)
+        for line in (reports.parent / "publisher-calls.jsonl").read_text().splitlines()
+    ]
+
+
+def submit_held_observation(run, clock):
+    observed = at(clock).isoformat()
+    row = {
+        "market": "CN",
+        "instrument_type": "ETF",
+        "instrument_id": "510999.SH",
+        "code": "510999.SH",
+        "platform_id": "510999.SH",
+        "data_date": BASIS,
+        "updated_at": observed,
+        "observed_at": observed,
+        "signals": [],
+        "temperature": "温",
+        "source": "fixture/held",
+        "frame_sha256": sha256(b"fixture/held").hexdigest(),
+    }
+    run("held", {"observed_at": observed, "observations": [row]}, hour=clock[:2])
+
+
+def publish_before_second_class_completion(run, publish, parent):
+    second = "测试乙类"
+    submit_boards(run, parent, parent | {"name": second})
+    _submit_members(run, parent["name"], [_stock()])
+    assert publish(at("17:33")) == {"status": "published", "revision": "v01"}
+    return second
+
+
+@pytest.mark.parametrize("change", ["page_time", "strength_drift"])
+def test_same_day_board_rescan_does_not_call_formal_entry(publisher_case, change):
+    home, reports, evidence, run, publish, _, parent = publisher_case
+    parent = parent | {"strength": 85}
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    assert publish(at())["revision"] == "v01"
+    paths = [
+        evidence / DAY / name
+        for name in (
+            "latest-revision.json",
+            "fake-facts.json",
+            "v01/report-verification.json",
+        )
+    ] + [reports / f"{DAY}.html"]
+    original = [path.read_bytes() for path in paths]
+    state_path = fixture_state(home) / f"{DAY}.publisher.json"
+    prior = read_json(state_path)
+
+    row = parent | {"strength": 86} if change == "strength_drift" else parent
+    page = "17:30" if change == "strength_drift" else "18:00"
+    run(
+        "board",
+        board(f"{BASIS}T18:01", f"{BASIS}T{page}+08:00", [row]),
+        hour="18",
+        options=("--builtin-calendars",),
+    )
+    watermark = read_capture_watermark(reports, evidence, DAY)
+    expected = sha256(json.dumps(watermark, sort_keys=True).encode()).hexdigest()
+    assert expected != prior["processed_watermark"]
+    result = publish(at("18:02"))
+    state = read_json(state_path)
+    assert state["processed_watermark"] == expected
+    assert publish(at("18:03")) == {"status": "unchanged"}
+    assert (
+        result,
+        len(publisher_calls(reports)),
+        state["revision"],
+        [path.read_bytes() for path in paths],
+    ) == (
+        {"status": "unchanged_facts", "revision": "v01"},
+        1,
+        prior["revision"],
+        original,
+    )
+
+
+def test_in_progress_class_evidence_does_not_call_formal_entry(publisher_case):
+    _, reports, evidence, run, publish, _, parent = publisher_case
+    second = publish_before_second_class_completion(run, publish, parent)
+    results = []
+    for minute, rows in [
+        (34, [_stock("600998.SH")]),
+        (36, [_stock("600998.SH"), _stock("600997.SH")]),
+    ]:
+        before = read_capture_watermark(reports, evidence, DAY)
+        _submit_members(run, second, rows, minute, complete=False)
+        after = read_capture_watermark(reports, evidence, DAY)
+        assert after["watermark_seq"] > before["watermark_seq"]
+        assert after["completed_classes"] == [parent["name"]]
+        results.append(publish(at(f"17:{minute + 1:02d}")))
+    assert (results, len(publisher_calls(reports))) == (
+        [{"status": "unchanged_facts", "revision": "v01"}] * 2,
+        1,
+    )
+
+
+@pytest.mark.parametrize("completion", ["layer1_complete", "layer2_calendar"])
+def test_first_completion_of_class_calls_formal_entry(
+    publisher_case, monkeypatch, completion
+):
+    import daily_publisher
+
+    home, reports, evidence, run, publish, _, parent = publisher_case
+    state_path = fixture_state(home) / f"{DAY}.publisher.json"
+    if completion == "layer1_complete":
+        name = publish_before_second_class_completion(run, publish, parent)
+        _submit_members(run, name, [_stock("600998.SH")], 34, complete=False)
+        publish(at("17:35"))
+        rows = [_stock("600998.SH"), _stock("600997.SH")]
+    else:
+        name, holiday = "测试组合", "2026-12-11"
+        proofs = builtin_applicability(DAY)["target_evidence"]
+        days = {"CN": BASIS, "HK": holiday}
+        calendar = {
+            "targets": days,
+            "target_evidence": {
+                market: proofs[market] | {"sessions": [target]}
+                for market, target in days.items()
+            },
+        }
+        monkeypatch.setattr(
+            daily_publisher, "builtin_applicability", lambda _day: calendar
+        )
+        reading = board(
+            f"{BASIS}T17:31",
+            f"{BASIS}T17:30+08:00",
+            [group(name, market=None, data_date=BASIS, temperature="热", version="v2")],
+        )
+        del reading["applicability"]
+        run("board", reading)
+        assert publish(at("17:33"))["revision"] == "v01"
+        rows = [_stock(), _stock("09999.HK") | {"market": "HK", "data_date": holiday}]
+    prior = read_json(state_path)["revision"]
+    calls_before = len(publisher_calls(reports))
+
+    _submit_members(run, name, rows, 36)
+    watermark = read_capture_watermark(reports, evidence, DAY)
+    snapshot = read_daily_json(reports, evidence, DAY)["classes"][name]
+    calendar_completion = completion == "layer2_calendar"
+    assert snapshot["status"] == ("interrupted" if calendar_completion else "complete")
+    assert (name in watermark["completed_classes"]) is not calendar_completion
+    assert publish(at())["status"] == "published"
+    assert len(publisher_calls(reports)) == calls_before + 1
+    revision = read_json(state_path)["revision"]
+    assert "collection_facts" in revision
+    facts = revision["collection_facts"]
+    if calendar_completion:
+        previous = prior["collection_facts"]
+        for field in ("board", "completed", "targets"):
+            assert facts[field] == previous[field]
+        assert previous["verified"] == []
+        assert facts["verified"] == [["long", name]]
+    else:
+        assert name in facts["completed"]
+
+
+@pytest.mark.parametrize("change", ["data_day", "added_class", "removed_class"])
+def test_board_change_calls_formal_entry(publisher_case, change):
+    _, reports, evidence, run, publish, _, parent = publisher_case
+    neutral = parent | {
+        "name": "测试未入选类",
+        "strength": 50,
+        "row_date": "2026-12-11",
+    }
+    initial = [parent] if change == "added_class" else [parent, neutral]
+    submit_boards(run, *initial)
+    _submit_members(run, parent["name"], [_stock()])
+    cutoff = at("18:40")
+    assert publish(cutoff)["revision"] == "v01"
+    rows = [parent]
+    if change != "removed_class":
+        rows.append(neutral | {"row_date": BASIS} if change == "data_day" else neutral)
+    run(
+        "board",
+        board(f"{BASIS}T18:40", f"{BASIS}T18:39+08:00", rows),
+        hour="18",
+        options=("--builtin-calendars",),
+    )
+    assert read_capture_watermark(reports, evidence, DAY)["completed_classes"] == [
+        parent["name"]
+    ]
+    assert publish(cutoff)["status"] == "published"
+    first, second = publisher_calls(reports)
+    assert first["cutoff"] == second["cutoff"] == cutoff.isoformat()
+    args = second["args"]
+    assert args[args.index("--corrects") + 1] == "v01"
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "missing_facts",
+        "failed",
+        "pointer_ahead",
+        "public_release",
+        "private_pin",
+        "pending",
+        "launch",
+    ],
+)
+def test_skip_requires_matching_published_state(publisher_case, boundary, monkeypatch):
+    import daily_publisher
+    import test_daily_class_json
+
+    home, reports, evidence, run, publish, release, parent = publisher_case
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    assert publish(at())["revision"] == "v01"
+    state_path = fixture_state(home) / f"{DAY}.publisher.json"
+    state = read_json(state_path)
+    launch_path = fixture_state(home) / f"{DAY}.launch.json"
+    owner = read_json(launch_path)
+    pin, private_pin = PIN, PRIVATE_PIN
+    if boundary == "missing_facts":
+        state["revision"].pop("collection_facts", None)
+        atomic_private(state_path, json.dumps(state).encode())
+    if boundary == "failed":
+        state["revision"].update(status="failed", reason="fixture failure")
+        atomic_private(state_path, json.dumps(state).encode())
+    if boundary == "pointer_ahead":
+        pointer = evidence / DAY / "latest-revision.json"
+        newer = read_json(pointer) | {"revision": "v02"}
+        atomic_private(pointer, json.dumps(newer).encode())
+        new_dir = evidence / DAY / "v02"
+        new_dir.mkdir(mode=0o700)
+        atomic_private(
+            new_dir / "report-verification.json",
+            json.dumps(newer | {"cutoff": at().isoformat()}).encode(),
+        )
+    if boundary == "public_release":
+        pin = "c" * 40
+    if boundary == "private_pin":
+        private_pin = "c" * 40
+        adapters = release.parent / "private-entry-releases"
+        new_entry = adapters / private_pin
+        new_entry.mkdir(mode=0o700)
+        (new_entry / "generate.py").write_bytes(
+            (adapters / PRIVATE_PIN / "generate.py").read_bytes()
+        )
+    if (pin, private_pin) != (PIN, PRIVATE_PIN):
+        atomic_private(
+            release, f"PIN = '{pin}'\nPRIVATE_ENTRY_PIN = '{private_pin}'\n".encode()
+        )
+    if boundary == "pending":
+        (evidence / DAY / "publication-pending.json").write_text("opaque")
+    if boundary == "launch":
+        prior = {key: owner[key] for key in ("launch", "tab", "terminal")}
+        owner = owner | {
+            "launch": "e" * 32,
+            "tab": "replacement-tab",
+            "terminal": "t2",
+            "created_ms": int(at().timestamp() * 1000),
+            "prior_launches": [
+                prior | {"session": None, "replaced_at": at().isoformat()}
+            ],
+        }
+        atomic_private(launch_path, json.dumps(owner).encode())
+        monkeypatch.setattr(test_daily_class_json, "NEW", owner["launch"])
+
+    before = read_capture_watermark(reports, evidence, DAY)
+    submit_held_observation(run, "17:41")
+    assert (
+        read_capture_watermark(reports, evidence, DAY)["watermark_seq"]
+        > before["watermark_seq"]
+    )
+    result = daily_publisher.publish_day(
+        home, DAY, at("17:42"), pin=pin, service=SERVICE
+    )
+    assert (result["status"], len(publisher_calls(reports))) == ("published", 2)
+    assert result["revision"] == ("v02" if boundary == "pointer_ahead" else "v01")
+    revision = read_json(state_path)["revision"]
+    assert "collection_facts" in revision
+    assert revision["launch"] == owner["launch"]
+
+
+def test_held_observation_does_not_call_formal_entry(publisher_case):
+    _, reports, evidence, run, publish, _, parent = publisher_case
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    assert publish(at())["revision"] == "v01"
+    before = read_capture_watermark(reports, evidence, DAY)
+    submit_held_observation(run, "17:41")
+    assert (
+        read_capture_watermark(reports, evidence, DAY)["held_revision"]
+        == before["held_revision"] + 1
+    )
+    result = publish(at("17:42"))
+    assert (result, len(publisher_calls(reports))) == (
+        {"status": "unchanged_facts", "revision": "v01"},
+        1,
+    )
+
+
+def test_unchanged_facts_still_retries_same_revision_delivery(
+    publisher_case,
+    monkeypatch,
+    delivery_host,  # noqa: F811
+):
+    home, reports, evidence, run, _, _, parent = publisher_case
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    next_reader = reports / f"{DAY}.html"
+    deliveries = []
+    monkeypatch.setattr(delivery_host, "PIN", PIN)
+
+    def deliver(_home, day, _launch, deadline, *, bounded):
+        assert bounded and deadline > 0
+        assert next_reader.is_file()
+        if day == DAY:
+            deliveries.append(day)
+            if len(deliveries) == 1:
+                raise ConnectionError("offline")
+        return {"day": day, "uploaded": True, "publisher_display": "verified"}
+
+    monkeypatch.setattr(delivery_host, "_boot_delivery", deliver)
+    results, _ = delivery_host.boot_sync(home, at("19:00"), bounded=True)
+    assert results[-1]["publication"] == {"status": "published", "revision": "v01"}
+    state_path = fixture_state(home) / f"{DAY}.publisher.json"
+    first_state = read_json(state_path)
+    assert first_state["icloud"]["status"] == "pending"
+    first_dirs = sorted((evidence / DAY).glob("v*"))
+    submit_held_observation(run, "19:01")
+    results, _ = delivery_host.boot_sync(home, at("19:02"), bounded=True)
+    assert results[-1]["uploaded"] is True
+    state = read_json(state_path)
+    assert state["processed_watermark"] != first_state["processed_watermark"]
+    assert state["display"]["status"] == "verified"
+    assert state["icloud"]["status"] == "uploaded"
+    assert deliveries == [DAY, DAY]
+    assert sorted((evidence / DAY).glob("v*")) == first_dirs
+    assert (results[-1]["publication"], len(publisher_calls(reports))) == (
+        {"status": "unchanged_facts", "revision": "v01"},
+        1,
+    )
 
 
 def test_publishes_committed_capture_after_original_tab_exits(publisher_case):
