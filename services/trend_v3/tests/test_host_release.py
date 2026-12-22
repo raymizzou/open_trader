@@ -1050,12 +1050,14 @@ def test_switch_installs_approved_sop_file_and_backs_up_original(
     )
     originals = {path.name: path.read_bytes() for path in (mini.sop, mini.pin)}
     body = mini.home.parent / "approved-sop.md"
-    body.write_text(
-        f"Use skill-releases/{target}/services/trend_v3.\n"
-        f"open_trader@{target}\n"
-        f"git -C . show {target}\n"
-        f'report_sha="{target}"\n'
-        'generate.py publish-report --release "$report_sha"\n'
+    body.write_bytes(
+        (
+            f"Use skill-releases/{target}/services/trend_v3.\r\n"
+            f"open_trader@{target}\r"
+            f"git -C . show {target}\n"
+            f'report_sha="{target}"\r\n'
+            'generate.py publish-report \\\r\n  --release "$report_sha"\r\n'
+        ).encode()
     )
     monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_a, **_kw: None)
     argv = ["--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
@@ -1085,19 +1087,45 @@ def test_switch_installs_approved_sop_file_and_backs_up_original(
 
 
 @pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
-def test_switch_rejects_invalid_sop_file_without_writes(mini, force):
+@pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
+@pytest.mark.parametrize(
+    "problem", ["wrong_snapshot", "prior_sha_in_prose", "crlf_release"],
+)
+def test_switch_rejects_invalid_sop_file_without_writes(
+    mini, force, apply, problem, release_cli, monkeypatch, capsys,
+):
     target = next_release(mini)
+    binding = f"Use skill-releases/{target}/services/trend_v3."
     body = mini.home.parent / "wrong-sop.md"
-    body.write_bytes(mini.sop.read_bytes())
+    if problem == "wrong_snapshot":
+        body.write_bytes(mini.sop.read_bytes())
+        expected = "SOP skill-releases bindings do not match"
+    elif problem == "prior_sha_in_prose":
+        body.write_bytes(f"{binding}\n旧版本为{mini.sha}的快照。\n".encode())
+        expected = "SOP still contains the prior SHA"
+    else:
+        body.write_bytes(
+            (
+                f"{binding}\r\n"
+                f'report_sha="{target}"\r\n'
+                'generate.py publish-report \\\r\n  --release "$wrong_var"\r\n'
+            ).encode()
+        )
+        expected = "SOP publish-report --release mismatch"
     before = tree_contents(mini.home)
-    args = ["switch", target, "--sop-file", str(body), "--apply"]
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_a, **_kw: None)
+    args = ["--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+            "--sop-file", str(body)]
+    if apply:
+        args.append("--apply")
     if force:
         args.append("--force")
 
-    code, result = run(mini, *args)
+    code = release_cli.main(args)
+    result = json.loads(capsys.readouterr().out)
 
     assert code == 1, result
-    assert "SOP skill-releases bindings do not match" in result["error"]
+    assert expected in result["error"]
     assert tree_contents(mini.home) == before
     assert not (mini.config / ".release.lock").exists()
     assert not (mini.releases / target).exists()

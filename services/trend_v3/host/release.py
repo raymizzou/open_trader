@@ -109,6 +109,11 @@ def inspect_snapshot(path):
             "detached": git(path, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"}
 
 
+def normalize_sop_newlines(text):
+    """Match the universal newlines used to read the installed SOP."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def verify_sop(text, sha, prior=None):
     if "private-entry-releases" in text:
         raise ReleaseError("SOP contains a private-entry-releases reference")
@@ -1271,7 +1276,7 @@ def switch(home, repo, args, sop=None, *, overridden_blockers=None):
             SHA_WORD, lambda match: sha if match[0] == prior else match[0],
             (config / SOP).read_text(),
         )
-        verify_sop(sop, sha, prior)
+    verify_sop(normalize_sop_newlines(sop), sha, prior)
     files = {
         PIN_FILE: (
             "from pathlib import Path\n"
@@ -1976,7 +1981,8 @@ def main(argv=None):
             sop = None
             if args.sop_file is not None:
                 sop = args.sop_file.read_bytes().decode("utf-8")
-                verify_sop(sop, require_sha(args.sha))
+                prior, _, _ = installed_pin(home / CONFIG)
+                verify_sop(normalize_sop_newlines(sop), require_sha(args.sha), prior)
             report = mutate(
                 home, args.apply, switch, args.repo.resolve(), args, sop, force=args.force,
             )
