@@ -1994,6 +1994,8 @@ def _continuing_manifests(scan, pools, cutoff):
 def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None):
     if group.get("direct_partial_note"):
         return False
+    if group.get("name") == "BTC" and group.get("class_source") == "daily_class_json":
+        return (group.get("coverage") or {}).get("state") == "complete"
     scans = [
         (scan, pool)
         for pool in pools

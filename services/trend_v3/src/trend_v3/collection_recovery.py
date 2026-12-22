@@ -24,7 +24,7 @@ from .paper_evidence import TAIPEI, instant, text
 
 POOL_KINDS = (
     "board_observations", "member_observations", "series_observations",
-    "subpool_observations", "held_observations",
+    "subpool_observations", "held_observations", "crypto_page_observations",
 )
 IDENTITY = ("market", "instrument_type", "instrument_id")
 FRAME_MAX_BYTES = 16_000_000
