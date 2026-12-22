@@ -980,3 +980,181 @@ def test_crypto_page_nested_frames_are_verified_and_omitted_from_offline_visual_
     evidence = json.loads(export.stdout)
     assert "BTC" not in evidence["classes"]
     assert "crypto_page_observations" not in evidence
+
+
+@pytest.mark.parametrize("boundary", ["capped-task", "newer-page"])
+def test_late_btc_page_cannot_change_committed_progress(host, boundary):
+    start(host)
+    root = submit(host, "BTC", [list_row(CAP), list_row(VOLUME)])
+    first = following(root)
+    if boundary == "capped-task":
+        retry(host, first, "09:33")
+        current = retry(host, first, "09:34")
+        late_step, late_name = first, CAP
+    else:
+        cap = enter(host, root, CAP, [], clock="09:32")
+        late_step, late_name = following(cap), VOLUME
+        current = enter(
+            host,
+            cap,
+            VOLUME,
+            [instrument("RSR", 20, data_date="2026-12-20", clock="09:34")],
+            clock="09:34",
+        )
+    before = committed(host)
+    late = submit(
+        host,
+        late_name,
+        [],
+        clock="09:33" if boundary == "newer-page" else "09:32",
+        parent=late_step["entered_via"],
+    )
+    assert late["status"] == "unverified" and late["complete"] is False
+    assert committed(host) == before
+    assert following(late) == following(current)
+    sibling = enter(host, current, VOLUME, [], clock="09:35")
+    if boundary == "capped-task":
+        assert not sibling["complete"]
+        assert [(gap["scope"], gap["reason"]) for gap in snapshot(host)["gaps"]] == [
+            (f"BTC/{first['task_id']}", "retry_cap"),
+        ]
+    else:
+        assert sibling["complete"]
+
+
+def test_btc_explicit_identity_conflict_is_kept_as_a_member_gap(host):
+    start(host)
+    result = submit(host, "BTC", [instrument("RSR", 20, status="conflicting_identity")])
+    assert not result["complete"] and result["drilldown_candidates"] == []
+    saved = snapshot(host)
+    assert saved["assets"] == saved["observations"] == []
+    assert ("BTC/RSR", "conflicting_identity") in {
+        (gap["scope"], gap["reason"]) for gap in saved["gaps"]
+    }
+    [record] = committed(host)["pool"]["crypto_page_observations"]
+    assert record["members"][0]["status"] == "conflicting_identity"
+
+
+@pytest.mark.parametrize(
+    ("fields", "status"),
+    [
+        pytest.param(
+            {"crypto_strength": 33, "temperature": "凉", "signals": []},
+            "complete",
+            id="above-short-threshold",
+        ),
+        pytest.param(
+            {"crypto_strength": 13, "temperature": "凉", "signals": []},
+            "subpools_pending",
+            id="within-short-threshold",
+        ),
+        pytest.param(
+            {"crypto_strength": 13, "temperature": "温", "signals": []},
+            "complete",
+            id="opposite-temperature",
+        ),
+        pytest.param(
+            {"crypto_strength": 13, "signals": []},
+            "partial",
+            id="missing-temperature",
+        ),
+        pytest.param({}, "subpools_pending", id="unscored-list"),
+        pytest.param(
+            {"row_type": "group", "crypto_strength": "-"},
+            "subpools_pending",
+            id="dash-marked-as-group",
+        ),
+    ],
+)
+def test_btc_navigation_uses_strength_instead_of_row_type(host, fields, status):
+    start(host)
+    name = "Smart Contract Platforms"
+    result = submit(host, "BTC", [list_row(name) | fields])
+    assert (result["status"], result["complete"]) == (status, status == "complete")
+    [record] = committed(host)["pool"]["crypto_page_observations"]
+    if status == "subpools_pending":
+        assert record["children"] == [name]
+        assert following(result)["entered_via"]["row"] == name
+        assert enter(host, result, name, [], clock="09:32")["complete"]
+    else:
+        assert record["children"] == []
+        if status == "complete":
+            assert following(result) is None
+        else:
+            assert following(result)["task_id"] == "root"
+
+
+def test_btc_probe_reuses_complete_tree_and_scans_changed_board(host):
+    row = btc_parent()
+    start(host, parent=row)
+
+    def probe(clock, parent=row):
+        return host.skill(
+            "probe",
+            board(f"{DAY}T{clock}", time("09:29"), [parent]),
+            extra=("--builtin-calendars",),
+        )
+
+    goto(host, "10:00")
+    assert probe("10:01")["reason"] == "pending_candidates"
+    host.skill(
+        "board",
+        board(f"{DAY}T10:02", time("09:29"), [row]),
+        extra=("--builtin-calendars",),
+    )
+    assert submit(host, "BTC", [], clock="10:03")["complete"]
+    goto(host, "11:00")
+    result = probe("11:01")
+    assert result["status"] == "unchanged" and not result["scan_required"]
+    changed = probe("11:02", row | {"strength": 1})
+    assert changed["scan_required"] and changed["reason"] == "board_head_changed"
+
+
+def test_btc_risk_flags_preserve_read_only_observations(host):
+    start(host)
+    result = submit(
+        host,
+        "BTC",
+        [
+            instrument("RSR", 20),
+            instrument("ETH", 15, leveraged=True),
+            instrument("SOL", 16, inverse_proxy=True),
+        ],
+    )
+    assert result["complete"]
+    saved = snapshot(host)
+    assert [row["instrument_id"] for row in saved["assets"]] == ["RSR"]
+    assert [
+        (row["instrument_id"], row["channel"], row["action"])
+        for row in saved["observations"]
+    ] == [
+        ("ETH", "read_only", "observe_short"),
+        ("SOL", "read_only", "observe_short"),
+    ]
+    assert {
+        row["instrument_id"]: row["channel"] for row in result["drilldown_candidates"]
+    } == {
+        "RSR": "binance_demo",
+        "ETH": "read_only",
+        "SOL": "read_only",
+    }
+
+
+def test_btc_risk_exclusion_survives_merging_the_same_identity(host):
+    start(host)
+    root = submit(host, "BTC", [instrument("ETH", 20), list_row(CAP)])
+    assert enter(
+        host,
+        root,
+        CAP,
+        [instrument("ETH", 20, clock="09:32", leveraged=True)],
+        clock="09:32",
+    )["complete"]
+    saved = snapshot(host)
+    assert saved["assets"] == []
+    [item] = saved["observations"]
+    assert (item["instrument_id"], item["channel"], item["paths"]) == (
+        "ETH",
+        "read_only",
+        [["BTC"], ["BTC", CAP]],
+    )

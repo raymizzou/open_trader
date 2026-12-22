@@ -110,10 +110,16 @@ def _btc_class(parent):
 
 
 def _btc_snapshot(captured, board, cutoff):
-    if not any(_btc_class(row) for row in (board or {}).get("rows", ())):
-        return None
+    parent = next(
+        (row for row in (board or {}).get("rows", ()) if _btc_class(row)), None,
+    )
     snapshot = (captured or {}).get("classes", {}).get("BTC")
-    if snapshot is not None and instant(snapshot["observed_at"]) <= cutoff:
+    if (
+        parent is not None and snapshot is not None
+        and snapshot["data_date"] == parent.get("row_date")
+        and strength_meets_direction(parent.get("strength"), snapshot["direction"])
+        and instant(snapshot["observed_at"]) <= cutoff
+    ):
         return snapshot
     return None
 

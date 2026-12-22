@@ -1155,3 +1155,65 @@ def test_other_classes_keep_visual_projection_and_late_calendar(btc_capture_buil
         "600999.SH",
     }
     assert [card["code"] for card in report["short"][0]["direct"]] == ["RSR"]
+
+
+@pytest.mark.parametrize(
+    ("target_date", "strength", "direction"),
+    [
+        (CRYPTO_DAY, 0, "short"),
+        (CRYPTO_BASIS, 85, "long"),
+    ],
+    ids=["date-advance", "direction-change"],
+)
+def test_btc_snapshot_requires_current_parent_date_and_direction(
+    btc_capture_builder,
+    target_date,
+    strength,
+    direction,
+):
+    from test_crypto_page_tree import btc_parent, goto, snapshot
+    from test_daily_tab_schedule import board
+
+    host, build = btc_capture_builder
+    sibling = group(
+        "测试股票",
+        market="CN",
+        data_date=CRYPTO_BASIS,
+        strength=86,
+        temperature="温",
+        version="v2",
+    )
+    start(host, siblings=[sibling])
+    assert submit(host, "BTC", [instrument("RSR", 20)])["complete"]
+    assert host.skill(
+        "members",
+        membership(
+            sibling["name"],
+            f"{CRYPTO_DAY}T09:32",
+            [_stock() | {"data_date": CRYPTO_BASIS}],
+        ),
+    )["complete"]
+    before, _, _ = _read_directory(build("matching-parent"))
+    assert [card["code"] for card in before["short"][0]["direct"]] == ["RSR"]
+
+    changed = btc_parent(strength, row_date=target_date, version="v3")
+    del changed["temperature"]
+    goto(host, "10:00")
+    result = host.skill(
+        "board",
+        board(f"{CRYPTO_DAY}T10:01", time("09:59"), [changed], complete=False),
+        extra=("--builtin-calendars",),
+    )
+    assert result["status"] == "partial"
+    assert snapshot(host)["status"] == "complete"
+    edition = build("changed-parent", cutoff=time("10:02"))
+    report, draft, _ = _read_directory(edition)
+    [btc] = [row for row in report[direction] if row["name"] == "BTC"]
+    assert btc["coverage"]["state"] == "pending" and btc["direct"] == []
+    assert btc["data_date"] == target_date
+    assert not (edition / "class-snapshots.json").exists()
+    assert [
+        row["id"] for row in draft["instruments"] if row["selected_new_position"]
+    ] == [
+        "600999.SH",
+    ]

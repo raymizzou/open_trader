@@ -2037,7 +2037,7 @@ def live_candidate_members(buckets, raw, parent):
 
 def drilldown_candidates(
     members, group, direction, *, subpool=None, subpool_identity=None,
-    proxy_mode="direct", delivery_path=None, publication_path=None,
+    proxy_mode="direct", delivery_path=None, publication_path=None, btc_page=False,
 ):
     candidates = []
     for member in members:
@@ -2051,15 +2051,18 @@ def drilldown_candidates(
         )
         if candidate is None:
             continue
-        if member.get("calendar_verified") is False:
+        risk_excluded = btc_page and any(
+            member.get(flag) is True for flag in MEMBER_RISK_FLAGS
+        )
+        if risk_excluded or member.get("calendar_verified") is False:
             invalidation = member.get("calendar_invalidation_reason")
             side = "short" if direction == "short" else "long"
             candidate.update(
                 channel="read_only", execution_mode="read_only",
                 action=f"observe_{side}",
                 reason=(
-                    "close_floor_not_met"
-                    if invalidation == "close_floor_not_met"
+                    "unsupported_channel_read_only" if risk_excluded
+                    else "close_floor_not_met" if invalidation == "close_floor_not_met"
                     else "unverified_market_calendar_read_only"
                 ),
             )
@@ -2861,11 +2864,15 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
             if key in navigation_names:
                 return None
             navigation_names.add(key)
-        if kind == "list":
-            if key != "大类资产":
-                children.append(name)
+            if key == "大类资产":
+                continue
+        raw_strength = row.get("crypto_strength")
+        if kind != "instrument" and (
+            raw_strength == "-" or (kind == "list" and raw_strength is None)
+        ):
+            children.append(name)
             continue
-        score = strength_score(row.get("crypto_strength"))
+        score = strength_score(raw_strength)
         signals = row.get("signals")
         temperature = row.get("temperature")
         if not (
@@ -2875,7 +2882,7 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
         ):
             return None
         in_range = strength_meets_direction(score, direction)
-        if kind == "group":
+        if kind != "instrument":
             if in_range and parent_temperature_direction_ok(
                 temperature, direction, row,
             ):
@@ -2905,6 +2912,8 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
             "section",
         )) | flags | {"strength": str(score), "hit": in_range
                       and TARGET_SIGNAL[direction] in signals})
+        if row.get("status") == CONFLICTING_IDENTITY:
+            members[-1]["status"] = CONFLICTING_IDENTITY
     identified = [(tuple(row[field] for field in IDENTITY), row) for row in members]
     raw_conflicts, alias_conflicts = member_identity_conflicts(identified)
     conflicts = raw_conflicts | alias_conflicts
@@ -2934,8 +2943,18 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
 
 def crypto_page_observation(args, payload, candidate, page_stamp, observed):
     records = crypto_committed_records(args)
-    progress, readings = crypto_live_progress(args, candidate, observed, records)
+    binding = crypto_page_scope(candidate)
+    # A late observation cannot reuse a task from older committed progress.
+    latest = max((
+        instant(record["observed_at"]) for record in records
+        if same_checkpoint_binding(record["binding"], binding)
+    ), default=observed)
+    progress, readings = crypto_live_progress(
+        args, candidate, max(latest, observed), records,
+    )
     result = {"status": "unverified", "complete": False, "crypto_tree": progress}
+    if observed < latest:
+        return result
     step = progress["next"]
     if (page_id := crypto_page_location(payload, step)) is None:
         return result
@@ -2943,6 +2962,13 @@ def crypto_page_observation(args, payload, candidate, page_stamp, observed):
         record["complete"] and record["page_id"] == page_id for record in readings
     ):
         return result
+    checkpoint = PageCheckpointStore(args.state.parent, args.day, binding=binding)
+    stop = checkpoint.load(f"BTC/{step['task_id']}")
+    if stop["skipped"]:
+        progress, _ = crypto_live_progress(
+            args, candidate, instant(stop["observed_at"]), records,
+        )
+        return result | {"crypto_tree": progress}
     path = [*step["navigation"], payload["breadcrumb"][-1]]
     rows = crypto_page_rows(payload, candidate, path, page_stamp, observed, args.day)
     children, members, retained, selected, gaps = rows or ([], [], [], [], [])
@@ -2952,7 +2978,7 @@ def crypto_page_observation(args, payload, candidate, page_stamp, observed):
             "sections", "strength_column", "self_row",
         )),
         "task_id": step["task_id"], "page_id": page_id, "path": path,
-        "binding": crypto_page_scope(candidate),
+        "binding": binding,
         "page_timestamp": page_stamp.isoformat(), "observed_at": observed.isoformat(),
         "complete": rows is not None and not gaps,
         "children": children, "members": retained, "selected_members": selected,
@@ -2967,7 +2993,7 @@ def crypto_page_observation(args, payload, candidate, page_stamp, observed):
         "raw_members": members,
         "drilldown_candidates": drilldown_candidates(
             selected if record["complete"] else (), "BTC", candidate["direction"],
-            delivery_path=path,
+            delivery_path=path, btc_page=True,
         ),
     }
 
@@ -5146,13 +5172,27 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             require_temperature=require_temperature,
         )
     }
-    if any(drilldown_candidate(
-        state, row, updated, class_version_key(row, current),
-        valid_date(row.get("row_date")), require_temperature=require_temperature,
-    ) for row in baseline["rows"] if (
-        row["name"] in eligible_classes
-        and row["name"] not in scope.get("passive_rank_classes", ())
-    )):
+    passive = scope.get("passive_rank_classes", ())
+    for row in baseline["rows"]:
+        name = row["name"]
+        if name not in eligible_classes or name in passive:
+            continue
+        pending = drilldown_candidate(
+            state, row, updated, class_version_key(row, current),
+            valid_date(row.get("row_date")), require_temperature=require_temperature,
+        )
+        if pending is None:
+            continue
+        if is_btc_class(name, row.get("market")):
+            history = list(crypto_board_history(boards))
+            parent = row | {"version_key": pending["version"]}
+            if candidate := crypto_candidate_from_history(history, parent):
+                progress, _ = crypto_live_progress(
+                    args, candidate, observed, pool.get("crypto_page_observations", ()),
+                    continuous_since=crypto_continuity_start(history),
+                )
+                if progress["complete"]:
+                    continue
         return "pending_candidates"
     board = baseline
     if "applicability" in payload:
@@ -5495,12 +5535,14 @@ def daily_class_path(name, scan):
 
 def daily_candidate_items(projected):
     candidates, gaps = {}, list(projected.get("daily_gaps", ()))
+    risk_exclusions = {}
+    crypto_tree = projected.get("crypto_page_tree")
     for row in projected.get("drilldown_candidates", ()):
         item = select_fields(row, (
             "path", "name", "signals", "channel", "instrument_id", "market",
             "code", "instrument_type", "data_date", "direction", "action", "reason",
         ))
-        if projected.get("crypto_page_tree"):
+        if crypto_tree:
             item.update(select_fields(row, ("temperature", "currency", "observed_at")))
             if not safe_identity(item["name"], None):
                 item["name"] = None
@@ -5515,17 +5557,22 @@ def daily_candidate_items(projected):
                 "detected_at": projected["observed_at"],
             })
         key = (
-            candidate_member_identity(item) if projected.get("crypto_page_tree")
+            candidate_member_identity(item) if crypto_tree
             else (item["market"], item["instrument_type"], item["instrument_id"])
         )
+        # Any verified path may exclude trading for the same BTC instrument.
+        if crypto_tree and any(row.get(flag) is True for flag in MEMBER_RISK_FLAGS):
+            risk_exclusions[key] = select_fields(item, ("channel", "action", "reason"))
         candidates.setdefault(key, {})[tuple(item["path"])] = item
 
     assets, observations = [], []
     if gaps or not projected.get("complete"):
         return assets, observations, gaps
-    for matches in candidates.values():
+    for key, matches in candidates.items():
         paths = sorted(matches)
         item = matches[paths[0]]
+        if key in risk_exclusions:
+            item.update(risk_exclusions[key])
         if len(paths) > 1:
             item["paths"] = [list(path) for path in paths]
         (observations if item["channel"] == "read_only" else assets).append(item)
@@ -5562,10 +5609,12 @@ def project_crypto_daily_class(evidence, day, pool, boards, parent, end, checkpo
         selected = record["selected_members"] if record["complete"] else ()
         for row in selected:
             accepted = drilldown_candidates(
-                [row], "BTC", direction, delivery_path=record["path"],
+                [row], "BTC", direction, delivery_path=record["path"], btc_page=True,
             )
             candidates.extend(
-                item | select_fields(row, ("temperature", "currency", "observed_at"))
+                item | select_fields(row, (
+                    "temperature", "currency", "observed_at", *MEMBER_RISK_FLAGS,
+                ))
                 for item in accepted
             )
     return {
