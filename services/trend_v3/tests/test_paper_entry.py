@@ -4754,11 +4754,8 @@ def test_published_order_refresh_preserves_report_binding(
         (source / name).write_bytes((host / name).read_bytes())
     launcher = tmp_path / ".config/trend-animals/run-daily.py"
     launcher.write_text('SPACE_ID = "sp00000000"\n')
-    private_pin = "4" * 40
-    private_entry_dir = launcher.parent / "private-entry-releases" / private_pin
-    private_entry = private_entry_dir / "generate.py"
-    private_entry.parent.mkdir(parents=True)
-    private_entry.write_text("# Synthetic private report entry.\n")
+    entry = source.parent / "report_entry/generate.py"
+    entry.parent.mkdir()
     identity = {"head": RELEASE, "dirty": ""}
 
     def git_identity(command, **kwargs):
@@ -4769,20 +4766,23 @@ def test_published_order_refresh_preserves_report_binding(
 
     monkeypatch.setattr(preparation.subprocess, "check_output", git_identity)
     output = tmp_path / "host-candidates"
-    assert preparation.prepare(
-        release, output, private_entry_pin=private_pin,
-    ) == RELEASE
+    with pytest.raises(ValueError, match="report_entry/generate.py is unavailable"):
+        preparation.prepare(release, output)
+    assert not output.exists()
+    entry.write_text("# Synthetic snapshot report entry.\n")
+    assert preparation.prepare(release, output) == RELEASE
     generated = (output / "daily_release.py").read_text()
     assert RELEASE in generated and str(release / "services/trend_v3") in generated
-    assert f"PRIVATE_ENTRY_PIN = {private_pin!r}" in generated
-    identity["head"] = "0" * 40
-    with pytest.raises(
-        ValueError, match="selected host release is not a clean exact-SHA checkout",
+    assert "PRIVATE_ENTRY_PIN" not in generated
+    for name, head, dirty in (
+        ("wrong-head", "0" * 40, ""), ("dirty", RELEASE, " M report_entry/generate.py"),
     ):
-        preparation.prepare(
-            release, tmp_path / "wrong-head", private_entry_pin=private_pin,
-        )
-    assert not (tmp_path / "wrong-head").exists()
+        identity.update(head=head, dirty=dirty)
+        with pytest.raises(
+            ValueError, match="selected host release is not a clean exact-SHA checkout",
+        ):
+            preparation.prepare(release, tmp_path / name)
+        assert not (tmp_path / name).exists()
 
 
 @pytest.mark.parametrize("slow_reader", [False, True])

@@ -165,15 +165,13 @@ def test_verify_passes_clean_release_and_checks_python_import(mini):
     assert "clean detached snapshot" in result["error"]
 
 
-def test_verify_checks_sop_bindings_and_preserves_private_reader_sha(mini):
+def test_verify_checks_sop_bindings_against_one_release_sha(mini):
     original = (
         f"skill-releases/{mini.sha}/services/trend_v3\n"
         f"open_trader@{mini.sha}\n指定的完整提交为 `{mini.sha}`\n"
         f"git -C /repo show {mini.sha}\n"
         f'report_sha="{mini.sha}"\n'
         'generate.py publish-report --release "$report_sha"\n'
-        f"private-entry-releases/{PRIVATE_SHA}/reader.py\n"
-        f"分组阅读器版本为 {PRIVATE_SHA}\n"
     )
     mini.sop.write_text(original)
     code, result = run(mini, "verify", "--sha", mini.sha)
@@ -186,6 +184,10 @@ def test_verify_checks_sop_bindings_and_preserves_private_reader_sha(mini):
         (original.replace('"$report_sha"', PRIVATE_SHA), "publish-report"),
         (original.replace("open_trader@" + mini.sha, "open_trader@" + PRIVATE_SHA),
          "open_trader@"),
+        (original.replace("git -C /repo show " + mini.sha,
+                          "git -C /repo show " + PRIVATE_SHA), "git -C"),
+        (original.replace(f"指定的完整提交为 `{mini.sha}`",
+                          f"指定的完整提交为 `{PRIVATE_SHA}`"), "specified commit"),
     ):
         mini.sop.write_text(bad)
         code, result = run(mini, "verify", "--sha", mini.sha)
@@ -846,8 +848,9 @@ def test_switch_dry_run_makes_zero_writes(mini):
 
 def test_switch_apply_updates_pin_sop_and_writes_verified_backup(mini):
     target = next_release(mini)
+    entry_dir = "services/trend_v3/report_entry"
     mini.sop.write_text(
-        mini.sop.read_text() + f"private-entry-releases/{PRIVATE_SHA}/reader.py\n"
+        mini.sop.read_text() + f"skill-releases/{mini.sha}/{entry_dir}\n"
     )
     originals = {path.name: path.read_bytes() for path in (mini.pin, mini.sop)}
     mini.pin.chmod(0o600)
@@ -863,7 +866,7 @@ def test_switch_apply_updates_pin_sop_and_writes_verified_backup(mini):
     assert f"PIN = '{target}'" in mini.pin.read_text()
     assert mini.sha not in mini.sop.read_text()
     assert target in mini.sop.read_text()
-    assert f"private-entry-releases/{PRIVATE_SHA}/" in mini.sop.read_text()
+    assert f"skill-releases/{target}/{entry_dir}" in mini.sop.read_text()
 
     backup = Path(result["backup_dir"])
     assert backup.parent == mini.config / "release-backups"
@@ -1025,14 +1028,169 @@ def host_upgrade(mini, *, lifecycle=False, publisher=False):
     return next_release(mini)
 
 
+def write_snapshot_entry(mini, contents=b"# synthetic report entry\n"):
+    entry = mini.service / "report_entry/generate.py"
+    entry.parent.mkdir(exist_ok=True)
+    entry.write_bytes(contents)
+
+
+def test_switch_installs_approved_sop_file_and_backs_up_original(
+    mini, monkeypatch, release_cli, capsys,
+):
+    write_snapshot_entry(mini)
+    target = host_upgrade(mini, publisher=True)
+    snapshot(mini, target)
+    (mini.config / "daily_publisher.py").write_bytes(b"# installed publisher\n")
+    mini.pin.write_text(mini.pin.read_text() + f"PRIVATE_ENTRY_PIN = {PRIVATE_SHA!r}\n")
+    mini.sop.write_text(
+        mini.sop.read_text()
+        + f"reader version {PRIVATE_SHA}\n"
+        + f"private-entry-releases/{PRIVATE_SHA}/generate.py\n"
+        + "Read PRIVATE_ENTRY_PIN from daily_release.py.\n"
+    )
+    originals = {path.name: path.read_bytes() for path in (mini.sop, mini.pin)}
+    body = mini.home.parent / "approved-sop.md"
+    body.write_text(
+        f"Use skill-releases/{target}/services/trend_v3.\n"
+        f"open_trader@{target}\n"
+        f"git -C . show {target}\n"
+        f'report_sha="{target}"\n'
+        'generate.py publish-report --release "$report_sha"\n'
+    )
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_a, **_kw: None)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+            "--sop-file", str(body)]
+    before = tree_contents(mini.home)
+    code = release_cli.main(argv)
+    preview = json.loads(capsys.readouterr().out)
+    assert code == 0, preview
+    assert preview["dry_run"] is True
+    assert "daily-report-sop.md" in preview["files"]
+    assert tree_contents(mini.home) == before
+
+    code = release_cli.main([*argv, "--apply"])
+    applied = json.loads(capsys.readouterr().out)
+    assert code == 0, applied
+    assert applied["verification"]["pin"] == target
+    assert applied["files"] == preview["files"]
+    assert mini.sop.read_bytes() == body.read_bytes()
+    assert "PRIVATE_ENTRY_PIN" not in mini.pin.read_text()
+    backup = Path(applied["backup_dir"])
+    manifest = json.loads((backup / "backup-manifest.json").read_bytes())
+    for name, data in originals.items():
+        assert (backup / name).read_bytes() == data
+        assert manifest["prior_changed_files"][name]["sha256"] == (
+            hashlib.sha256(data).hexdigest()
+        )
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
+def test_switch_rejects_invalid_sop_file_without_writes(mini, force):
+    target = next_release(mini)
+    body = mini.home.parent / "wrong-sop.md"
+    body.write_bytes(mini.sop.read_bytes())
+    before = tree_contents(mini.home)
+    args = ["switch", target, "--sop-file", str(body), "--apply"]
+    if force:
+        args.append("--force")
+
+    code, result = run(mini, *args)
+
+    assert code == 1, result
+    assert "SOP skill-releases bindings do not match" in result["error"]
+    assert tree_contents(mini.home) == before
+    assert not (mini.config / ".release.lock").exists()
+    assert not (mini.releases / target).exists()
+
+
+def test_switch_rejects_private_entry_pin_option(mini):
+    target = next_release(mini)
+    before = tree_contents(mini.home)
+
+    code, report = run(
+        mini, "switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply",
+    )
+
+    assert code == 1, report
+    assert "unrecognized arguments: --private-entry-pin" in report["error"]
+    assert tree_contents(mini.home) == before
+
+
+@pytest.mark.parametrize(
+    "problem", ["current_sha", "other_sha", "bare_path", "missing"],
+)
+def test_verify_rejects_private_entry_refs_and_missing_report_entry(mini, problem):
+    if problem == "missing":
+        private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"# prior private entry\n")
+        target = host_upgrade(mini, publisher=True)
+        bind_skill_release(mini, target)
+        mini.pin.write_text(
+            mini.pin.read_text() + f"PRIVATE_ENTRY_PIN = {PRIVATE_SHA!r}\n",
+        )
+        for source in (mini.service / "host").glob("*.py"):
+            (mini.config / source.name).write_bytes(source.read_bytes())
+        expected = "report_entry/generate.py"
+    else:
+        suffix = {"current_sha": f"{mini.sha}/generate.py",
+                  "other_sha": f"{PRIVATE_SHA}/generate.py", "bare_path": ""}[problem]
+        mini.sop.write_text(mini.sop.read_text() + f"private-entry-releases/{suffix}\n")
+        expected = "private-entry-releases"
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "verify")
+
+    assert code == 1, result
+    assert expected in result["error"]
+    assert tree_contents(mini.home) == before
+
+
+def test_post_move_switch_and_rollback_follow_one_sha(
+    mini, release_cli, monkeypatch, capsys,
+):
+    first_bytes = b"# synthetic entry for version X\n"
+    second_bytes = b"# synthetic entry for version Y\n"
+    assert first_bytes != second_bytes
+    write_snapshot_entry(mini, first_bytes)
+    first = host_upgrade(mini, publisher=True)
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_a, **_kw: None)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo)]
+
+    def invoke(*args):
+        code = release_cli.main([*argv, *args])
+        result = json.loads(capsys.readouterr().out)
+        assert code == 0, result
+        return result
+
+    def check_entry(sha, contents):
+        verified = invoke("verify", "--sha", sha)
+        assert verified["pin"] == sha
+        assert verified["sop_ok"] is True
+        service = Path(verified["service_root"])
+        assert service == mini.releases / sha / "services/trend_v3"
+        assert (service / "report_entry/generate.py").read_bytes() == contents
+        assert "PRIVATE_ENTRY_PIN" not in mini.pin.read_text()
+
+    invoke("switch", first, "--apply")
+    check_entry(first, first_bytes)
+    first_sop = mini.sop.read_bytes()
+    write_snapshot_entry(mini, second_bytes)
+    second = commit(mini.repo, "second report entry release")
+    applied = invoke("switch", second, "--apply")
+    check_entry(second, second_bytes)
+    assert mini.sop.read_bytes() == first_sop.replace(first.encode(), second.encode())
+    invoke("rollback", applied["backup_dir"], "--apply")
+    check_entry(first, first_bytes)
+    assert mini.sop.read_bytes() == first_sop
+
+
 @pytest.mark.parametrize("loaded", [False, True])
 def test_publisher_switch_and_rollback_restore_sync_state(
     mini, release_cli, monkeypatch, capsys, loaded,
 ):
+    write_snapshot_entry(mini)
     target = host_upgrade(mini, publisher=True)
-    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
-    private.parent.mkdir(parents=True)
-    private.write_text("# synthetic private entry\n")
     sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
     sync_plist.write_bytes(mini.plist.read_bytes())
     loaded_sync = mini.home.parent / "loaded-sync.plist"
@@ -1061,7 +1219,7 @@ def test_publisher_switch_and_rollback_restore_sync_state(
         )
         return code, json.loads(capsys.readouterr().out)
 
-    switch = ("switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply")
+    switch = ("switch", target, "--apply")
     code, blocked = invoke(*switch)
     assert code == 1 and "publication-pending.json" in blocked["error"], blocked
     assert pending.read_bytes() == b"unresolved"
@@ -1082,7 +1240,10 @@ def test_publisher_switch_and_rollback_restore_sync_state(
 
     code, switched = invoke(*switch)
     assert code == 0, switched
-    assert switched["verification"]["private_entry_pin"] == PRIVATE_SHA
+    assert "private_entry_pin" not in switched["verification"]
+    assert "PRIVATE_ENTRY_PIN" not in mini.pin.read_text()
+    service = mini.releases / target / "services/trend_v3"
+    assert (service / "report_entry/generate.py").is_file()
     assert switched["sync_loaded"] is loaded
     assert (mini.config / "daily_publisher.py").is_file()
     assert loaded_sync.exists() == loaded
@@ -1118,10 +1279,8 @@ def test_publisher_switch_and_rollback_restore_sync_state(
 def test_interrupted_publisher_switch_and_rollback_recover_sync(
     mini, release_cli, monkeypatch, capsys, loaded,
 ):
+    write_snapshot_entry(mini)
     target = host_upgrade(mini, publisher=True)
-    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
-    private.parent.mkdir(parents=True)
-    private.touch()
     sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
     sync_plist.write_bytes(mini.plist.read_bytes())
     loaded_sync = mini.home.parent / "loaded-sync.plist"
@@ -1141,7 +1300,7 @@ def test_interrupted_publisher_switch_and_rollback_recover_sync(
         interrupted.setattr(release_cli, "backup_release", interrupt_after_backup)
         with pytest.raises(KeyboardInterrupt):
             release_cli.main([
-                *argv, "switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply",
+                *argv, "switch", target, "--apply",
             ])
     rollback = [*argv, "rollback", "--apply"]
     with monkeypatch.context() as interrupted:
@@ -1167,17 +1326,15 @@ def test_interrupted_publisher_switch_and_rollback_recover_sync(
 def test_publisher_switch_reopens_only_after_verification_and_sync_restart(
     mini, release_cli, monkeypatch, capsys, force, outcome,
 ):
+    write_snapshot_entry(mini)
     initial = host_upgrade(mini, publisher=True)
-    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
-    private.parent.mkdir(parents=True)
-    private.write_text("# synthetic private entry\n")
     sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
     sync_plist.write_bytes(mini.plist.read_bytes())
     loaded_sync = mini.home.parent / "loaded-sync.plist"
     loaded_sync.write_bytes(sync_plist.read_bytes())
     monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_, **__: None)
     argv = ["--home", str(mini.home), "--repo", str(mini.repo)]
-    flags = ["--private-entry-pin", PRIVATE_SHA, "--apply"]
+    flags = ["--apply"]
     first = [*argv, "switch", initial, *flags]
 
     assert release_cli.main([*first, "--reopen-tab"]) == 1
@@ -1863,18 +2020,27 @@ def test_default_rollback_reloads_after_failed_switch_bootstrap(mini):
     assert data["launchd_reloaded"] is True
 
 
-def test_switch_preserves_private_reader_sharing_the_prior_release_sha(mini):
+def test_switch_rejects_private_reader_sharing_the_prior_release_sha(mini):
     target = next_release(mini)
+    original = mini.sop.read_text()
     private = (
         f"private-entry-releases/{mini.sha}/reader.py\n"
         f"分组阅读器版本为 `{mini.sha}`\n"
     )
-    mini.sop.write_text(mini.sop.read_text() + private)
+    mini.sop.write_text(original + private)
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "switch", target)
+
+    assert code == 1, result
+    assert "private-entry-releases" in result["error"]
+    assert tree_contents(mini.home) == before
+    mini.sop.write_text(original)
 
     code, result = run(mini, "switch", target, "--apply")
 
     assert code == 0, result
-    expected = f"Use skill-releases/{target}/services/trend_v3\n" + private
+    expected = f"Use skill-releases/{target}/services/trend_v3\n"
     assert mini.sop.read_text() == expected
     code, result = run(mini, "verify", "--sha", target, "--prior-sha", mini.sha)
     assert code == 0, result

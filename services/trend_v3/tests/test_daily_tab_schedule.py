@@ -5923,6 +5923,20 @@ def test_replace_tab_rejects_mixed_report_sop_pins(host, replacement):
     assert host.actions.tab_mutations == []
 
 
+@pytest.mark.parametrize(
+    "private_path", [f"{PIN}/generate.py", f"{'b' * 40}/generate.py", ""],
+    ids=["current-pin", "other-pin", "bare-path"],
+)
+def test_replace_tab_rejects_private_entry_sop_refs(host, replacement, private_path):
+    sop = host.config / "daily-report-sop.md"
+    sop.write_text(sop.read_text() + f"private-entry-releases/{private_path}\n")
+    receipt = replacement.launch_path.read_bytes()
+    with pytest.raises(host.launcher.DispatchError, match="SOP release does not match"):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert host.actions.tab_mutations == []
+    assert replacement.launch_path.read_bytes() == receipt
+
+
 @pytest.mark.parametrize("denial", ["codex", "sop", "protect", "receipt"])
 def test_replace_tab_static_denial_preserves_directory_listings(
     host, replacement, denial,
@@ -6188,13 +6202,13 @@ def test_replace_tab_quiesces_prelock_outgoing_terminal(
     ("quoted_literal", False),
     ("equals_literal", False),
     ("wrong_variable", False),
-    ("private_assignment", False),
-    ("private_argument", False),
+    ("other_release_assignment", False),
+    ("other_release_argument", False),
 ])
 def test_replace_tab_verifies_all_sop_release_bindings(
     host, replacement, binding, accepted,
 ):
-    old, private = "a" * 40, "b" * 40
+    old, other_release = "a" * 40, "b" * 40
     extra = {
         "valid": "",
         "valid_bare_path": "",
@@ -6206,21 +6220,19 @@ def test_replace_tab_verifies_all_sop_release_bindings(
         "empty_release": 'publish-report --release ""',
         "unquoted": f"report_sha={old}",
         "git_prose": f"指定的完整提交为 `{old}`",
-        "git_command": f'git -C "/project" show {private}',
+        "git_command": f'git -C "/project" show {other_release}',
         "literal": f"publish-report --release {old}",
         "quoted_literal": f"publish-report --release '{old}'",
         "equals_literal": f'publish-report --release="{old}"',
         "wrong_variable": 'publish-report --release "$wrong_var"',
-        "private_assignment": f'report_sha="{private}"',
-        "private_argument": f'publish-report --release "{private}"',
+        "other_release_assignment": f'report_sha="{other_release}"',
+        "other_release_argument": f'publish-report --release "{other_release}"',
     }[binding]
     sop = host.config / "daily-report-sop.md"
     sop.write_text("\n".join((
         f"skill-releases/{PIN}" + ("" if binding == "valid_bare_path" else "/"),
         f"open_trader@{PIN}",
         f"指定的完整提交为 `{PIN}`",
-        f"private-entry-releases/{private}",
-        f"分组阅读器版本为 {private}",
         f'report_sha="{PIN}"',
         "publish-report report revision " + chr(92),
         '  --release "$report_sha"',

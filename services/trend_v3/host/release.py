@@ -29,8 +29,6 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 SHA = r"[0-9a-f]{40}"
 SHA_WORD = rf"\b{SHA}\b"
 RELEASE_REF = rf"skill-releases/({SHA})\b"
-PRIVATE_REF = rf"private-entry-releases/({SHA})\b"
-PRIVATE_SOP = rf"(?:{PRIVATE_REF}|分组阅读器版本为\s*\x60?{SHA}\b)"
 CONFIG = Path(".config/trend-animals")
 SERVICE = Path("services/trend_v3")
 SKILLS = Path(".agents/skills")
@@ -112,14 +110,10 @@ def inspect_snapshot(path):
 
 
 def verify_sop(text, sha, prior=None):
-    allowed = {sha} | set(re.findall(PRIVATE_REF, text))
+    if "private-entry-releases" in text:
+        raise ReleaseError("SOP contains a private-entry-releases reference")
     if set(re.findall(RELEASE_REF, text)) != {sha}:
         raise ReleaseError("SOP skill-releases bindings do not match the release")
-    if set(re.findall(SHA_WORD, text)) - allowed:
-        raise ReleaseError("SOP contains an unexpected SHA")
-    if prior and prior != sha and prior in re.sub(PRIVATE_SOP, "", text):
-        raise ReleaseError("SOP still contains the prior SHA")
-
 
     shell = re.sub(r"\\\n", " ", text)
     for kind, pattern in (
@@ -144,6 +138,10 @@ def verify_sop(text, sha, prior=None):
             for double, single, bare in args
         ):
             raise ReleaseError("SOP publish-report --release mismatch")
+    if prior and prior != sha and prior in text:
+        raise ReleaseError("SOP still contains the prior SHA")
+    if set(re.findall(SHA_WORD, text)) != {sha}:
+        raise ReleaseError("SOP contains an unexpected SHA")
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -598,17 +596,9 @@ def verify(home, sha=None, prior=None, check_launchd=False, check_skills=True):
                 runtime_inputs(home, sop),
             )}
     if (service / "host" / PUBLISHER).is_file():
-        from prepare import require_private_entry
+        from prepare import require_report_entry
 
-        [private_pin] = [
-            ast.literal_eval(node.value)
-            for node in ast.parse((config / PIN_FILE).read_bytes()).body
-            if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == "PRIVATE_ENTRY_PIN"
-                for target in node.targets
-            )
-        ]
-        report["private_entry_pin"] = require_private_entry(config, private_pin)
+        require_report_entry(service)
         for name in HOST_SOURCES:
             if (config / name).read_bytes() != (service / "host" / name).read_bytes():
                 raise ReleaseError(f"installed {name} differs from the release")
@@ -1078,11 +1068,9 @@ def bootstrap(home):
     command("launchctl", "bootstrap", f"gui/{os.getuid()}", daily_plist(home))
 
 
-def prepare_files(home, snapshot, stage, args, private_pin):
+def prepare_files(home, snapshot, stage, args):
     flags = [f"--{name}" for name in ("with-lifecycle", "with-schedule")
              if getattr(args, name.replace("-", "_"))]
-    if private_pin is not None:
-        flags.extend(("--private-entry-pin", private_pin))
     command(
         sys.executable, "-B", snapshot / SERVICE / "host/prepare.py", snapshot, stage,
         *flags, env=os.environ | {"HOME": str(home), "GIT_OPTIONAL_LOCKS": "0"},
@@ -1255,7 +1243,7 @@ def reopen_tab_plan(config, day, force, interpreter):
     return {"day": day, "force": force, "command": [*argv, "--day", day]}
 
 
-def switch(home, repo, args, *, overridden_blockers=None):
+def switch(home, repo, args, sop=None, *, overridden_blockers=None):
     config = home / CONFIG
     sha = require_sha(args.sha)
     if args.reload_launchd and not args.with_schedule:
@@ -1270,14 +1258,6 @@ def switch(home, repo, args, *, overridden_blockers=None):
     cutover = publisher or installed_publisher
     if publisher and not installed_publisher and args.reopen_tab:
         raise ReleaseError("Publisher cutover requires the idle window before 16:00")
-    if publisher:
-        from prepare import require_private_entry
-
-        private_pin = require_private_entry(
-            config, getattr(args, "private_entry_pin", None),
-        )
-    else:
-        private_pin = None
     if overridden_blockers is not None and (not cutover or not args.apply):
         require_no_boot_writer(home)
         with ExitStack() as preview_locks:
@@ -1286,14 +1266,12 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 create=False,
             )
     prior, _, space = installed_pin(config)
-    current_sop = (config / SOP).read_text()
-    sop = re.sub(
-        rf"{PRIVATE_SOP}|{SHA_WORD}", lambda m: sha if m[0] == prior else m[0],
-        current_sop,
-    )
-    if re.findall(PRIVATE_REF, sop) != re.findall(PRIVATE_REF, current_sop):
-        raise ReleaseError("SOP private reader bindings changed")
-    verify_sop(sop, sha, prior)
+    if sop is None:
+        sop = re.sub(
+            SHA_WORD, lambda match: sha if match[0] == prior else match[0],
+            (config / SOP).read_text(),
+        )
+        verify_sop(sop, sha, prior)
     files = {
         PIN_FILE: (
             "from pathlib import Path\n"
@@ -1338,11 +1316,11 @@ def switch(home, repo, args, *, overridden_blockers=None):
             parent = config / "release-staging"
             parent.mkdir(mode=0o700, exist_ok=True)
             stage = parent / f"{sha}-{datetime.now():%Y%m%d%H%M%S%f}"
-            files.update(prepare_files(home, snapshot, stage, args, private_pin))
+            files.update(prepare_files(home, snapshot, stage, args))
         elif prepare:
             with tempfile.TemporaryDirectory(dir="/tmp") as trial:
                 stage = Path(trial) / "files"
-                files.update(prepare_files(home, snapshot, stage, args, private_pin))
+                files.update(prepare_files(home, snapshot, stage, args))
         runtime = check_runtime(
             service, (service / "pyproject.toml").read_text(),
             runtime_inputs(home, sop, files),
@@ -1976,7 +1954,7 @@ def main(argv=None):
     switch_args = commands.add_parser("switch")
     switch_args.add_argument("sha")
     switch_args.add_argument("--apply", action="store_true")
-    switch_args.add_argument("--private-entry-pin")
+    switch_args.add_argument("--sop-file", type=Path)
     verify_args.add_argument("--check-launchd", action="store_true")
     for flag in ("sync-host", "with-lifecycle", "with-schedule", "reload-launchd",
                  "skip-checkout", "force", "reopen-tab"):
@@ -1995,8 +1973,12 @@ def main(argv=None):
         elif args.command == "verify":
             report = verify(home, args.sha, args.prior_sha, args.check_launchd)
         elif args.command == "switch":
+            sop = None
+            if args.sop_file is not None:
+                sop = args.sop_file.read_bytes().decode("utf-8")
+                verify_sop(sop, require_sha(args.sha))
             report = mutate(
-                home, args.apply, switch, args.repo.resolve(), args, force=args.force,
+                home, args.apply, switch, args.repo.resolve(), args, sop, force=args.force,
             )
         elif args.command == "rollback":
             report = mutate(home, args.apply, rollback, args.repo.resolve(), args)
