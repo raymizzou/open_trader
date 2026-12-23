@@ -313,6 +313,7 @@ handoff, not approval or readiness; claim dots has started only with observed ev
 After publication, Main automatically launches a fresh independent reviewer in
 a visible native Herdr pane. Use the same task tab unless the route below names
 another location. Route by Main's verified live model and host.
+The reviewer's model must come from a different company than Main's model.
 
 - For any Codex or Gemini Main on Mini or Air, use Claude Code on `dmit-la`
   with `--model opus`, `--effort high` and `--permission-mode plan`, not in fast
@@ -324,8 +325,8 @@ another location. Route by Main's verified live model and host.
   `model_reasoning_effort="xhigh"`, `service_tier="default"`,
   `--sandbox read-only`, and `--ask-for-approval never`. Open it in an
   interactive tab in this project's space on that machine.
-- For any other Main, ask Ray once which reviewer to use, then record the answer
-  here through a PR.
+- For any other Main, use an approved reviewer model from a different company
+  than Main's model. If none is clear, ask Ray.
 - Ray's explicit choice for a task takes precedence.
 
 Use the personal delegation-channel SOP for host launch mechanics. Before
@@ -346,8 +347,8 @@ candidate object or staged index and prepares the Section 1 fixed inputs and
 Section 4 reviewer brief with the trust boundary and failure-recovery strategy.
 For an applicable change, include the approved user expectations checklist and
 plan so the reviewer can verify the scenarios and the approved architecture.
-The first code review uses a fresh independent session. Keep the three-role
-routing in effect as of 2026-12-16, the standing PR publication authorization
+The first code review uses a fresh independent session. Keep the reviewer
+routing listed above, the standing PR publication authorization
 from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
 `CI / required`, and separate merge and deployment approvals.
 Main records an evidence-based disposition for each finding in the Section 3

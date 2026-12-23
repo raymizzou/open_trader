@@ -263,7 +263,8 @@ and the existing-stack release checklist.
 Use [host/release.py](host/README.md#mini-release-cli) from a verified
 checkout to inspect, plan, apply, and verify an authorized Mini release. Run
 `status` and a dry-run `switch <SHA>`, then apply the switch as soon as Ray
-approves it. Do not wait for an idle window. If a blocker is reported, tell Ray;
+approves it. Do not wait for an idle window, except where a first-switch or
+first-installation rule below requires one. If a blocker is reported, tell Ray;
 do not use `--force` without explicit authorization. Record the reported backup
 directory and use it for an authorized rollback. Run the appropriate read-only checks below after either operation.
 
