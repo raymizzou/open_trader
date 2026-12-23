@@ -501,6 +501,10 @@ model and host.
   paths. Open it in an interactive tab in this project's `dmit-la` space, with a
   title that matches the development tab. Record the actual model ID from live
   readback. Do not fall back to Claude Code on Mini or Air.
+- For a Claude Main on `dmit-la`, use Codex `gpt-6.3-astra` on Mini or Air with
+  `model_reasoning_effort="xhigh"`, `service_tier="default"`,
+  `--sandbox read-only`, and `--ask-for-approval never`. Open it in an
+  interactive tab in this project's space on that machine.
 - For any other Main, ask Ray once which reviewer to use, then record the answer
   here through a PR.
 - Ray's explicit choice for a task takes precedence.

@@ -1,6 +1,6 @@
 # 2026-12-22 — 统一评审路由、切版时间与中文写作规则
 
-- Mini 和 Air 上的 Codex 或 Gemini Main 统一使用 `dmit-la` 上 Claude Code 的默认 Opus 做只读评审。其他 Main 先向 Ray 确认一次评审方。
+- Mini 和 Air 上的 Codex 或 Gemini Main 统一使用 `dmit-la` 上 Claude Code 的默认 Opus 做只读评审。`dmit-la` 上的 Claude Main 由 Mini 或 Air 上的 Codex `gpt-6.3-astra` `xhigh` 只读评审。其他 Main 先向 Ray 确认一次评审方。
 - Trend V3 切版获批后立即执行，不再等待空闲窗口。首次切换的专门条件、阻塞检查和 `--force` 授权保持不变。
 - 中文输出改用平实自然的表达，先说结论和实际影响。
 
