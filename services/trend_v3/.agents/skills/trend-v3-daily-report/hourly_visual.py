@@ -5973,6 +5973,11 @@ def sync_daily_json_from_hourly(
                     and prior.get("status") == "complete"
                 ):
                     continue
+                if (
+                    not btc and not partial_board and not retry_board
+                    and reason == "updating" and prior.get("status") == "complete"
+                ):
+                    continue
                 if partial_board and not retry_board and prior.get(
                     "status",
                 ) == "complete":
