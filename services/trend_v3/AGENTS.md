@@ -222,7 +222,8 @@ branch.
 
 After the first reviewable implementation passes the applicable focused checks,
 Main promptly publishes a normal PR and automatically starts a fresh, routed
-local independent read-only reviewer in a visible pane in the same task tab.
+local independent read-only reviewer in a visible pane in the same task tab
+unless the operator's rules name another location.
 Follow the [repository PR workflow](../../AGENTS.md#review-and-merge) for model
 routing and live identity and read-only checks. If a required check cannot be
 verified, stop before releasing review work.
@@ -261,9 +262,11 @@ and the existing-stack release checklist.
 
 Use [host/release.py](host/README.md#mini-release-cli) from a verified
 checkout to inspect, plan, apply, and verify an authorized Mini release. Run
-`status` and a dry-run `switch <SHA>` in the idle window before applying the
-switch. Record the reported backup directory and use it for an authorized
-rollback. Run the appropriate read-only checks below after either operation.
+`status` and a dry-run `switch <SHA>`, then apply the switch as soon as Ray
+approves it. Do not wait for an idle window, except where a first-switch or
+first-installation rule below requires one. If a blocker is reported, tell Ray;
+do not use `--force` without explicit authorization. Record the reported backup
+directory and use it for an authorized rollback. Run the appropriate read-only checks below after either operation.
 
 Select one public SHA for the release. Publisher runs `report_entry/generate.py`
 from that snapshot. At the first switch to this layout, check the active release

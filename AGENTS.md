@@ -195,10 +195,9 @@ the linked runbooks rather than repeated across instruction files.
 For English output, apply [ASD-STE100 writing principles](https://www.asd-ste100.org/about_STE.html):
 short, clear sentences, consistent terms, and explicit actions. Do not claim
 strict ASD-STE100 compliance without checking the full standard and dictionary.
-For Chinese output, use academic-paper rigor: lead with a concise summary,
-define key terms, support conclusions with evidence, and distinguish facts,
-inferences, and uncertainty. Adapt STE's clarity, concision, and consistent
-terminology to Chinese; do not treat its English dictionary as a Chinese standard.
+For Chinese output, use plain, natural language. Lead with the conclusion and
+its practical effect, explain necessary terms, and separate verified facts
+from inferences and unknowns.
 Use data, comparisons, or figures when they help substantiate the argument.
 Never invent evidence or citations. Match length and structure to the task;
 simple answers do not need a full paper format or unnecessary formality.
@@ -312,19 +311,14 @@ head/base, and record checks and pending review status. Publication is a review
 handoff, not approval or readiness; claim dots has started only with observed evidence.
 
 After publication, Main automatically launches a fresh independent reviewer in
-a visible native Herdr pane in the same task tab. Route by Main's verified live
-model.
+a visible native Herdr pane. Use the same task tab unless the operator's
+rules name another location.
 
-- For Gemini 4 Carbon (High) (`gemini-4-carbon-high`) and Gemini 4 Neon (High)
-  (`gemini-4-neon-high`), use Codex `gpt-6.3-astra` with
-  `model_reasoning_effort="xhigh"`, `service_tier="default"`,
-  `--sandbox read-only`, and `--ask-for-approval never`.
-- For GPT-6.3 Astra (`gpt-6.3-astra`), use
-  `agy --mode plan --model gemini-4-carbon-high` without Main permission-bypass
-  flags, including `--dangerously-skip-permissions`. Enforce external read-only
-  write protection on the reviewed files, worktree, and Git paths.
-- For other Main models, retain the existing approved reviewer policy unless
-  the user explicitly selects another model.
+The reviewer's model must come from a different company than Main's model.
+Choose the model, host, and launch settings from the operator's personal rules.
+If those rules do not name a reviewer for Main's verified model, ask the
+operator. An explicit user choice for a task takes precedence. Keep the reviewer
+read-only for the reviewed files, worktree, and Git paths.
 
 Use the personal delegation-channel SOP for host launch mechanics. Before
 releasing review work, verify Main's actual model and the reviewer's effective
@@ -344,8 +338,8 @@ candidate object or staged index and prepares the Section 1 fixed inputs and
 Section 4 reviewer brief with the trust boundary and failure-recovery strategy.
 For an applicable change, include the approved user expectations checklist and
 plan so the reviewer can verify the scenarios and the approved architecture.
-The first code review uses a fresh independent session. Keep the three-role
-routing in effect as of 2026-12-16, the standing PR publication authorization
+The first code review uses a fresh independent session. Keep the reviewer
+selection rule above, the standing PR publication authorization
 from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
 `CI / required`, and separate merge and deployment approvals.
 Main records an evidence-based disposition for each finding in the Section 3
