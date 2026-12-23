@@ -3,8 +3,10 @@
 These release candidates adapt the daily launcher, sync verifier and sync
 companion. Installation and activation require separate release authorization.
 
-`prepare.py RELEASE OUTPUT --private-entry-pin <PRIVATE_SHA> --with-lifecycle` reads Git identity and clean status from an immutable
-release named by its full commit. It copies these candidates into a new output
+`prepare.py RELEASE OUTPUT --with-lifecycle` reads Git identity and clean status
+from an immutable release named by its full commit. For a Publisher release, it
+requires an owner-controlled `report_entry/generate.py` in that snapshot. It
+copies these candidates into a new output
 folder and generates `daily_release.py`. It reads the existing launcher’s
 literal space ID or its installed `daily_release.py` binding without executing
 either file. The release set includes `run-daily.py`, `daily_sync.py`,
@@ -112,25 +114,41 @@ the [Mini release rules](../AGENTS.md#deployment-on-mini).
 
 ```sh
 python3.12 services/trend_v3/host/release.py status
-python3.12 services/trend_v3/host/release.py switch <SHA> --private-entry-pin <PRIVATE_SHA>
-python3.12 services/trend_v3/host/release.py switch <SHA> --private-entry-pin <PRIVATE_SHA> --apply
+python3.12 services/trend_v3/host/release.py switch <SHA>
+python3.12 services/trend_v3/host/release.py switch <SHA> --apply
 python3.12 services/trend_v3/host/release.py verify --sha <SHA> --prior-sha <PRIOR_SHA>
 ```
 
-For a Publisher release, supply its 40-character private entry SHA explicitly.
-The switch verifies the owner-controlled
-`private-entry-releases/<PRIVATE_SHA>/generate.py` and installs the host helpers
-and `PRIVATE_ENTRY_PIN` together. The SOP update in the CLI only changes public
-release references. Install the separately approved SOP body during deployment.
-For the first Publisher switch, wait until 15:00 work settles and switch
-before the 16:00 Taipei opener, with the daily tab idle.
+Select one public SHA. The switch installs the host helpers for that release
+and checks `report_entry/generate.py` in its snapshot. Later switches update
+the installed SOP's public SHA bindings together.
+
+For the first switch to this entry layout, check the active installation with
+its own release CLI. Obtain approval for the full SOP body, already bound to
+the target SHA. The body sets `private_entry_groups_dir="$service_dir/report_entry"`.
+Wait for an idle daily tab and for pending publications, actionable plans,
+trading activity and uncertain handoffs to settle. Preview the first command,
+then apply with the same approved SOP file.
+
+```sh
+python3.12 services/trend_v3/host/release.py switch <SHA> --sop-file <APPROVED_SOP> --reopen-tab
+python3.12 services/trend_v3/host/release.py switch <SHA> --sop-file <APPROVED_SOP> --reopen-tab --apply
+```
+
+The CLI verifies the supplied SOP before it creates files and backs up the
+installed SOP and `daily_release.py` byte for byte. If reopening fails or its
+outcome is unknown, stop and inspect the active release, SOP, previous tab and
+replacement intent. Preserve the pending state and any hourly delivery result.
+For the first installation of Publisher, wait until 15:00 work settles and
+switch before the 16:00 Taipei opener, with the daily tab idle.
 When switching to or rolling back from Publisher, the CLI stops
 `com.ray.trend507-sync` before checking for boot, companion, and manual-delivery
 writers or a pending publication. It restores the previous job state after
 verification. A failure before tab reopening restores the prior host files
 and job state.
 
-Use `--sync-host` when updating the installed launch and sync helpers. Add
+The switch prepares host files automatically for Publisher releases. For other
+releases, use `--sync-host` to update the installed launch and sync helpers. Add
 `--with-lifecycle` for the audited lifecycle patch. For a changed schedule, add
 `--with-schedule --reload-launchd` to both switch commands and
 `--check-launchd` to verification. Use `--skip-checkout` to require an existing
@@ -179,6 +197,22 @@ files and modes, and checks any reloaded schedule against the restored plist.
 It restores prior skill links and any static skill directories from the
 manifest. A rollback to a pre-sync state checks the restored entries against
 their backups. A rollback to a synced release also verifies the active links.
+
+To return to a release that predates `report_entry/`, keep the old entry files
+and the retained release snapshot. After the first switch, use that snapshot's
+`host/release.py rollback <BACKUP_DIR>` to check the recovery plan without
+`--apply`. An actual rollback requires separate approval. First check for
+pending publications, actionable plans, trading activity and uncertain
+handoffs. Close the tab on the active release after work settles. Keep its
+launch receipt and history. If you cannot verify closure, stop. Apply the
+rollback with the prior release's CLI, verify with the same CLI, then run the
+restored `run-daily.py --replace-tab --result-json`. Confirm `complete=true`,
+`old_tab_closed=true`, `hourly_delivery` of `sent` or `skipped_expired`, and a
+launch receipt bound to the restored SHA. Stop on an unknown or incomplete
+result. Keep all business state and delivery records for reconciliation.
+Keep the old entry directories through a full day of verified collection,
+publication and report consumption. Cleanup requires separate approval. After
+cleanup, rollback is limited to releases that contain `report_entry/`.
 
 `prune --keep 3` reports protected snapshots and suggests Git commands for
 eligible snapshots. Release links in either interactive skill root protect
@@ -244,7 +278,7 @@ RPC. If a close is uncertain, inspect the two tabs and the private launch
 receipts before acting.
 
 Prepare the schedule with
-`prepare.py RELEASE NEW_OUTPUT --private-entry-pin <PRIVATE_SHA> --with-lifecycle --with-schedule` after choosing
+`prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing
 the authorized clean release SHA. The optional schedule input is the installed
 owner-controlled `~/Library/LaunchAgents/com.ray.trend507-daily.plist`. Preparation
 checks the job label, trusted launcher argv, accepted legacy calendars and

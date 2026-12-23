@@ -265,15 +265,19 @@ checkout to inspect, plan, apply, and verify an authorized Mini release. Run
 switch. Record the reported backup directory and use it for an authorized
 rollback. Run the appropriate read-only checks below after either operation.
 
-For Publisher releases, pass `--private-entry-pin <PRIVATE_SHA>` with the
-operator-selected 40-character SHA. Make the first Publisher switch after the
-15:00 work settles and before the 16:00 Taipei opener, with the daily tab idle.
-The CLI stops the sync job before checking for active writers and unresolved
-publication. Install the
-separately approved private SOP body in the same deployment window. The
-scheduled tab collects frames and observations. Publisher owns scheduled
-publication. Held-position exit evidence remains pending between the #721 and
-#722 activations.
+Select one public SHA for the release. Publisher runs `report_entry/generate.py`
+from that snapshot. At the first switch to this layout, check the active release
+with its own CLI. Wait until the daily tab is idle and publication, actionable
+plans, trading activity and handoffs have settled. Prepare the complete SOP for
+the target SHA and obtain approval for its body. Preview
+`release.py switch <SHA> --sop-file <APPROVED_SOP> --reopen-tab`, then apply the
+same command with `--apply`. The CLI validates the supplied body before it writes
+any files, then backs up the installed SOP and release configuration. The CLI
+stops the sync job before checking for active writers and unresolved publication.
+For the first installation of Publisher, use the idle window after 15:00 work
+settles and before the 16:00 Taipei opener. The scheduled tab collects frames and
+observations. Publisher owns scheduled publication. Held-position exit evidence
+remains pending between the #721 and #722 activations.
 
 For an explicitly authorized force cutover, preview
 `release.py switch <SHA> --force [--reopen-tab] [--sync-host]` and add
@@ -321,20 +325,20 @@ using their immutable launch-bound `skill-releases/<LAUNCH_SHA>` snapshot.
    path above only with explicit authorization. Back up the installed files
    you will change. Point
    `PIN` and `SERVICE_ROOT` in `daily_release.py` to the approved release. In the
-   same switch, follow the scheduled SOP's full replacement rule. Update every
-   release SHA reference in the SOP as one set, including all `skill-releases/<SHA>/`
+   same switch, set `private_entry_groups_dir="$service_dir/report_entry"` in the
+   approved SOP. On later switches the CLI updates every release SHA reference as
+   one set, including all `skill-releases/<SHA>/`
    paths, `report_sha` passed to `publish-report --release`, the evidence-source
-   commit, and the `git -C` verification commit. Only if scripts in
-   `services/trend_v3/host/` changed, generate the candidate host files with
-   [host/prepare.py](host/prepare.py) and copy the updated files to the installed paths.
+   commit, and the `git -C` verification commit. The CLI prepares the Publisher
+   host files from the selected snapshot with [host/prepare.py](host/prepare.py).
    Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
    See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
 4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`) and every
    scheduled SOP release SHA reference from Step 3 identify `<SHA>`. Check all
    snapshot paths, the actual `publish-report --release` value, the evidence-source
-   commit, and the `git -C` verification commit. Confirm that the SHA of the
-   release being replaced is absent from the SOP (outside any unchanged
-   `private-entry-releases/` reference).
+   commit, and the `git -C` verification commit. Confirm that the SOP and the
+   snapshot's `report_entry/generate.py` are bound to the one selected release.
+   The previous SHA and references to the old entry directory must be absent.
    Use the actual scheduled and SOP Python interpreters with their configured
    import paths. Verify the required dependencies and confirm that the imported
    `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,
@@ -344,13 +348,19 @@ using their immutable launch-bound `skill-releases/<LAUNCH_SHA>` snapshot.
 With explicit rollback authorization, repeat the read-only check for in-flight
 work bound to the active pin. Defer rollback until that work has settled. If
 dependencies or Python requirements changed, reuse or restore the compatible
-prior interpreter and runtime environment. Restore `daily_release.py` (`PIN`
-and `SERVICE_ROOT`) and every scheduled SOP release SHA reference together to
-the retained snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
-Apply the same full replacement rule from Step 3. Restore any changed host files
-or schedule plist from the backups. Reload the job only if the schedule plist
-changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored scheduled
-and SOP interpreters.
+prior interpreter and runtime environment.
+
+For a rollback between releases that contain `report_entry/`, use the backup
+to restore `daily_release.py`, the scheduled SOP, and any changed host files or
+schedule plist together. Reload the job only if the schedule plist changed.
+Repeat Step 4 read-only against the restored SHA with its scheduled and SOP
+interpreters.
+
+For a rollback to a release that predates `report_entry/`, keep the old entry
+files and use the retained prior release's CLI and launcher. Follow the
+[rollback procedure](host/README.md#mini-release-cli) to reopen the verified
+release. After the old entry directories are deleted, rollback is limited to
+releases that contain `report_entry/`.
 
 By default keep three snapshots in total, the active snapshot and the two most
 recent prior snapshots. Also keep any snapshot referenced by the active `PIN`,

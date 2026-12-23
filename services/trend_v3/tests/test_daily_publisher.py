@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from test_daily_class_json import submit_boards
 from test_daily_tab_schedule import board, group
-from test_paper_entry import delivery_host as delivery_host
+from test_paper_entry import synthetic_delivery_host
 from test_report_inputs import BASIS, DAY, _stock, _submit_members
 from test_report_inputs import capture_builder as capture_builder
 from test_report_inputs import visual as visual
@@ -23,7 +23,6 @@ from trend_v3.paper_authority import read_json
 from trend_v3.paper_report import atomic_private
 
 PIN = "a" * 40
-PRIVATE_PIN = "b" * 40
 SERVICE = Path(__file__).resolve().parents[1]
 
 
@@ -36,7 +35,23 @@ def fixture_state(home):
 
 
 @pytest.fixture
-def publisher_case(capture_builder, monkeypatch):  # noqa: F811
+def snapshot_report_entry(tmp_path):
+    service = tmp_path / "service"
+    entry = service / "report_entry/generate.py"
+    entry.parent.mkdir(parents=True)
+    return service, entry
+
+
+@pytest.fixture
+def delivery_host(snapshot_report_entry, monkeypatch):
+    service, _ = snapshot_report_entry
+    with synthetic_delivery_host(monkeypatch) as host:
+        monkeypatch.setattr(host.daily_release, "SERVICE_ROOT", service)
+        yield host
+
+
+@pytest.fixture
+def publisher_case(capture_builder, snapshot_report_entry, monkeypatch):  # noqa: F811
     monkeypatch.syspath_prepend(str(SERVICE / "host"))
     import daily_publisher
 
@@ -44,12 +59,8 @@ def publisher_case(capture_builder, monkeypatch):  # noqa: F811
     home = reports.parents[3]
     config = fixture_state(home).parent
     release = config / "daily_release.py"
-    atomic_private(
-        release, f"PIN = '{PIN}'\nPRIVATE_ENTRY_PIN = '{PRIVATE_PIN}'\n".encode()
-    )
-    adapter = config / "private-entry-releases" / PRIVATE_PIN
-    adapter.mkdir(mode=0o700, parents=True)
-    script = adapter / "generate.py"
+    atomic_private(release, f"PIN = '{PIN}'\n".encode())
+    service, script = snapshot_report_entry
     script.write_text("""
 import fcntl
 import json
@@ -122,7 +133,7 @@ print(json.dumps(receipt))
             DAY,
             now,
             pin=PIN,
-            service=SERVICE,
+            service=service,
         )
 
     parent = group(
@@ -136,6 +147,93 @@ def publisher_calls(reports):
         json.loads(line)
         for line in (reports.parent / "publisher-calls.jsonl").read_text().splitlines()
     ]
+
+
+@pytest.mark.parametrize("entry_kind", ["file", "missing", "symlink"])
+def test_publisher_runs_release_report_entry(
+    publisher_case, snapshot_report_entry, monkeypatch, entry_kind,
+):
+    import daily_publisher
+
+    home, reports, _, run, _, _, parent = publisher_case
+    service, entry = snapshot_report_entry
+    if entry_kind != "file":
+        target = entry.with_name("other.py")
+        entry.rename(target)
+        if entry_kind == "symlink":
+            entry.symlink_to(target)
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    report = reports / f"{DAY}.html"
+    report.write_bytes(b"previous report")
+    publish = daily_publisher._publish
+    entries = []
+
+    def observe_entry(entry, service, *args):
+        entries.append((entry, service))
+        return publish(entry, service, *args)
+
+    monkeypatch.setattr(daily_publisher, "_publish", observe_entry)
+    result = daily_publisher.publish_day(home, DAY, at(), pin=PIN, service=service)
+    if entry_kind == "file":
+        assert entries == [(entry, service)]
+        assert result == {"status": "published", "revision": "v01"}
+        assert publisher_calls(reports)[0]["args"][:3] == [
+            "--service-dir", str(service), "publish-report",
+        ]
+    else:
+        assert result["status"] == "failed", result
+        assert entries == []
+        assert report.read_bytes() == b"previous report"
+        state = read_json(fixture_state(home) / f"{DAY}.publisher.json")
+        assert state["revision"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("transition", ["unchanged", "new_release", "resume"])
+def test_publisher_ignores_legacy_entry_state(
+    publisher_case, snapshot_report_entry, transition,
+):
+    import daily_publisher
+
+    home, reports, evidence, run, _, release, parent = publisher_case
+    service, _ = snapshot_report_entry
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    mode = reports.parent / "fake-mode"
+    journal = evidence / DAY / "publication-pending.json"
+    if transition == "resume":
+        mode.write_text("interrupt")
+    first = daily_publisher.publish_day(home, DAY, at(), pin=PIN, service=service)
+    assert first["status"] == ("failed" if transition == "resume" else "published")
+    state_path = fixture_state(home) / f"{DAY}.publisher.json"
+    state = read_json(state_path)
+    state["attempt"]["private_entry"] = "d" * 40
+    state["revision"]["private_entry"] = "d" * 40
+    atomic_private(state_path, json.dumps(state).encode())
+    if transition == "resume":
+        assert journal.read_text() == "opaque"
+        mode.unlink()
+    pin = "c" * 40 if transition == "new_release" else PIN
+    if pin != PIN:
+        atomic_private(release, f"PIN = '{pin}'\n".encode())
+
+    result = daily_publisher.publish_day(
+        home, DAY, at("17:41"), pin=pin, service=service,
+    )
+
+    if transition == "unchanged":
+        assert result == {"status": "unchanged"}
+        assert len(publisher_calls(reports)) == 1
+        return
+    assert result == {"status": "published", "revision": "v01"}
+    assert len(publisher_calls(reports)) == 2
+    state = read_json(state_path)
+    assert state["attempt"]["release"] == state["revision"]["release"] == pin
+    assert "private_entry" not in state["attempt"]
+    assert "private_entry" not in state["revision"]
+    receipt = read_json(evidence / DAY / "v01/report-verification.json")
+    assert receipt["source"]["commit"] == pin
+    assert not journal.exists()
 
 
 def submit_held_observation(run, clock):
@@ -331,12 +429,13 @@ def test_board_change_calls_formal_entry(publisher_case, change):
         "failed",
         "pointer_ahead",
         "public_release",
-        "private_pin",
         "pending",
         "launch",
     ],
 )
-def test_skip_requires_matching_published_state(publisher_case, boundary, monkeypatch):
+def test_skip_requires_matching_published_state(
+    publisher_case, snapshot_report_entry, boundary, monkeypatch,
+):
     import daily_publisher
     import test_daily_class_json
 
@@ -348,7 +447,7 @@ def test_skip_requires_matching_published_state(publisher_case, boundary, monkey
     state = read_json(state_path)
     launch_path = fixture_state(home) / f"{DAY}.launch.json"
     owner = read_json(launch_path)
-    pin, private_pin = PIN, PRIVATE_PIN
+    pin = PIN
     if boundary == "missing_facts":
         state["revision"].pop("collection_facts", None)
         atomic_private(state_path, json.dumps(state).encode())
@@ -367,18 +466,7 @@ def test_skip_requires_matching_published_state(publisher_case, boundary, monkey
         )
     if boundary == "public_release":
         pin = "c" * 40
-    if boundary == "private_pin":
-        private_pin = "c" * 40
-        adapters = release.parent / "private-entry-releases"
-        new_entry = adapters / private_pin
-        new_entry.mkdir(mode=0o700)
-        (new_entry / "generate.py").write_bytes(
-            (adapters / PRIVATE_PIN / "generate.py").read_bytes()
-        )
-    if (pin, private_pin) != (PIN, PRIVATE_PIN):
-        atomic_private(
-            release, f"PIN = '{pin}'\nPRIVATE_ENTRY_PIN = '{private_pin}'\n".encode()
-        )
+        atomic_private(release, f"PIN = '{pin}'\n".encode())
     if boundary == "pending":
         (evidence / DAY / "publication-pending.json").write_text("opaque")
     if boundary == "launch":
@@ -401,8 +489,9 @@ def test_skip_requires_matching_published_state(publisher_case, boundary, monkey
         read_capture_watermark(reports, evidence, DAY)["watermark_seq"]
         > before["watermark_seq"]
     )
+    service, _ = snapshot_report_entry
     result = daily_publisher.publish_day(
-        home, DAY, at("17:42"), pin=pin, service=SERVICE
+        home, DAY, at("17:42"), pin=pin, service=service,
     )
     assert (result["status"], len(publisher_calls(reports))) == ("published", 2)
     assert result["revision"] == ("v02" if boundary == "pointer_ahead" else "v01")
@@ -550,10 +639,10 @@ def test_formal_entry_owns_interrupted_recovery(publisher_case, unverified):
 
 
 @pytest.mark.parametrize(
-    "problem", ["superseded", "private_pin", "switch_after_build", "bad_capture"]
+    "problem", ["superseded", "entry_missing", "switch_after_build", "bad_capture"]
 )
 def test_failed_preflight_never_invokes_formal_entry(
-    publisher_case, monkeypatch, problem
+    publisher_case, snapshot_report_entry, monkeypatch, problem,
 ):
     import daily_publisher
 
@@ -565,9 +654,7 @@ def test_failed_preflight_never_invokes_formal_entry(
     old_report.write_text("existing report")
 
     def change_pin():
-        config.write_text(
-            f'PIN = "{PRIVATE_PIN}"\nPRIVATE_ENTRY_PIN = "{PRIVATE_PIN}"\n'
-        )
+        config.write_text(f'PIN = "{"b" * 40}"\n')
 
     def candidate(*args, **kwargs):
         if problem == "bad_capture":
@@ -578,8 +665,9 @@ def test_failed_preflight_never_invokes_formal_entry(
 
     if problem == "superseded":
         change_pin()
-    elif problem == "private_pin":
-        config.write_text(f'PIN = "{PIN}"\n')
+    elif problem == "entry_missing":
+        _, entry = snapshot_report_entry
+        entry.unlink()
     else:
         monkeypatch.setattr(daily_publisher, "_build", candidate)
     expected = "release_changed" if problem == "switch_after_build" else "failed"

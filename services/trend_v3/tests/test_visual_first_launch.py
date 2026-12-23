@@ -79,20 +79,21 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
         subprocess, "check_output",
         lambda command, **_: f"{PIN}\n" if "rev-parse" in command else "",
     )
-    private = config / "private-entry-releases" / PIN / "generate.py"
-    private.parent.mkdir(parents=True)
-    missing_candidate = tmp_path / "missing-private"
-    with pytest.raises(ValueError, match="private entry generate.py is unavailable"):
-        prepare.prepare(release, missing_candidate, private_entry_pin=PIN)
+    entry = service / "report_entry/generate.py"
+    entry.parent.mkdir()
+    missing_candidate = tmp_path / "missing-report-entry"
+    with pytest.raises(ValueError, match="report_entry/generate.py is unavailable"):
+        prepare.prepare(release, missing_candidate)
     assert not missing_candidate.exists()
-    private.write_text("# synthetic private entry\n")
-    for invalid in (None, "bad"):
-        with pytest.raises(ValueError, match="40-character"):
-            prepare.prepare(release, missing_candidate, private_entry_pin=invalid)
-        assert not missing_candidate.exists()
-    assert prepare.prepare(
-        release, output, private_entry_pin=PIN, with_schedule=True,
-    ) == PIN
+    other = tmp_path / "outside-entry.py"
+    other.write_text("# synthetic entry outside the release\n")
+    entry.symlink_to(other)
+    with pytest.raises(ValueError, match="path is not canonical"):
+        prepare.prepare(release, missing_candidate)
+    assert not missing_candidate.exists()
+    entry.unlink()
+    entry.write_text("# synthetic snapshot entry\n")
+    assert prepare.prepare(release, output, with_schedule=True) == PIN
     assert {p.name for p in output.iterdir()} == {
         "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_owner.py",
         "daily_release.py", "daily_wechat_probe.py", "daily_publisher.py",
@@ -104,12 +105,11 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
     }
     assert {p.name: p.read_bytes() for p in config.glob("*.py")} == initial
     assert f"SPACE_ID = {SPACE!r}" in (output / "daily_release.py").read_text()
-    assert f"PRIVATE_ENTRY_PIN = {PIN!r}" in (output / "daily_release.py").read_text()
+    assert "PRIVATE_ENTRY_PIN" not in (output / "daily_release.py").read_text()
     prior_job.write_bytes(plistlib.dumps(prior | {"RunAtLoad": True}))
     with pytest.raises(ValueError, match="daily job identity or trigger"):
         prepare.prepare(
-            release, tmp_path / "unsafe-candidate", private_entry_pin=PIN,
-            with_schedule=True,
+            release, tmp_path / "unsafe-candidate", with_schedule=True,
         )
     assert not (tmp_path / "unsafe-candidate").exists()
 
@@ -139,7 +139,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
     existing.chmod(0o720)
     writable_candidate = tmp_path / "writable-candidate"
     with pytest.raises(ValueError, match="not owner controlled"):
-        prepare.prepare(release, writable_candidate, private_entry_pin=PIN)
+        prepare.prepare(release, writable_candidate)
     assert not writable_candidate.exists()
     existing.chmod(0o700)
 

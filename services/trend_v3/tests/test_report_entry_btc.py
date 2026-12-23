@@ -1,0 +1,510 @@
+"""Offline BTC snapshot contracts for the daily report entry point."""
+
+import json
+import sys
+from datetime import timedelta
+from hashlib import sha256
+from importlib import import_module
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from test_crypto_page_tree import (
+    BASIS,
+    CAP,
+    DAY,
+    VOLUME,
+    btc_parent,
+    capture_dec22_tree,
+    enter,
+    instrument,
+    list_row,
+    new_board,
+    new_launch,
+    reading,
+    start,
+    submit,
+)
+from test_daily_tab_schedule import board, make_scheduled_host, tick_visible_wechat
+from test_paper_crypto_plan import PlanningOpenD, composite, demo_http, market_rules
+from test_paper_entry import session
+from test_report_inputs import btc_late_calendar
+
+from trend_v3.daily_class_store import read_capture_watermark
+from trend_v3.kelly_report import _opening_label
+from trend_v3.paper_approval import wave_readiness
+from trend_v3.paper_entry import PaperEntry
+from trend_v3.paper_evidence import instant
+from trend_v3.paper_exit import original_signal_consistent
+from trend_v3.paper_facts import (
+    plan_opening_strengths_verified,
+    previous_close_gap,
+    produce,
+    retained_bridge,
+)
+from trend_v3.report_inputs import build_report_inputs
+
+if TYPE_CHECKING:
+    from build_input import Sources, attach_class_page_evidence
+    from entry_groups import adjudicate, sort_key, value
+    from html_dom import Parser
+    from publish_report import publish
+
+RELEASE = "a" * 40
+SOURCE_RELEASE = "b" * 40
+
+
+
+@pytest.fixture(scope="module", autouse=True)
+def report_entry_imports():
+    service = Path(__file__).resolve().parents[1]
+    with pytest.MonkeyPatch.context() as imports:
+        for directory in (
+            service / ".agents/skills/trend-v3-daily-report",
+            service / "report_entry",
+        ):
+            imports.syspath_prepend(str(directory))
+            # Save each short name even if it is absent from the module cache.
+            for source in directory.glob("*.py"):
+                imports.setitem(sys.modules, source.stem, None)
+                del sys.modules[source.stem]
+
+        build_input = import_module("build_input")
+        entry_groups = import_module("entry_groups")
+        for name, binding in {
+            "Sources": build_input.Sources,
+            "attach_class_page_evidence": build_input.attach_class_page_evidence,
+            "adjudicate": entry_groups.adjudicate,
+            "sort_key": entry_groups.sort_key,
+            "value": entry_groups.value,
+            "Parser": import_module("html_dom").Parser,
+            "publish": import_module("publish_report").publish,
+        }.items():
+            imports.setitem(globals(), name, binding)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def offline_home(tmp_path, monkeypatch):
+    home = tmp_path / "offline-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
+
+
+def build_capture(
+    host,
+    path,
+    *,
+    clock="09:40:00",
+    source_revision="v01",
+    day=DAY,
+    basis=BASIS,
+    calendar=None,
+    launch="f" * 32,
+):
+    reports = host.root / "reports"
+    return build_report_inputs(
+        reports,
+        reports / "_evidence",
+        path,
+        day=day,
+        cutoff=f"{day}T{clock}+08:00",
+        launch=launch,
+        launched_at=f"{basis}T16:00:00+08:00",
+        revision=source_revision,
+        release=RELEASE,
+        source_release=SOURCE_RELEASE,
+        calendar=calendar,
+    )
+
+
+def publish_capture(root, capture):
+    info = publish(root, capture, RELEASE, SOURCE_RELEASE, [])
+    evidence = root / "reports/_evidence"
+    directory = evidence / info["report_date"] / info["revision"]
+    projection = json.loads((directory / "reader-projection.json").read_bytes())
+    selection = json.loads((directory / "selection-evidence.json").read_bytes())
+    return directory, projection, selection, info
+
+
+def positive_codes(directory):
+    reader = (directory / "reader-original.html").read_text()
+    return [
+        node.text().partition(" ·")[0].strip()
+        for block in Parser(reader).root.all(cls="entry-positive")
+        for node in block.all("h4", "reader-name")
+    ]
+
+
+def rsr_broker():
+    sdk, http = PlanningOpenD(), demo_http()
+    http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"].append(
+        market_rules("RSR", "1", "1", "5", maximum="100000"),
+    )
+    http.responses["GET", "/fapi/v1/ticker/price"] = {"symbol": "RSRUSDT", "price": "1"}
+    http.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": "RSRUSDT",
+        "markPrice": "1",
+    }
+    return composite(sdk, http), sdk, http
+
+
+def plan_from_publication(stage, published):
+    directory, projection, selection, info = published
+    evidence = directory.parents[1]
+    broker, sdk, http = rsr_broker()
+    cutoff = instant(info["cutoff"])
+    report, facts = produce(projection, selection, info, evidence, broker, cutoff)
+    scheduled = session() | {"date": info["report_date"]}
+    plan = PaperEntry(stage / "paper.sqlite", broker, scheduled).plan(
+        report,
+        facts,
+        now=cutoff,
+    )
+    assert not sdk.writes
+    assert all(method == "GET" for method, *_ in http.calls)
+    return plan
+
+
+def run_replay(stage, monkeypatch):
+    from trend_v3.kelly_paper_source import FrozenReport
+
+    home = stage / "replay-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
+    host = make_scheduled_host(stage / "collector", monkeypatch)
+    capture_dec22_tree(host)
+    capture = build_capture(host, stage / "capture")
+    publication = publish_capture(stage / "publisher", capture)
+    directory, projection, selection, info = publication
+    evidence = directory.parents[1]
+    rows = retained_bridge(projection, selection, info, evidence, for_paper=True)
+    [rsr] = rows
+    assert (rsr["identity"], rsr["state"], rsr["report_action"]) == (
+        "RSR",
+        "qualified",
+        "first_observation",
+    ), (rsr["state"], rsr["missing_fields"], rsr.get("parent_entry_gap"))
+    assert rsr["facts"]["display_events"]["value"] == ["凉转寒"]
+    assert positive_codes(directory) == ["RSR"]
+    assert not {"XPL", "ZETA", "O"} & {
+        item["instrument_id"]
+        for group in projection["short"] + projection["long"]
+        for item in group["direct"]
+    }
+    source = f"{DAY}/{info['revision']}/class-snapshots.json"
+    assert len(rsr["sources"]) == 1
+    assert rsr["sources"][0]["path"] == source
+    assert (
+        rsr["sources"][0]["sha256"]
+        == sha256((evidence / source).read_bytes()).hexdigest()
+    )
+    plan = plan_from_publication(stage, publication)
+    [line] = plan["lines"]
+    assert (line["code"], line["direction"]) == ("CC.RSRUSDT", "short")
+    assert plan_opening_strengths_verified(
+        projection,
+        selection,
+        rows,
+        plan,
+        evidence,
+        info,
+    )
+    cutoff = instant(info["cutoff"])
+    assert (
+        previous_close_gap(
+            projection,
+            rsr,
+            evidence,
+            opens_at=cutoff + timedelta(minutes=1),
+        )
+        is None
+    )
+    pool = host.root / "reports/_evidence" / DAY / "pool"
+    ready = wave_readiness(DAY, (projection, selection, info), cutoff, [pool])
+    assert ready["openings_ready"]
+    assert (
+        "BTC" in ready["ready_classes"] and "BTC" not in ready["pending_drill_classes"]
+    )
+    frozen = FrozenReport(projection, selection, info)
+    assert _opening_label(frozen, line, evidence) == ("BTC", rsr["name"], "RSR")
+    assert original_signal_consistent(frozen, line, evidence)
+    return {
+        "report_date": info["report_date"],
+        "revision": info["revision"],
+        "qualified": [rsr["identity"]],
+        "report_action": rsr["report_action"],
+        "display_events": rsr["facts"]["display_events"]["value"],
+        "opening_group": rsr["group"],
+        "openings": [line["code"]],
+        "excluded": ["XPL", "ZETA", "O"],
+        "retained_bridge": "verified",
+        "opening_strengths": "verified",
+        "previous_close_clock": "verified",
+        "ready": ready["ready_classes"],
+        "kelly_and_exit_origin": "verified",
+    }
+
+
+@pytest.fixture
+def capture_host(tmp_path, monkeypatch):
+    return make_scheduled_host(tmp_path / "collector", monkeypatch)
+
+
+def test_marked_btc_freezes_qualified_card_and_page_strength(tmp_path, capture_host):
+    start(capture_host)
+    assert submit(
+        capture_host,
+        "BTC",
+        [
+            instrument("RSR", 20, strength=97, signals=["凉转寒", "下行开始"]),
+            instrument("ETH", 7, strength=99),
+        ],
+    )["complete"]
+    capture = build_capture(capture_host, tmp_path / "capture")
+    directory, report, selection, info = publish_capture(
+        tmp_path / "publisher", capture
+    )
+    rows = selection["daily_bridge"]["observations"]
+    assert [(row["identity"], row["state"]) for row in rows] == [
+        ("ETH", "qualified"),
+        ("RSR", "qualified"),
+    ]
+    rsr = rows[1]
+    assert rsr["class_source"] == "daily_class_json"
+    assert rsr["class_page_evidence"]["class_page_strength"] == 20
+    assert rsr["class_page_evidence"]["state"] == "verified"
+    assert rsr["class_page_evidence"]["version"]
+    assert (rsr["target_day"], rsr["actual_day"], rsr["currency"]) == (
+        BASIS,
+        BASIS,
+        "USD",
+    )
+    assert value(rsr, "membership") is True
+    assert value(rsr, "current") == "寒"
+    assert value(rsr, "labels") == ["凉转寒", "下行开始"]
+    assert value(rsr, "eligibility") is True
+    assert "#$.classes.BTC.assets[" in rsr["facts"]["labels"]["source"]
+    assert sort_key(rows[0]) < sort_key(rows[1])
+    assert positive_codes(directory) == ["ETH", "RSR"]
+    assert retained_bridge(report, selection, info, directory.parents[1]) == rows
+
+
+def test_btc_read_only_cannot_be_upgraded_by_calendar_or_contract_route(
+    tmp_path, capture_host
+):
+    start(capture_host, calendar=False)
+    assert submit(capture_host, "BTC", [instrument("RSR", 20)])["complete"]
+    capture = build_capture(
+        capture_host, tmp_path / "capture", calendar=btc_late_calendar()
+    )
+    publication = publish_capture(tmp_path / "publisher", capture)
+    directory, _, selection, _ = publication
+    [row] = selection["daily_bridge"]["observations"]
+    assert row["class_source"] == "daily_class_json"
+    assert value(row, "membership") is True
+    assert value(row, "labels") == ["凉转寒"]
+    assert value(row, "eligibility") is False
+    assert row["report_contract_policy_applied"] is True
+    assert row["state"] == "rejected" and row["report_action"] == "none"
+    assert positive_codes(directory) == []
+    assert plan_from_publication(tmp_path, publication)["lines"] == []
+
+
+@pytest.mark.parametrize("group_name", ["Other crypto", "BTC"])
+def test_old_card_keeps_exact_page_evidence_and_contract_short_policy(group_name):
+    row = dict(
+        group=group_name,
+        code="ETH",
+        name="ETH",
+        identity="ETH",
+        market="CRYPTO",
+        instrument_type="crypto",
+        currency="USD",
+        direction="short",
+        target_day=BASIS,
+        actual_day=BASIS,
+        report_date=DAY,
+        version="v01",
+        facts={},
+    )
+    receipt = dict(
+        state="verified",
+        source="fixture",
+        identity="ETH",
+        group=group_name,
+        market="CRYPTO",
+        instrument_type="crypto",
+        version="v01",
+        scope_date=DAY,
+        data_date=BASIS,
+    )
+    row["facts"].update(
+        membership=receipt | {"value": True},
+        current=receipt | {"value": "寒"},
+        labels=receipt | {"value": ["凉转寒"]},
+        eligibility=receipt
+        | {"value": False, "eligibility_scope": "spot_shortability"},
+    )
+    row["observation_route"] = receipt | {
+        "policy": "private-contract-short-observation/v1",
+        "mode": "contract_short",
+        "state": "authorized",
+    }
+    sources = Sources()
+    record = receipt | {
+        "code": "ETH",
+        "direction": "short",
+        "report_date": DAY,
+        "class_page_version": "v2",
+        "class_page_strength": 20,
+        "class_page_position": 1,
+    }
+    sources.page_visual.append(
+        (
+            {"schema": "private-visual-observations/v1", "records": [record]},
+            "fixture-scores.json",
+        )
+    )
+    attach_class_page_evidence([row], sources)
+    qualified = adjudicate(row)
+    assert "class_source" not in qualified and qualified["state"] == "qualified"
+    assert qualified["report_contract_policy_applied"]
+    assert qualified["class_page_evidence"]["source"] == "fixture"
+    assert value(qualified, "eligibility") is False
+    row["facts"]["eligibility"]["eligibility_scope"] = "report_policy"
+    assert adjudicate(row)["state"] == "rejected"
+    attach_class_page_evidence([row], Sources())
+    assert row["class_page_evidence"] is None
+    assert "class_page_strength" in adjudicate(row)["missing_fields"]
+
+
+def test_live_shaped_tree_freezes_and_replays_to_opener(tmp_path, monkeypatch):
+    result = run_replay(tmp_path, monkeypatch)
+    assert result["qualified"] == ["RSR"] and result["openings"] == ["CC.RSRUSDT"]
+
+
+def test_publisher_editions_follow_committed_btc_business_changes(
+    tmp_path, capture_host
+):
+    root = tmp_path / "publisher"
+    start(capture_host)
+    first = submit(capture_host, "BTC", [list_row(CAP), list_row(VOLUME)])
+    assert not first["complete"]
+
+    def publish_at(label, clock, source_revision, **options):
+        capture = build_capture(
+            capture_host,
+            tmp_path / label,
+            clock=clock,
+            source_revision=source_revision,
+            **options,
+        )
+        return publish_capture(root, capture)
+
+    _, _, _, initial = publish_at("initial", "09:31:10", "v01")
+    assert initial["revision"] == "v01"
+    progress = enter(
+        capture_host, first, CAP, [instrument("RSR", 20, clock="09:32")], clock="09:32"
+    )
+    assert not progress["complete"]
+    _, _, _, pending = publish_at("progress", "09:33:00", "v02")
+    assert pending["revision"] == "v01"
+
+    new_launch(capture_host)
+    resumed = new_board(capture_host, "10:01", btc_parent())
+    _, _, _, switched = publish_at("new-tab", "10:02:00", "v03", launch="e" * 32)
+    assert switched["revision"] == "v01"
+    assert enter(
+        capture_host,
+        resumed,
+        VOLUME,
+        [],
+        clock="10:03",
+        page_timestamp=f"{DAY}T10:01:00+08:00",
+    )["complete"]
+    finished, _, _, completed = publish_at("complete", "10:04:00", "v04")
+    assert completed["revision"] == "v02"
+    assert positive_codes(finished) == ["RSR"]
+    new_board(capture_host, "10:05", btc_parent(version="v3"))
+    _, _, _, duplicate = publish_at("repeat", "10:06:00", "v05")
+    assert duplicate["revision"] == "v02"
+
+    following_day = "2026-12-23"
+    capture_host.tick(f"{DAY}T16:00")
+    advanced = btc_parent(data_date=DAY, row_date=DAY, version="v4")
+    capture_host.skill(
+        "board",
+        board(f"{DAY}T16:01", f"{DAY}T15:45:00+08:00", [advanced]),
+        extra=("--builtin-calendars",),
+    )
+    tick_visible_wechat(capture_host, f"{following_day}T09:00")
+    capture_host.skill(
+        "board",
+        board(
+            f"{following_day}T09:31",
+            f"{following_day}T09:30:00+08:00",
+            [advanced | {"version": "v5"}],
+        ),
+        extra=("--builtin-calendars",),
+    )
+    reports = capture_host.root / "reports"
+    watermark = read_capture_watermark(reports, reports / "_evidence", following_day)
+    assert watermark["completed_classes"] == []
+    assert capture_host.skill(
+        "members",
+        reading(
+            "BTC",
+            [
+                instrument(
+                    "RSR",
+                    20,
+                    data_date=DAY,
+                    observed_at=f"{following_day}T09:32:00+08:00",
+                )
+            ],
+            observed_at=f"{following_day}T09:32:00+08:00",
+            page_timestamp=f"{following_day}T09:30:00+08:00",
+            class_version="v5",
+        ),
+    )["complete"]
+    watermark = read_capture_watermark(reports, reports / "_evidence", following_day)
+    assert watermark["completed_classes"] == ["BTC"]
+    destination, _, advanced_selection, advanced_info = publish_at(
+        "new-data-day",
+        "09:33:00",
+        "v01",
+        day=following_day,
+        basis=DAY,
+    )
+    assert advanced_info["report_date"] == following_day
+    assert advanced_info["revision"] == "v01"
+    [row] = advanced_selection["daily_bridge"]["observations"]
+    assert (row["actual_day"], row["state"]) == (DAY, "qualified")
+    assert positive_codes(destination) == ["RSR"]
+    assert positive_codes(finished) == ["RSR"]
+
+
+@pytest.mark.parametrize("risk", ["leveraged", "inverse_proxy"])
+def test_btc_risk_flags_exclude_opening_through_private_publication(
+    tmp_path, capture_host, risk
+):
+    start(capture_host)
+    assert submit(
+        capture_host,
+        "BTC",
+        [
+            instrument("RSR", 20),
+            instrument("ETH", 15, **{risk: True}),
+        ],
+    )["complete"]
+    capture = build_capture(capture_host, tmp_path / "risk-capture")
+    publication = publish_capture(tmp_path / "publisher", capture)
+    directory, _, selection, _ = publication
+    rows = {row["identity"]: row for row in selection["daily_bridge"]["observations"]}
+    assert rows["RSR"]["state"] == "qualified"
+    assert (rows["ETH"]["state"], rows["ETH"]["report_action"]) == ("rejected", "none")
+    assert value(rows["ETH"], "eligibility") is False
+    assert positive_codes(directory) == ["RSR"]
+    plan = plan_from_publication(tmp_path, publication)
+    assert [line["code"] for line in plan["lines"]] == ["CC.RSRUSDT"]
