@@ -108,8 +108,9 @@ iCloud upload and broker acceptance require their own authorized verification.
 
 ## Mini release CLI
 
-From a verified checkout, use Python 3.12 and run these commands during the
-Mini idle window. First confirm exact main CI and deployment authorization in
+From a verified checkout, use Python 3.12 and run these commands. Apply an
+approved switch without waiting for an idle window, except where a first-switch
+rule below requires one. First confirm exact main CI and deployment authorization in
 the [Mini release rules](../AGENTS.md#deployment-on-mini).
 
 ```sh
