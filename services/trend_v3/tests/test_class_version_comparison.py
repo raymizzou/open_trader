@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from test_daily_tab_schedule import replacement as replacement
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
+from trend_v3.collection_recovery import PageCheckpointStore
 from trend_v3.daily_class_store import read_daily_json, upsert_class
 from trend_v3.paper_approval import wave_readiness
 
@@ -353,3 +355,302 @@ def test_daily_class_page_only_change_keeps_business_snapshot(tmp_path, kind):
     assert put(refreshed | {"strength": 18, "observed_at": mark("17:42")})[
         "outcome"
     ] == "updated"
+
+
+def capture_class_read(visual, args, state, action, payload):  # noqa: F811
+    args = SimpleNamespace(**(vars(args) | {"action": action}))
+    observed = visual.instant(payload["observed_at"])
+    candidate = None
+    if action == "board":
+        payload = visual.with_builtin_applicability(payload, args.day, enabled=True)
+        result = visual.board_observation(state, args, payload, observed)
+    else:
+        candidate = state["active"]["candidates"][payload["group"]]
+        result = visual.members_observation(state, args, payload, observed)
+    ref = visual.archive_visual(
+        args,
+        payload,
+        result,
+        observed,
+        candidate,
+        visual.instant(mark("16:00", args.slot[:10])),
+        state,
+    )
+    visual.sync_daily_json_from_hourly(args, payload, result, state, ref)
+    return result
+
+
+def release_class_args(tmp_path, hour, **fields):
+    args = replay_args(tmp_path, hour, **fields)
+    args.state = tmp_path / "reports/_evidence/.hourly-visual.json"
+    return args
+
+
+def release_board(clock, rows, *, page=None, date=TRADE):
+    return board(f"{date}T{clock}", page or mark(clock, date), rows)
+
+
+@pytest.mark.parametrize("previous", [None, "a" * 40], ids=["unversioned", "pinned"])
+def test_release_switch_reopens_completed_class(
+    visual, tmp_path, monkeypatch, previous  # noqa: F811
+):
+    current = previous
+    monkeypatch.setattr(
+        visual, "collector_release_identity", lambda: current, raising=False
+    )
+    args = release_class_args(tmp_path, "17")
+    rows = [parent(version="same"), parent(name="港股", version="same")]
+    names = [row["name"] for row in rows]
+    state = {} if previous is None else {"completed_release": previous}
+
+    def capture_board(args, clock, *, date=TRADE):
+        return capture_class_read(
+            visual, args, state, "board", release_board(clock, rows, date=date)
+        )
+
+    def capture_members(args, name, identifier, clock):
+        payload = membership(
+            name,
+            f"{TRADE}T{clock}",
+            [member(identifier, market="HK", data_date=TRADE, signals=["温转热"])],
+            page_timestamp=state["active"]["page_timestamp"],
+            class_version="same",
+        )
+        assert capture_class_read(visual, args, state, "members", payload)[
+            "raw_complete"
+        ]
+
+    assert capture_board(args, "17:31")["candidates"] == names
+    for name in names:
+        capture_members(args, name, "0001.HK", "17:32")
+    assert set(state["completed"]) == set(names)
+    evidence = args.state.parent
+    before = read_daily_json(evidence.parent, evidence, DAY)["classes"][NAME]
+    assert before["status"] == "complete"
+
+    current = "b" * 40
+    next_args = release_class_args(tmp_path, "18")
+    next_args.launch = "b" * 32
+    switched = capture_board(next_args, "18:31")
+    reasons = {row["name"]: row["reason"] for row in switched["class_decisions"]}
+    assert switched["candidates"] == names, reasons
+    assert not state["completed"]
+    assert state["completed_release"] == current
+    assert visual.instant(state["release_since"]) == visual.instant(mark("18:31"))
+    for name in names:
+        capture_members(next_args, name, "0002.HK", "18:32")
+    after = read_daily_json(evidence.parent, evidence, DAY)["classes"][NAME]
+    assert after["status"] == "complete"
+    assert [
+        item["instrument_id"] for item in after["assets"] + after["observations"]
+    ] == [
+        "0002.HK",
+    ]
+
+    same = release_class_args(tmp_path, "19")
+    same.launch = "c" * 32
+    continued = capture_board(same, "19:31")
+    assert {item["reason"] for item in continued["class_decisions"]} == {
+        "already_completed"
+    }
+    assert visual.instant(state["release_since"]) == visual.instant(mark("18:31"))
+    next_day = release_class_args(tmp_path, "17", day="2026-12-16", observed_day=DAY)
+    assert capture_board(next_day, "17:31", date=DAY)["candidates"] == names
+    assert not state["completed"]
+    assert visual.instant(state["release_since"]) == visual.instant(mark("18:31"))
+
+
+def test_release_switch_probe_requests_board_on_unchanged_page(
+    visual, tmp_path, monkeypatch  # noqa: F811
+):
+    current = "a" * 40
+    monkeypatch.setattr(
+        visual, "collector_release_identity", lambda: current, raising=False
+    )
+    args = release_class_args(tmp_path, "17")
+    state = {"completed_release": current}
+    rows = [parent(strength=50, temperature="平")]
+    assert (
+        capture_class_read(visual, args, state, "board", release_board("17:31", rows))[
+            "candidates"
+        ]
+        == []
+    )
+    args = release_class_args(tmp_path, "18")
+    payload = release_board("18:01", rows, page=mark("17:31"))
+    slot = visual.instant(args.slot)
+    observed = visual.instant(payload["observed_at"])
+    launched = visual.instant(mark("16:00"))
+    control = visual.probe_observation(state, args, payload, slot, observed, launched)
+    assert control["status"] == "unchanged" and not control["scan_required"]
+
+    current = "b" * 40
+    changed = visual.probe_observation(state, args, payload, slot, observed, launched)
+    assert changed["scan_required"] and changed["reason"] == "release_changed", changed
+    unverified = payload | {"group": "wrong"}
+    assert (
+        visual.probe_observation(state, args, unverified, slot, observed, launched)[
+            "reason"
+        ]
+        == "unverified_scope"
+    )
+
+
+def test_release_switch_reuse_plan_collects_prior_release_work(
+    visual, tmp_path, monkeypatch  # noqa: F811
+):
+    current = "a" * 40
+    monkeypatch.setattr(
+        visual, "collector_release_identity", lambda: current, raising=False
+    )
+    args = release_class_args(tmp_path, "17")
+    rows = [parent(version="same"), parent(name="港股", version="same")]
+    state = {"completed_release": current}
+    page = mark("17:30")
+    capture_class_read(
+        visual, args, state, "board", release_board("17:31", rows, page=page)
+    )
+
+    def members(args, name, clock, rows, **fields):
+        payload = membership(
+            name,
+            f"{TRADE}T{clock}",
+            rows,
+            page_timestamp=page,
+            class_version="same",
+            **fields,
+        )
+        return capture_class_read(visual, args, state, "members", payload)
+
+    children = [subpool_row(name, 85, "温", kind="etf_group") for name in ("甲", "乙")]
+    assert members(args, NAME, "17:32", children)["pending_subpools"] == ["甲", "乙"]
+    assert members(
+        args,
+        NAME,
+        "17:33",
+        [member("0001.HK", market="HK", data_date=TRADE)],
+        subpool="甲",
+        subpool_identity=["HK", "etf_group", "甲"],
+        page="subpool_components",
+    )["pending_subpools"] == ["乙"]
+    assert members(args, "港股", "17:34", [])["raw_complete"]
+
+    def reuse(args, clock, op):
+        request = SimpleNamespace(**vars(args), op=op)
+        return visual.reuse_command(
+            state,
+            request,
+            release_board(clock, rows, page=page),
+            visual.instant(mark(clock)),
+            visual.instant(mark(args.slot[11:16])),
+        )
+
+    new_tab = release_class_args(tmp_path, "18")
+    new_tab.launch = "b" * 32
+    assert reuse(new_tab, "18:01", "plan")["classes"] == {
+        NAME: {"action": "collect", "subpools": {"甲": "reuse", "乙": "collect"}},
+        "港股": {"action": "reuse", "subpools": {}},
+    }
+    current = "b" * 40
+    collect = {
+        NAME: {"action": "collect", "subpools": {"甲": "collect", "乙": "collect"}},
+        "港股": {"action": "collect", "subpools": {}},
+    }
+    for op in ("plan", "apply"):
+        result = reuse(new_tab, "18:02", op)
+        assert result["classes"] == collect
+        assert result["applied"] == []
+
+    capture_class_read(
+        visual, new_tab, state, "board", release_board("18:03", rows, page=page)
+    )
+    assert visual.instant(state["release_since"]) == visual.instant(mark("18:03"))
+    state["release_since"] = "2026-12-14T10:03:00+00:00"
+    for op in ("plan", "apply"):
+        result = reuse(new_tab, "18:04", op)
+        assert result["classes"] == collect
+        assert result["applied"] == []
+    assert not state["completed"]
+    assert not visual.read_probe_scope(state, new_tab)["pending_subpools"]
+
+    assert members(new_tab, "港股", "18:05", [])["raw_complete"]
+    same_release = release_class_args(tmp_path, "19")
+    same_release.launch = "c" * 32
+    assert reuse(same_release, "19:01", "plan")["classes"]["港股"]["action"] == "reuse"
+
+
+def test_collector_release_identity(visual, tmp_path, monkeypatch):  # noqa: F811
+    release = "b" * 40
+    relative = (
+        Path("services/trend_v3/.agents/skills/trend-v3-daily-report")
+        / "hourly_visual.py"
+    )
+    releases = tmp_path / ".config/trend-animals/skill-releases"
+    for source, expected in (
+        (releases / release / relative, release),
+        (tmp_path / "worktrees" / release / relative, None),
+        (releases / "invalid" / relative, None),
+    ):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.touch()
+        monkeypatch.setattr(visual, "__file__", str(source))
+        assert visual.collector_release_identity() == expected, source
+
+
+def test_pinned_collector_preserves_non_crypto_btc_subpool_checkpoint(
+    visual, tmp_path, monkeypatch  # noqa: F811
+):
+    release = "b" * 40
+    monkeypatch.setattr(visual, "collector_release_identity", lambda: release)
+    args = release_class_args(tmp_path, "17")
+    state = {}
+    page = mark("17:30")
+    row = parent(name="BTC", market="HK", version="v2")
+    capture_class_read(
+        visual, args, state, "board", release_board("17:31", [row], page=page),
+    )
+    directory = membership(
+        "BTC", f"{TRADE}T17:32", [subpool_row("甲", 85, "温", kind="etf_group")],
+        page_timestamp=page, class_version="v2",
+    )
+    assert capture_class_read(visual, args, state, "members", directory)[
+        "pending_subpools"
+    ] == ["甲"]
+    assert state["active"]["candidates"]["BTC"]["market"] == "HK"
+
+    evidence = args.state.parent
+    legacy = [["class", "v1"], TRADE, mark("16:01"), "short"]
+    old = PageCheckpointStore(evidence, DAY, binding=[*legacy, "a" * 40])
+    old.record_page("BTC/root", 0, [{"identity": "old"}], expected_total=2)
+    ordinary = "BTC/甲"
+
+    def checkpoint(op, key, reading=None):
+        request = SimpleNamespace(
+            **vars(args), action="checkpoint", op=op, scope_key=key,
+        )
+        result = visual.checkpoint_command(request, reading or {}, state)
+        if op == "record":
+            visual.sync_daily_json_from_hourly(request, reading, result, state)
+            before = visual.read_json(args.state) if args.state.exists() else {}
+            visual.persist_hourly_state(request, state, before)
+        return result
+
+    rows = [{"identity": "ordinary"}]
+    first_page = checkpoint("record", ordinary, {
+        "page_index": 0, "rows": rows, "expected_total": 2,
+        "observed_at": mark("17:33"),
+    })
+    assert first_page["rows"] == rows and len(first_page["pages"]) == 1
+    step = {"step_key": "scroll", "reason": "fixture timeout"}
+    first = checkpoint("record", ordinary, step | {"observed_at": mark("17:34")})
+    assert not first["retry_cap_reached"] and len(first["retries"]) == 1
+    second = checkpoint("record", ordinary, step | {"observed_at": mark("17:35")})
+    assert second["retry_cap_reached"], second
+
+    status = checkpoint("status", ordinary)
+    assert status["rows"] == rows and len(status["pages"]) == 1
+    assert status["skipped"] and not status["hard_stop"] and len(status["retries"]) == 2
+    saved = json.loads((evidence / DAY / "checkpoints/BTC%甲.json").read_bytes())
+    assert len(saved["binding"]) == 4
+    assert checkpoint("status", "BTC/root")["pages"] == []
+    assert checkpoint("status", None)["scopes"] == [ordinary]

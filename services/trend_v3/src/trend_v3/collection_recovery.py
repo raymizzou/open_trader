@@ -360,11 +360,17 @@ def same_checkpoint_binding(saved, current):
     )
 
 
+def btc_checkpoint_scope(scope):
+    return isinstance(scope, str) and re.fullmatch(r"BTC/(?:root|t[0-9a-f]{12})", scope)
+
+
 class PageCheckpointStore:
-    def __init__(self, evidence_root, day, *, policy=RecoveryPolicy(), binding=None):
+    def __init__(self, evidence_root, day, *, policy=RecoveryPolicy(), binding=None,
+                 btc_release_tail=None):
         self.directory = daily_pool_dir(evidence_root, day).with_name("checkpoints")
         self.policy = policy
         self.binding = binding
+        self.btc_release_tail = btc_release_tail
 
     def _path(self, scope):
         segments = scope.split("/") if isinstance(scope, str) else []
@@ -382,12 +388,23 @@ class PageCheckpointStore:
         return isinstance(value, dict) and bool(value.get("binding"))
 
     def load(self, scope):
-        path = self._path(scope)
         empty = dict(scope=scope, pages=[], rows=[], retries=[], gaps=[],
                      complete=False, skipped=False, hard_stop=False,
                      expected_total=None)
-        if not path.exists():
+        saved = self._read(scope)
+        if saved is None:
             return empty
+        value, saved_binding = saved
+        if self.binding is not None and not same_checkpoint_binding(
+            saved_binding, self.binding,
+        ):
+            return empty
+        return value
+
+    def _read(self, scope):
+        path = self._path(scope)
+        if not path.exists():
+            return None
         require_private_dir(self.directory)
         value = strict_json(private_bytes(path.absolute()))
         if (not isinstance(value, dict) or value.get("scope") != scope
@@ -397,19 +414,18 @@ class PageCheckpointStore:
                            for key in ("complete", "skipped", "hard_stop"))):
             raise ValueError("invalid checkpoint schema")
         saved_binding = value.pop("binding", [])
-        if self.binding is not None and not same_checkpoint_binding(
-            saved_binding, self.binding,
-        ):
-            return empty
-        return value
+        if (self.btc_release_tail is not None and btc_checkpoint_scope(scope)
+                and saved_binding[4:] != self.btc_release_tail):
+            return None
+        return value, saved_binding
 
     def list_scopes(self):
         _safe_path(self.directory)
         if not self.directory.exists():
             return []
         require_private_dir(self.directory)
-        return sorted(self.load(path.stem.replace("%", "/"))["scope"]
-                      for path in self.directory.glob("*.json"))
+        scopes = (path.stem.replace("%", "/") for path in self.directory.glob("*.json"))
+        return sorted(scope for scope in scopes if self._read(scope) is not None)
 
     def _save(self, state):
         _directory(self.directory)
