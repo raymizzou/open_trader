@@ -207,7 +207,7 @@ globals()[
 
 
 @pytest.mark.parametrize("reason", [
-    "pending_rescan", "not_selected", "board_withdrawn",
+    "pending_rescan", "updating", "not_selected", "board_withdrawn",
     "date_conflict", "calendar_withdrawn",
 ])
 def test_watermark_all_six_invalidations_reappearance_recovery_and_sibling_isolation(
@@ -258,6 +258,7 @@ def test_watermark_all_six_invalidations_reappearance_recovery_and_sibling_isola
 
     changed = {
         "pending_rescan": a | {"version": "a2"},
+        "updating": a | {"indicator": "flashing_yellow"},
         "not_selected": a | {"strength": 50},
         "board_withdrawn": None,
         "date_conflict": a | {"row_date": "2026-12-11"},
@@ -1459,19 +1460,30 @@ def test_verified_flashing_row_on_partial_board_still_revokes_completion(tmp_pat
     ] == []
 
 
-def test_completed_btc_flashing_still_revokes_completion(tmp_path):
+@pytest.mark.parametrize("missing_market", [False, True], ids=["market", "no-market"])
+def test_completed_btc_flashing_still_revokes_completion(tmp_path, missing_market):
     from test_crypto_page_tree import btc_parent, reading
 
     reports, run = hourly_command(tmp_path)
     evidence = reports / "_evidence"
     parent = btc_parent(row_date=TRADE)
+    if missing_market:
+        # A BTC row without a market uses the ordinary member scan.
+        del parent["market"]
     initial = board(f"{TRADE}T17:31", STAMP, [parent])
     del initial["applicability"]
     assert run("board", initial)["candidates"] == ["BTC"]
-    result = run("members", reading(
-        "BTC", [], observed_at=mark("17:32"), page_timestamp=STAMP,
-        class_version=parent["version"],
-    ))
+    if missing_market:
+        members = membership(
+            "BTC", f"{TRADE}T17:32", [], page_timestamp=STAMP,
+            class_version=parent["version"], subpool_directory=False,
+        )
+    else:
+        members = reading(
+            "BTC", [], observed_at=mark("17:32"), page_timestamp=STAMP,
+            class_version=parent["version"],
+        )
+    result = run("members", members)
     assert result["complete"], result
     assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
         "completed_classes"
