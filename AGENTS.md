@@ -311,23 +311,14 @@ head/base, and record checks and pending review status. Publication is a review
 handoff, not approval or readiness; claim dots has started only with observed evidence.
 
 After publication, Main automatically launches a fresh independent reviewer in
-a visible native Herdr pane. Use the same task tab unless the route below names
-another location. Route by Main's verified live model and host.
-The reviewer's model must come from a different company than Main's model.
+a visible native Herdr pane. Use the same task tab unless the operator's
+rules name another location.
 
-- For any Codex or Gemini Main on Mini or Air, use Claude Code on `dmit-la`
-  with `--model opus`, `--effort high` and `--permission-mode plan`, not in fast
-  mode. Keep the reviewer read-only for the reviewed files, worktree, and Git
-  paths. Open it in an interactive tab in this project's `dmit-la` space, with a
-  title that matches the development tab. Record the actual model ID from live
-  readback. Do not fall back to Claude Code on Mini or Air.
-- For a Claude Main on `dmit-la`, use Codex `gpt-6.3-astra` on Mini or Air with
-  `model_reasoning_effort="xhigh"`, `service_tier="default"`,
-  `--sandbox read-only`, and `--ask-for-approval never`. Open it in an
-  interactive tab in this project's space on that machine.
-- For any other Main, use an approved reviewer model from a different company
-  than Main's model. If none is clear, ask Ray.
-- Ray's explicit choice for a task takes precedence.
+The reviewer's model must come from a different company than Main's model.
+Choose the model, host, and launch settings from the operator's personal rules.
+If those rules do not name a reviewer for Main's verified model, ask the
+operator. An explicit user choice for a task takes precedence. Keep the reviewer
+read-only for the reviewed files, worktree, and Git paths.
 
 Use the personal delegation-channel SOP for host launch mechanics. Before
 releasing review work, verify Main's actual model and the reviewer's effective
@@ -348,7 +339,7 @@ Section 4 reviewer brief with the trust boundary and failure-recovery strategy.
 For an applicable change, include the approved user expectations checklist and
 plan so the reviewer can verify the scenarios and the approved architecture.
 The first code review uses a fresh independent session. Keep the reviewer
-routing listed above, the standing PR publication authorization
+selection rule above, the standing PR publication authorization
 from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
 `CI / required`, and separate merge and deployment approvals.
 Main records an evidence-based disposition for each finding in the Section 3

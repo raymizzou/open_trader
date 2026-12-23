@@ -142,8 +142,9 @@ stall after ten continuous minutes without that evidence under the recovery
 procedure below.
 
 After first publication, Main automatically dispatches the routed independent
-read-only local reviewer in the location named by its route. The author and
-reviewer are different agents. Collect external dots/Opus feedback in parallel. Follow
+read-only local reviewer in the same tab unless the operator's rules name
+another location. The author and reviewer are different agents. Collect external
+dots/Opus feedback in parallel. Follow
 [post-publication review](#parallel-post-publication-review-and-delivery) for the
 Main-to-reviewer routing, fail-closed read-only checks, and review target. Retain
 the approved policy for existing sessions and any user-selected model or
@@ -488,27 +489,17 @@ as pending permission. Claim dots has started only with observed evidence.
 ### Parallel post-publication review and delivery
 
 After PR publication, Main automatically starts a fresh independent reviewer in
-a visible pane. Use the same owning task tab unless the route below names
+a visible pane. Use the same owning task tab unless the operator's rules name
 another location. Use the personal delegation-channel SOP for host launch
 mechanics and the verified parent, labels, pane, session, cwd, foreground argv,
 and explicit brief ACK checks from
-[implementation setup](#implementation-and-tdd). Route by Main's verified live
-model and host. The reviewer's model must come from a different company than
-Main's model.
+[implementation setup](#implementation-and-tdd).
 
-- For any Codex or Gemini Main on Mini or Air, use Claude Code on `dmit-la`
-  with `--model opus`, `--effort high` and `--permission-mode plan`, not in fast
-  mode. Keep the reviewer read-only for the reviewed files, worktree, and Git
-  paths. Open it in an interactive tab in this project's `dmit-la` space, with a
-  title that matches the development tab. Record the actual model ID from live
-  readback. Do not fall back to Claude Code on Mini or Air.
-- For a Claude Main on `dmit-la`, use Codex `gpt-6.3-astra` on Mini or Air with
-  `model_reasoning_effort="xhigh"`, `service_tier="default"`,
-  `--sandbox read-only`, and `--ask-for-approval never`. Open it in an
-  interactive tab in this project's space on that machine.
-- For any other Main, use an approved reviewer model from a different company
-  than Main's model. If none is clear, ask Ray.
-- Ray's explicit choice for a task takes precedence.
+The reviewer's model must come from a different company than Main's model.
+Choose the model, host, and launch settings from the operator's personal rules.
+If those rules do not name a reviewer for Main's verified model, ask the
+operator. An explicit user choice for a task takes precedence. Keep the reviewer
+read-only for the reviewed files, worktree, and Git paths.
 
 Before releasing review work, verify Main's actual model and the reviewer's
 effective model, effort or mode, tier where applicable, owning pane and session,
