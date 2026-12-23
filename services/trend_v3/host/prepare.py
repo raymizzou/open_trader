@@ -155,19 +155,15 @@ def schedule_candidate(home):
     return plistlib.dumps(prior)
 
 
-def require_private_entry(config, pin):
-    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}", pin):
-        raise ValueError("--private-entry-pin requires a 40-character lowercase SHA")
-    entry = config / "private-entry-releases" / pin / "generate.py"
+def require_report_entry(service):
+    entry = service / "report_entry/generate.py"
     try:
         trusted_config_bytes(entry, max_bytes=None)
     except OSError as error:
-        raise ValueError("pinned private entry generate.py is unavailable") from error
-    return pin
+        raise ValueError("pinned report_entry/generate.py is unavailable") from error
 
 
-def prepare(release, output, *, private_entry_pin=None, with_lifecycle=False,
-            with_schedule=False):
+def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
     release = release.resolve(strict=True)
     pin = release.name
     if not re.fullmatch(r"[0-9a-f]{40}", pin):
@@ -188,7 +184,7 @@ def prepare(release, output, *, private_entry_pin=None, with_lifecycle=False,
     config = Path.home() / ".config/trend-animals"
     publisher = (service / "host/daily_publisher.py").is_file()
     if publisher:
-        require_private_entry(config, private_entry_pin)
+        require_report_entry(service)
     space = installed_space(config)
     lifecycle = (
         lifecycle_candidate(Path.home() / ".config/trend-animals")
@@ -209,7 +205,6 @@ def prepare(release, output, *, private_entry_pin=None, with_lifecycle=False,
         "from pathlib import Path\n"
         f"PIN = {pin!r}\nSERVICE_ROOT = Path({str(service)!r})\n"
         f"SPACE_ID = {space!r}\n"
-        + (f"PRIVATE_ENTRY_PIN = {private_entry_pin!r}\n" if publisher else "")
     )
     # The candidate launcher refuses an old SOP pin. The separately authorized
     # installer must update/check that existing SOP and verify all helper pins.
@@ -220,12 +215,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--private-entry-pin")
     parser.add_argument("--with-lifecycle", action="store_true")
     parser.add_argument("--with-schedule", action="store_true")
     args = parser.parse_args()
     print(prepare(
         args.release, args.output,
-        private_entry_pin=args.private_entry_pin,
         with_lifecycle=args.with_lifecycle, with_schedule=args.with_schedule,
     ))

@@ -28,7 +28,6 @@ from trend_v3.paper_evidence import TAIPEI, instant
 from trend_v3.paper_evidence import day as valid_day
 from trend_v3.paper_report import atomic_private
 
-PRIVATE_PIN = "PRIVATE_ENTRY_PIN"
 PUBLISH_TIMEOUT = 20
 STALE_STAGING_AGE = timedelta(minutes=10)
 FAILURE_ALERT_AGE = timedelta(minutes=10)
@@ -83,6 +82,8 @@ def _state(home, day):
                 )
             )
         ):
+            body["attempt"].pop("private_entry", None)
+            body["revision"].pop("private_entry", None)
             return body
     except (FileNotFoundError, ValueError, KeyError, TypeError):
         pass
@@ -287,20 +288,13 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
         return {"status": "no_capture"}
 
     try:
-        private_pin = installed_constant(home, PRIVATE_PIN)
         if (
             state["processed_watermark"] == watermark_id
             and not pending
             and state["revision"].get("release") == pin
-            and state["revision"].get("private_entry") == private_pin
         ):
             return {"status": "unchanged"}
-        entry = (
-            home
-            / ".config/trend-animals/private-entry-releases"
-            / private_pin
-            / "generate.py"
-        )
+        entry = service / "report_entry/generate.py"
         if entry.resolve(strict=True) != entry:
             raise ValueError("formal entry is outside its pinned release")
         if owner is None:
@@ -314,7 +308,6 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
         attempt = {
             "watermark": watermark_id,
             "release": pin,
-            "private_entry": private_pin,
         }
         revision = (
             saved["revision"]
@@ -350,9 +343,7 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
             )
             if read_capture_watermark(reports, evidence, day) != watermark:
                 return {"status": "capture_changed"}
-            if installed_constant(home, "PIN") != pin or (
-                installed_constant(home, PRIVATE_PIN) != private_pin
-            ):
+            if installed_constant(home, "PIN") != pin:
                 return {"status": "release_changed"}
             current = _state(home, day)
             pending = os.path.lexists(journal)
@@ -360,7 +351,6 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
                 current["processed_watermark"] == watermark_id
                 and not pending
                 and current["revision"].get("release") == pin
-                and current["revision"].get("private_entry") == private_pin
             ):
                 return {"status": "unchanged"}
             if (
@@ -374,7 +364,6 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
                 not pending
                 and current_revision.get("status") == "published"
                 and current_revision.get("release") == pin
-                and current_revision.get("private_entry") == private_pin
                 and current_revision.get("launch") == owner["launch"]
                 and current_revision.get("collection_facts") == facts
                 and (latest := _previous(index))
@@ -423,7 +412,6 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
         "status": "published",
         "version": published,
         "release": pin,
-        "private_entry": private_pin,
         "launch": owner["launch"],
         "processed_at": datetime.now(TAIPEI).isoformat(),
         "collection_facts": facts,

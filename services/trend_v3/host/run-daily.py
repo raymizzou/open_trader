@@ -392,8 +392,8 @@ def pinned_daily_sop(sop):
     text = sop.read_text()
     sha = r"\b[0-9a-f]{40}\b"
     paths = re.findall(r"skill-releases/([0-9a-f]{40})(?:/|\b)", text)
-    private = set(re.findall(r"private-entry-releases/([0-9a-f]{40})(?:/|\b)", text))
-    if set(paths) != {PIN} or set(re.findall(sha, text)) - ({PIN} | private):
+    if ("private-entry-releases" in text or set(paths) != {PIN}
+            or set(re.findall(sha, text)) != {PIN}):
         return False
     shell = re.sub(r"\\\n", " ", text)
     report_refs = re.findall(r"open_trader@([0-9a-f]{40})\b", text)
