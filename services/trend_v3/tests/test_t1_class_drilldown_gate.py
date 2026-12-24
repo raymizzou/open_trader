@@ -2645,7 +2645,7 @@ def test_wave_readiness_btc_from_daily_json_group(tmp_path, case):
     from trend_v3.collection_recovery import write_pool_record
 
     name = "Other crypto" if case == "other-marked" else "BTC"
-    ready = case in {"hit", "zero", "pending-sibling"}
+    ready = case in {"hit", "zero", "pending-sibling", "other-marked"}
     candidate = case in {"hit", "pending-sibling"}
     fixture = daily_json_btc_bridge(
         tmp_path,

@@ -30,9 +30,11 @@ from test_paper_crypto_plan import PlanningOpenD, composite, demo_http, market_r
 from test_paper_entry import session
 from test_report_inputs import btc_late_calendar
 
+from trend_v3.collection_recovery import load_daily_pool
 from trend_v3.daily_class_store import read_capture_watermark
 from trend_v3.kelly_report import _opening_label
-from trend_v3.paper_approval import wave_readiness
+from trend_v3.market_calendars import builtin_applicability
+from trend_v3.paper_approval import limit_wave_candidates, wave_readiness
 from trend_v3.paper_entry import PaperEntry
 from trend_v3.paper_evidence import instant
 from trend_v3.paper_exit import original_signal_consistent
@@ -382,6 +384,123 @@ def test_old_card_keeps_exact_page_evidence_and_contract_short_policy(group_name
 def test_live_shaped_tree_freezes_and_replays_to_opener(tmp_path, monkeypatch):
     result = run_replay(tmp_path, monkeypatch)
     assert result["qualified"] == ["RSR"] and result["openings"] == ["CC.RSRUSDT"]
+
+
+@pytest.mark.parametrize(
+    ("case", "coverage"),
+    [
+        pytest.param("complete", "complete", id="complete"),
+        pytest.param("header-refresh", "complete", id="header-refresh"),
+        pytest.param("partial", "pending", id="partial"),
+        pytest.param("advance-partial", "pending", id="advance-partial"),
+        pytest.param("drift", None, id="drift"),
+        pytest.param("row-gone", None, id="row-gone"),
+        pytest.param("advance-complete", "complete", id="advance-complete"),
+    ],
+)
+def test_frozen_us_class_reaches_paper_plan(tmp_path, capsys, case, coverage):
+    from publish_report import main
+    from test_daily_class_json import hourly_command
+    from test_daily_tab_schedule import group, member, membership
+
+    day, basis = "2026-12-15", "2026-12-14"
+    reports, run = hourly_command(tmp_path / "collector", day, basis)
+    evidence = reports / "_evidence"
+    name = "US equity fixture"
+    advanced = case.startswith("advance-")
+    data_day = "2026-12-11" if advanced else basis
+    parent = group(name, market="US", data_date=data_day, strength=85,
+                   temperature="热", version="v2")
+    stamp = f"{basis}T17:30+08:00"
+    reading = board(f"{basis}T17:31", stamp, [parent])
+    reading.pop("applicability")
+    run("board", reading)
+    stock = member("ABC", instrument_type="stock", data_date=data_day,
+                   signals=["温转热"], detail_source="fixture/ABC/detail",
+                   currency="USD") | {"code": "ABC"}
+    run("members", membership(name, f"{basis}T17:32", [stock],
+                             complete=case != "partial", page_timestamp=stamp,
+                             class_version="v2"))
+
+    next_stamp = f"{basis}T18:30+08:00"
+    later = {
+        "header-refresh": parent,
+        "drift": parent | {"strength": 50},
+        "row-gone": parent | {"name": "Neutral fixture", "strength": 50},
+    }.get(case)
+    if advanced:
+        later = parent | {"row_date": basis, "version": "v3"}
+    if later is not None:
+        reading = board(f"{basis}T18:31", next_stamp, [later])
+        reading.pop("applicability")
+        run("board", reading, hour="18")
+    if advanced:
+        run("members", membership(name, f"{basis}T18:32",
+                                 [stock | {"data_date": basis}],
+                                 complete=case == "advance-complete",
+                                 page_timestamp=next_stamp, class_version="v3"),
+            hour="18")
+    pool_path = evidence / day / "pool"
+    scans = load_daily_pool(pool_path, day)["member_observations"]
+    assert [scan["complete"] for scan in scans] == [False] * (2 if advanced else 1)
+
+    calendar = builtin_applicability(day)
+    targets = {market: date for market, date in calendar["targets"].items() if date}
+    capture = build_report_inputs(
+        reports, evidence, tmp_path / "capture", day=day,
+        cutoff=f"{basis}T18:40:00+08:00", launch="f" * 32,
+        launched_at=f"{basis}T16:00:00+08:00", revision="v01", release=RELEASE,
+        source_release=SOURCE_RELEASE, calendar={
+            "targets": targets,
+            "target_evidence": {
+                market: calendar["target_evidence"][market]
+                | {"acquired_at": f"{basis}T17:39:00+08:00"}
+                for market in targets
+            },
+        },
+    )
+    visual = "component-observations.json"
+    root = tmp_path / "publisher"
+    args = [
+        str(root), str(capture), "--release", RELEASE,
+        "--source-release", SOURCE_RELEASE,
+    ]
+    if (capture / visual).is_file():
+        args.extend(("--visual", visual))
+    main(args)
+    info = json.loads(capsys.readouterr().out)
+    directory = root / "reports/_evidence" / day / info["revision"]
+    report = json.loads((directory / "reader-projection.json").read_bytes())
+    selection = json.loads((directory / "selection-evidence.json").read_bytes())
+    assert [item["coverage"]["state"] for item in report["long"]] == (
+        [coverage] if coverage else []
+    )
+    readiness = wave_readiness(
+        day, (report, selection, info), instant(info["cutoff"]) + timedelta(minutes=1),
+        [pool_path],
+    )
+    complete = coverage == "complete"
+    if coverage:
+        assert (name in readiness["ready_classes"]) is complete, readiness
+        assert (name in readiness["pending_drill_classes"]) is (coverage == "pending")
+    now = instant(f"{day}T09:00:00+08:00")
+    sdk = PlanningOpenD()
+    sdk.snapshot_time = f"{basis} 16:00:00"
+    broker = composite(sdk, demo_http())
+    evidence = directory.parents[1]
+    projection, facts = produce(report, selection, info, evidence, broker, now)
+    entry = PaperEntry(tmp_path / "paper.sqlite", broker, session() | {"date": day})
+    eligible = limit_wave_candidates(projection, facts, readiness)
+    plan = entry.plan(eligible, facts, now=now)
+    assert [line["code"] for line in plan["lines"]] == (
+        ["US.ABC"] if complete else []
+    ), plan["skipped"]
+    awaiting = [
+        row["code"] for row in plan["observations"]
+        if row["state"] == "awaiting_approval"
+    ]
+    assert awaiting == (["ABC"] if complete else [])
+    assert not sdk.writes
 
 
 def test_publisher_editions_follow_committed_btc_business_changes(

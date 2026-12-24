@@ -1996,6 +1996,9 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
         return False
     if group.get("name") == "BTC" and group.get("class_source") == "daily_class_json":
         return (group.get("coverage") or {}).get("state") == "complete"
+    # The frozen report already judged every reading up to its cutoff.
+    if group.get("name") != "BTC" and (coverage := group.get("coverage")):
+        return coverage.get("state") == "complete"
     scans = [
         (scan, pool)
         for pool in pools
