@@ -68,29 +68,22 @@ def btc_parent(strength=0, temperature="凉", **fields):
     )
 
 
-def start(host, parent=None, *, calendar=True, siblings=()):
+def start(host, parent=None, *, calendar=True, board_applicability=True, siblings=()):
     parent = parent or btc_parent()
     options = ("--builtin-calendars",) if calendar else ()
+    first = board(
+        f"{BASIS}T16:01",
+        f"{BASIS}T09:30+08:00",
+        [row | {"version": "v1"} for row in [parent, *siblings]],
+    )
+    current = board(f"{DAY}T09:30", time("09:29"), [parent, *siblings])
+    if not board_applicability:
+        del first["applicability"]
+        del current["applicability"]
     host.tick(f"{BASIS}T16:00")
-    host.skill(
-        "board",
-        board(
-            f"{BASIS}T16:01",
-            f"{BASIS}T09:30+08:00",
-            [row | {"version": "v1"} for row in [parent, *siblings]],
-        ),
-        extra=options,
-    )
+    host.skill("board", first, extra=options)
     tick_visible_wechat(host, f"{DAY}T09:00")
-    return host.skill(
-        "board",
-        board(
-            f"{DAY}T09:30",
-            time("09:29"),
-            [parent, *siblings],
-        ),
-        extra=options,
-    )
+    return host.skill("board", current, extra=options)
 
 
 def list_row(name, *, section="关联品种"):
@@ -138,6 +131,23 @@ def instrument(
     )
 
 
+def btc_self(crypto_strength=9, *, signals=(), **fields):
+    return {
+        "row_type": "instrument",
+        "name": "BTC",
+        "instrument_id": "BTC",
+        "crypto_strength": crypto_strength,
+        "market": "加密币",
+        "instrument_type": "crypto",
+        "temperature": "平",
+        "removed": False,
+        "signals": list(signals),
+        "data_date": BASIS,
+        "source": "fixture/BTC-top",
+        "currency": "USD",
+    } | fields
+
+
 def reading(name, rows, *, clock="09:31", parent=BOARD_ENTRY, **extra):
     breadcrumb = ROOT if name == "BTC" else [*COMBINATION, name]
     return {
@@ -161,7 +171,7 @@ def reading(name, rows, *, clock="09:31", parent=BOARD_ENTRY, **extra):
             )
         ],
         "members": rows,
-        "self_row": None,
+        "self_row": btc_self() if name == "BTC" else None,
     } | extra
 
 
@@ -219,16 +229,128 @@ def test_btc_class_gate_enters_btc_page_only_when_class_strength_meets_threshold
 
 def test_btc_page_uses_crypto_strength_not_page_rank(host):
     start(host)
-    row = instrument("BTC", 3, section="BTC", strength=100)
+    listing = instrument("BTC", 3, hit=False, section="BTC", strength=100)
+    row = btc_self(3, signals=["凉转寒"], temperature="寒", strength=100)
     missing_strength = {
         key: value for key, value in row.items() if key != "crypto_strength"
     }
-    assert not submit(host, "BTC", [missing_strength])["complete"]
-    assert submit(host, "BTC", [row | {"observed_at": time("09:32")}], clock="09:32")[
-        "complete"
-    ]
+    assert not submit(host, "BTC", [listing], self_row=missing_strength)["complete"]
+    assert submit(host, "BTC", [listing], self_row=row, clock="09:32")["complete"]
     [saved] = candidate_rows(snapshot(host))
     assert (saved["instrument_id"], saved["strength"]) == ("BTC", 3)
+
+
+@pytest.mark.parametrize("defect", ["missing", "untyped", "crypto_spot"])
+def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
+    start(host)
+    self_row = btc_self()
+    if defect == "missing":
+        self_row = None
+    elif defect == "untyped":
+        del self_row["row_type"]
+    else:
+        self_row["instrument_type"] = "crypto_spot"
+    listing = [instrument("BTC", 9, hit=False, section="BTC")]
+    pending = submit(host, "BTC", listing, self_row=self_row)
+    assert not pending["complete"]
+    assert following(pending)["task_id"] == "root"
+    assert snapshot(host)["status"] == "interrupted"
+    assert submit(host, "BTC", listing, clock="09:32")["complete"]
+    assert snapshot(host)["status"] == "complete"
+
+
+@pytest.mark.parametrize(
+    ("parent", "score", "temperature", "signal"),
+    [
+        pytest.param(btc_parent(), 9, "寒", "凉转寒", id="short"),
+        pytest.param(btc_parent(80, "温"), 91, "热", "温转热", id="long"),
+    ],
+)
+def test_btc_self_row_supplies_hit_and_missing_code(
+    host, parent, score, temperature, signal,
+):
+    start(host, parent)
+    listing = instrument("BTC", 50, hit=False, section="BTC", strength=100)
+    self_row = btc_self(score, signals=[signal], temperature=temperature)
+    result = submit(host, "BTC", [listing], self_row=self_row)
+    assert result["complete"]
+    assets = snapshot(host)["assets"]
+    assert len(assets) == 1
+    [saved] = assets
+    assert (saved["instrument_id"], saved["code"]) == ("BTC", "BTC")
+    assert (saved["strength"], saved["signals"], saved["data_date"]) == (
+        score, [signal], BASIS,
+    )
+    assert saved["observed_at"] == time("09:31:00")
+
+
+def test_btc_self_row_no_hit_and_weak_money_does_not_block_completion(host):
+    start(host)
+    result = submit(
+        host,
+        "BTC",
+        [
+            instrument(
+                "BTC", 9, hit=False, section="BTC", strength=100, temperature="平",
+            ),
+            list_row("大类资产"),
+            list_row(CAP),
+            list_row(VOLUME),
+            group_row(MONEY, 23, "平"),
+            list_row(WINTER),
+        ],
+        self_row=btc_self(signals=["龙头已死"]),
+    )
+    [raw] = result["raw_members"]
+    assert (raw["instrument_id"], raw["strength"], raw["temperature"]) == (
+        "BTC", "9", "平",
+    )
+    assert raw["signals"] == ["龙头已死"] and raw["hit"] is False
+    for minute, name in enumerate((CAP, VOLUME, WINTER), 32):
+        assert not result["complete"]
+        result = enter(host, result, name, [], clock=f"09:{minute}")
+    assert result["complete"] and following(result) is None
+    assert not candidate_rows(snapshot(host))
+
+
+def test_btc_self_row_and_market_cap_hit_merge_paths(host):
+    start(host)
+    result = submit(
+        host, "BTC",
+        [instrument("BTC", 9, hit=False, section="BTC"), list_row(CAP)],
+        self_row=btc_self(signals=["凉转寒"], temperature="寒"),
+    )
+    assert enter(
+        host, result, CAP, [instrument("BTC", 9, clock="09:32")], clock="09:32",
+    )["complete"]
+    [item] = candidate_rows(snapshot(host))
+    assert item["instrument_id"] == "BTC"
+    assert item.get("paths") == [["BTC"], ["BTC", CAP]]
+
+
+@pytest.mark.parametrize(
+    ("stamp", "complete"),
+    [
+        pytest.param(f"{BASIS}T23:59+08:00", False, id="before-close"),
+        pytest.param(time("00:00"), True, id="at-close"),
+    ],
+)
+def test_btc_close_boundary_without_calendar(host, stamp, complete):
+    start(host, calendar=False)
+    result = submit(host, "BTC", [instrument("RSR", 20)], page_timestamp=stamp)
+    assert result["complete"] is complete
+    saved = snapshot(host)
+    if complete:
+        assert saved["status"] == "complete"
+        assert not saved["assets"]
+        [row] = saved["observations"]
+        assert row["reason"] == "unverified_market_calendar_read_only"
+    else:
+        assert following(result)["task_id"] == "root"
+        assert saved["status"] == "interrupted" and not candidate_rows(saved)
+        assert ("BTC/RSR", "missing_date_proof_on_signal") in {
+            (gap["scope"], gap["reason"]) for gap in saved["gaps"]
+        }
 
 
 def test_btc_uses_legacy_direction_when_the_entire_board_has_no_temperature(host):
@@ -785,6 +907,7 @@ def capture_dec22_tree(host):
             group_row(MONEY, 13, "凉"),
             list_row(WINTER),
         ],
+        self_row=btc_self(3, temperature="寒"),
     )
     cap = enter(host, root, CAP, [instrument("BTC", 3, hit=False)], clock="09:32")
     volume = enter(

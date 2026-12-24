@@ -439,8 +439,8 @@ def with_crypto_member_codes(payload):
     members = payload.get("members")
     if not isinstance(members, list):
         return payload
-    normalized = []
-    for row in members:
+
+    def with_code(row):
         if isinstance(row, dict):
             market = row.get("market")
             kind = row.get("instrument_type")
@@ -452,9 +452,13 @@ def with_crypto_member_codes(payload):
                 and observation_product(kind, "CRYPTO") == "crypto"
                 and board_text(instrument_id)
             ):
-                row = row | {"code": instrument_id}
-        normalized.append(row)
-    return payload | {"members": normalized}
+                return row | {"code": instrument_id}
+        return row
+
+    self_row = payload.get("self_row")
+    if isinstance(self_row, dict) and self_row.get("row_type") == "instrument":
+        payload = payload | {"self_row": with_code(self_row)}
+    return payload | {"members": [with_code(row) for row in members]}
 
 
 def verified_market_targets(board, report_day, observed):
@@ -2885,7 +2889,7 @@ def crypto_member_details(row, candidate, page_stamp, observed, day):
     data_date = valid_date(row.get("data_date"))
     if not (
         detail_at and page_stamp <= detail_at <= observed
-        and data_date and data_date <= page_stamp.date().isoformat()
+        and data_date and data_date < page_stamp.date().isoformat()
         and board_text(row.get("detail_source"))
     ):
         return None
@@ -2914,15 +2918,31 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
     if not crypto_page_sections(payload):
         return None
     self_row = payload.get("self_row")
+    page_name = crypto_page_name(path[-1])
     if self_row is not None and not (
         isinstance(self_row, dict) and safe_identity(self_row.get("name"), None)
-        and crypto_page_name(self_row["name"]) == crypto_page_name(path[-1])
+        and crypto_page_name(self_row["name"]) == page_name
     ):
         return None
+    self_kind = self_row.get("row_type") if self_row is not None else None
+    if len(path) == 1 and self_kind not in ("instrument", "group", "list"):
+        return None
+    rows = payload["members"]
+    if self_kind == "instrument":
+        if not (
+            board_text(self_row.get("source"))
+            and observation_product(self_row.get("instrument_type"), "CRYPTO") == "crypto"
+        ):
+            return None
+        self_row = self_row | {"detail_source": self_row["source"]}
+        if self_row.get("observed_at") is None:
+            self_row["observed_at"] = observed.isoformat()
+        rows = [self_row, *rows]
+
     children, members, gaps = [], [], []
     navigation_names = set()
     direction = candidate["direction"]
-    for row in payload["members"]:
+    for row in rows:
         kind, name = row.get("row_type"), row.get("name")
         market = cash_calendar_market(row.get("market"))
         if kind not in ("list", "group", "instrument") or not safe_identity(
@@ -2930,6 +2950,8 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
         ):
             return None
         key = crypto_page_name(name)
+        if self_kind == kind == "instrument" and key == page_name and row is not self_row:
+            continue
         if kind != "instrument":
             if key in navigation_names:
                 return None

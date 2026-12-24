@@ -15,6 +15,7 @@ from test_crypto_page_tree import (
     DAY,
     VOLUME,
     btc_parent,
+    btc_self,
     capture_dec22_tree,
     enter,
     instrument,
@@ -22,14 +23,16 @@ from test_crypto_page_tree import (
     new_board,
     new_launch,
     reading,
+    snapshot,
     start,
     submit,
+    time,
 )
 from test_daily_tab_schedule import board, make_scheduled_host, tick_visible_wechat
 from test_paper_crypto_plan import PlanningOpenD, composite, demo_http, market_rules
 from test_paper_entry import session
-from test_report_inputs import btc_late_calendar
 
+from host.daily_publisher import _calendar
 from trend_v3.collection_recovery import load_daily_pool
 from trend_v3.daily_class_store import read_capture_watermark
 from trend_v3.kelly_report import _opening_label
@@ -139,24 +142,28 @@ def positive_codes(directory):
     ]
 
 
-def rsr_broker():
+def planning_broker(code, cutoff):
     sdk, http = PlanningOpenD(), demo_http()
-    http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"].append(
-        market_rules("RSR", "1", "1", "5", maximum="100000"),
-    )
-    http.responses["GET", "/fapi/v1/ticker/price"] = {"symbol": "RSRUSDT", "price": "1"}
-    http.responses["GET", "/fapi/v1/premiumIndex"] = {
-        "symbol": "RSRUSDT",
-        "markPrice": "1",
-    }
-    return composite(sdk, http), sdk, http
+    if code == "RSR":
+        http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"].append(
+            market_rules("RSR", "1", "1", "5", maximum="100000"),
+        )
+        http.responses["GET", "/fapi/v1/ticker/price"] = {
+            "symbol": "RSRUSDT",
+            "price": "1",
+        }
+        http.responses["GET", "/fapi/v1/premiumIndex"] = {
+            "symbol": "RSRUSDT",
+            "markPrice": "1",
+        }
+    return composite(sdk, http, clock=lambda: cutoff), sdk, http
 
 
-def plan_from_publication(stage, published):
+def plan_from_publication(stage, published, *, code="RSR"):
     directory, projection, selection, info = published
     evidence = directory.parents[1]
-    broker, sdk, http = rsr_broker()
     cutoff = instant(info["cutoff"])
+    broker, sdk, http = planning_broker(code, cutoff)
     report, facts = produce(projection, selection, info, evidence, broker, cutoff)
     scheduled = session() | {"date": info["report_date"]}
     plan = PaperEntry(stage / "paper.sqlite", broker, scheduled).plan(
@@ -293,14 +300,56 @@ def test_marked_btc_freezes_qualified_card_and_page_strength(tmp_path, capture_h
     assert retained_bridge(report, selection, info, directory.parents[1]) == rows
 
 
-def test_btc_read_only_cannot_be_upgraded_by_calendar_or_contract_route(
-    tmp_path, capture_host
+@pytest.mark.parametrize("code", ["RSR", "BTC"])
+def test_btc_publisher_calendar_turns_collected_hit_into_paper_plan(
+    tmp_path, capture_host, code,
+):
+    start(capture_host, calendar=False, board_applicability=False)
+    if code == "BTC":
+        listing = instrument("BTC", 9, hit=False, section="BTC")
+        result = submit(
+            capture_host, "BTC", [listing],
+            self_row=btc_self(signals=["凉转寒"], temperature="寒"),
+        )
+    else:
+        result = submit(capture_host, "BTC", [instrument("RSR", 20)])
+    assert result["complete"]
+    saved = snapshot(capture_host)
+    assert saved["assets"] == []
+    assert len(saved["observations"]) == 1
+    [read_only] = saved["observations"]
+    assert (read_only["code"], read_only["channel"], read_only["reason"]) == (
+        code, "read_only", "unverified_market_calendar_read_only",
+    )
+    cutoff = instant(time("09:40"))
+    calendar = _calendar(DAY, {}, instant(time("09:39")), cutoff)
+    capture = build_capture(capture_host, tmp_path / "capture", calendar=calendar)
+    publication = publish_capture(tmp_path / "publisher", capture)
+    directory, projection, selection, info = publication
+    [row] = selection["daily_bridge"]["observations"]
+    assert row["class_source"] == "daily_class_json"
+    assert value(row, "membership") is True
+    assert value(row, "labels") == ["凉转寒"]
+    assert value(row, "eligibility") is True
+    assert row["report_contract_policy_applied"] is True
+    assert row["state"] == "qualified" and row["report_action"] == "first_observation"
+    assert positive_codes(directory) == [code]
+    plan = plan_from_publication(tmp_path, publication, code=code)
+    [line] = plan["lines"]
+    assert (line["code"], line["direction"]) == (f"CC.{code}USDT", "short")
+    pool = capture_host.root / "reports/_evidence" / DAY / "pool"
+    ready = wave_readiness(DAY, (projection, selection, info), cutoff, [pool])
+    assert ready["openings_ready"]
+    assert "BTC" in ready["ready_classes"]
+    assert "BTC" not in ready["pending_drill_classes"]
+
+
+def test_btc_without_calendar_stays_read_only_with_contract_route(
+    tmp_path, capture_host,
 ):
     start(capture_host, calendar=False)
     assert submit(capture_host, "BTC", [instrument("RSR", 20)])["complete"]
-    capture = build_capture(
-        capture_host, tmp_path / "capture", calendar=btc_late_calendar()
-    )
+    capture = build_capture(capture_host, tmp_path / "capture")
     publication = publish_capture(tmp_path / "publisher", capture)
     directory, _, selection, _ = publication
     [row] = selection["daily_bridge"]["observations"]

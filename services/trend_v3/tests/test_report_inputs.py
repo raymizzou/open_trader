@@ -9,6 +9,7 @@ from test_crypto_page_tree import (
 )
 from test_crypto_page_tree import (
     CAP,
+    btc_parent,
     instrument,
     list_row,
     start,
@@ -1106,7 +1107,7 @@ def test_btc_zero_hit_complete_snapshot_is_complete(btc_capture_builder):
     assert group["direct"] == draft["instruments"] == []
 
 
-def test_btc_not_upgraded_by_late_calendar(btc_capture_builder):
+def test_btc_upgraded_by_late_calendar(btc_capture_builder):
     host, build = btc_capture_builder
     start(host, calendar=False)
     assert submit(host, "BTC", [instrument("RSR", 20)])["complete"]
@@ -1114,10 +1115,86 @@ def test_btc_not_upgraded_by_late_calendar(btc_capture_builder):
     [group] = report["short"]
     assert report["collection"]["targets"]["加密币"] == CRYPTO_BASIS
     assert [(card["code"], card["watch_eligible"]) for card in group["direct"]] == [
-        ("RSR", False),
+        ("RSR", True),
     ]
     [row] = draft["instruments"]
-    assert row["channel"] == "read_only" and row["selected_new_position"] is False
+    assert row["channel"] == "binance_demo" and row["selected_new_position"] is True
+
+
+@pytest.mark.parametrize(
+    ("code", "data_date", "has_calendar", "risk", "channel", "reason"),
+    [
+        pytest.param(
+            "XPL", CRYPTO_BASIS, True, False, "binance_demo", "connected_crypto",
+            id="current",
+        ),
+        pytest.param(
+            "RSR", "2026-12-20", True, False, "read_only",
+            "unverified_market_calendar_read_only", id="stale",
+        ),
+        pytest.param(
+            "XPL", CRYPTO_BASIS, False, False, "read_only",
+            "unverified_market_calendar_read_only", id="no-calendar",
+        ),
+        pytest.param(
+            "SOXL", CRYPTO_BASIS, True, True, "read_only",
+            "unsupported_channel_read_only", id="leveraged",
+        ),
+    ],
+)
+def test_btc_publication_resolves_only_current_calendar_observations(
+    btc_capture_builder, code, data_date, has_calendar, risk, channel, reason,
+):
+    host, build = btc_capture_builder
+    start(host, btc_parent(row_date=data_date), calendar=False)
+    assert submit(
+        host,
+        "BTC",
+        [instrument(code, 20, data_date=data_date, leveraged=risk)],
+    )["complete"]
+    path = host.root / "reports" / CRYPTO_DAY / f"{CRYPTO_DAY}.json"
+    input_bytes = path.read_bytes()
+    source = json.loads(input_bytes)["classes"]["BTC"]
+    assert source["assets"] == []
+    [original] = source["observations"]
+    assert original["channel"] == "read_only"
+    capture_reason = (
+        "unsupported_channel_read_only" if risk
+        else "unverified_market_calendar_read_only"
+    )
+    assert original["reason"] == capture_reason
+
+    edition = build(calendar=btc_late_calendar() if has_calendar else None)
+    assert path.read_bytes() == input_bytes
+    document = json.loads((edition / "class-snapshots.json").read_bytes())
+    frozen = document["classes"]["BTC"]
+    openable = channel == "binance_demo"
+    selected, other = (
+        ("assets", "observations") if openable else ("observations", "assets")
+    )
+    assert frozen[other] == []
+    [item] = frozen[selected]
+    assert item == original | {
+        "channel": channel,
+        "reason": reason,
+        "action": "open_short" if openable else "observe_short",
+    }
+    assert frozen == source | {selected: [item], other: []}
+    report, draft, visuals = _read_directory(edition)
+    assert visuals["board"]["calendar_targets"].get("加密币") == (
+        CRYPTO_BASIS if has_calendar else None
+    )
+    [group] = report["short"]
+    [card] = group["direct"]
+    [row] = draft["instruments"]
+    assert (card["code"], card["data_date"], card["watch_eligible"]) == (
+        item["code"], item["data_date"], openable,
+    )
+    assert (card["local_strength"], card["signal_events"]) == (
+        item["strength"], item["signals"],
+    )
+    assert (row["channel"], row["selected_new_position"]) == (item["channel"], openable)
+    assert row["detail_source"] == f"class-snapshots.json#$.classes.BTC.{selected}[0]"
 
 
 def test_other_classes_keep_visual_projection_and_late_calendar(btc_capture_builder):
@@ -1153,6 +1230,7 @@ def test_other_classes_keep_visual_projection_and_late_calendar(btc_capture_buil
         row["id"] for row in draft["instruments"] if row["selected_new_position"]
     } == {
         "600999.SH",
+        "RSR",
     }
     assert [card["code"] for card in report["short"][0]["direct"]] == ["RSR"]
 
