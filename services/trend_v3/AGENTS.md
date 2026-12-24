@@ -228,21 +228,9 @@ Follow the [repository PR workflow](../../AGENTS.md#review-and-merge) for model
 routing and live identity and read-only checks. If a required check cannot be
 verified, stop before releasing review work.
 
-Review the exact published `base...head` diff under
-[review-disposition.md](../../docs/operations/review-disposition.md). The reviewer
-reports to Main. Main owns GitHub publication and collects external dots/Opus
-feedback in parallel.
-
-Main requests Ray's merge approval only when all conditions hold.
-
-- The current-head routed local independent review and Main's Section 3
-  disposition ledger are complete.
-- Each confirmed blocker has a published fix with focused verification and
-  refreshed review, or Ray's explicit disposition. This includes confirmed
-  P0/P1 findings, real in-scope bugs, and confirmed regressions to existing
-  contracts or protections.
-- All material proof gaps are closed.
-- The exact current PR candidate's `CI / required` is `SUCCESS`.
+Main owns GitHub publication and collects external dots/Opus feedback in
+parallel. The [merge conditions](../../docs/operations/agent-verification.md#review-completion-authorized-merge-and-stopping-conditions)
+apply.
 
 Ray must explicitly authorize the merge for the current PR head.
 

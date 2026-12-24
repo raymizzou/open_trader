@@ -8,70 +8,12 @@ scope-specific exemptions below.
 
 ## Requirements and independent acceptance
 
-Use [requirements-acceptance.md](requirements-acceptance.md) as the procedure
-and [requirements-acceptance-cases.md](requirements-acceptance-cases.md) for
-synthetic examples. Main starts this workflow on the next eligible new
-development ticket.
+Follow [requirements-acceptance.md](requirements-acceptance.md) for
+clarification, plans, plan review, implementation, and independent acceptance.
+This section lists only the OpenTrader additions. Ray is the decision-maker.
 
-1. **Clarify expectations.** Before writing the plan, Main uses the existing
-   `grill-with-docs` skill for new features, changes to user-visible behavior,
-   interactions or business rules, and defects with unclear expected behavior.
-   Keep a short checklist with scenario IDs, sources, conditions, user
-   actions, observable outcomes, and applicable environment and evidence
-   requirements. For a fix that clearly restores existing behavior or a
-   behavior-preserving refactor, record the prior behavior or contract that
-   justifies skipping clarification. Resume clarification if a tradeoff
-   remains unresolved.
-   When external inputs, persistent state, caches, or recovery flows are
-   involved, record the data trust boundary and failure-recovery strategy.
-   Strictly validate untrusted external inputs, including user input, external
-   API or web responses, and model-extracted output. For state files, caches,
-   and internal parameters that only controlled local processes write and read,
-   rely on code invariants by default. Guard only the explicitly listed cases
-   of interrupted partial writes, missing files, or version migrations. Exclude
-   deliberate edits to one syntactically valid field and manual mixing of files
-   from different histories unless Ray explicitly includes them. If state is
-   corrupt or prerequisites do not match, fail fast with an error or discard the
-   invalid state and rerun. Get Ray's explicit confirmation before designing
-   local state stitching, multi-stage withdrawal recalculation, or scaffolding
-   with no callers.
-2. **Review the plan and approve both records together.** Before requesting
-   approval, have an independent Review Agent compare the plan with the
-   original requirements and confirmed scenarios, including the trust boundary
-   and exclusions. Check normal, failure and boundary paths, target
-   environments, and verification for each scenario. Flag redundant state
-   stitching and structures with no callers that fail-fast errors or a clean
-   retry can replace. Keep excluded internal tampering and unconfirmed repair
-   state machines outside the plan. Main resolves gaps, then submits the
-   expectations checklist and revised plan together to the decision-maker.
-   Record both approved versions, the source of approval, and its time.
-   Worker starts only after explicit approval.
-3. **Implement and review the code.** Worker implements the approved scenarios
-   and design architecture and records the verification evidence. If the
-   existing architecture prevents the approved design or Worker considers an
-   architecture change, Worker pauses and reports it to Main for Ray's
-   confirmation before changing course. Main gives the code reviewer the fixed
-   candidate, approved expectations checklist with its trust boundary and
-   exclusions, approved plan, and evidence. The reviewer verifies the
-   scenarios, approved design architecture, and existing protections. Keep any
-   divergence from the approved architecture as a `P0` blocker even when tests
-   pass and outputs match. Main pauses automatic worker dispatch and asks Ray
-   to choose whether to redo the work under the approved architecture or
-   formally approve a design change. Keep the approved baseline until Ray
-   decides. The first code review uses a fresh independent session under the
-   existing route.
-4. **Accept in a fresh session.** For each independent acceptance round,
-   including a retest after fixes, Main opens a new visible pane in the owning
-   development tab and starts a fresh session. Give it only the fixed candidate,
-   permissions, original requirements, confirmed scenarios, and acceptance
-   criteria. Exclude previous conversations, findings, conclusions, and
-   workarounds. The acceptance agent derives checks from those inputs and
-   records the candidate, observed results, environment, evidence, and limits
-   for each scenario. Critical scenarios require target-environment evidence.
-   For an ordinary scenario, an equivalent environment is acceptable if the
-   evidence explains why any differences do not affect the result. Record
-   missing evidence and its owner. Missing proof for a critical scenario
-   blocks acceptance.
+Open each independent acceptance round in a new visible pane in the owning
+development tab.
 
 When Mini Neon Main (AGY) has no automatic skill discovery or
 `/grill-with-docs` command, explicitly read these installed files within its
@@ -86,12 +28,10 @@ Keep skill installation and skill content as they are. Use only the existing
 document and repository write permissions.
 
 For the next eligible ticket, record which issues surfaced early and at which
-stage, what rework actually occurred, and the additional time and cost. A live
-pilot and any exception that carries a review session from one stage into
-another each require explicit approval from the decision-maker for that ticket.
+stage, what rework actually occurred, and the additional time and cost.
 
 Before dispatching plan review, independent acceptance, or code review,
-Main checks all four document pins using the
+Main checks all document pins using the
 [candidate verification procedure](#parallel-post-publication-review-and-delivery).
 
 ## Implementation and TDD
@@ -324,62 +264,8 @@ Deployment checks and approval are separate.
 
 ## Test design and stability
 
-These principles apply to all tests, including new tests and stability repairs;
-they do not change the scope-specific verification routes above.
-
-### Preserve the contract
-
-- State the behavior being protected before changing a test. Keep success,
-  boundary, and negative assertions: expired facts must still fail, and a
-  service must remain unavailable until all required recovery work completes.
-- Preserve production deadlines, fail-closed checks, ordering, cancellation,
-  and resource-cleanup guarantees. A stability repair must not silently change
-  business behavior; obtain explicit user approval for a contract change.
-- Do not skip/xfail failures, weaken assertions, inflate business deadlines or
-  test timeouts, remove coverage, or add retry-until-green logic merely to make
-  a run pass. Existing approved scope exemptions remain unchanged.
-
-### Separate business time from scheduling
-
-- Use an injected or narrowly scoped controllable clock for expiry, cooldown,
-  and other business-time boundaries; advance it deliberately across the
-  boundary and verify both sides. Do not make a valid fixture expire just
-  because startup, CI load, or worker scheduling consumed a tiny real budget.
-- Coordinate concurrent work with observable completion events, barriers, or
-  conditions tied to the actual state transition. Arbitrary sleeps are not
-  proof that work started or finished; bounded polling is acceptable when no
-  completion signal is available and checks the real condition.
-- Keep a bounded real-time watchdog independent of the controlled clock so
-  hangs still fail. Separate startup/synchronization budgets from the business
-  deadline being asserted; justify any watchdog adjustment with evidence while
-  preserving the original contract, rather than simply increasing a timeout.
-- Isolate clock overrides and restore them during teardown. Do not globally
-  patch shared clock functions in ways that affect unrelated threads, event
-  loops, subprocess supervision, or watchdogs. Release waiters and reclaim
-  threads/processes/resources on failure as well as success.
-- Retain real integration and separate timeout, cancellation, and cleanup
-  tests. When elapsed time, scheduling, latency, or throughput is itself the
-  contract, test it with real time and justified bounds/environment assumptions;
-  controlled time must not replace that evidence. Fake clocks are not required
-  for tests that do not benefit from them.
-
-### Keep tests efficient without losing evidence
-
-- Cover a data matrix at the smallest observable behavior entry point that
-  protects its contract. Keep real CLI, storage, renderer and external-boundary
-  cases for integration, failures and side effects. Do not repeat expensive
-  setup merely to check another pure input combination.
-- Fast-forward business time only across intervals with no scheduled input or
-  required observation. Retain observable transitions and meaningful boundary
-  instants. Leave trading-window, timeout, cancellation and thread-synchronization
-  tests at their intended boundaries.
-- Share immutable inputs when useful. Isolate writable state and clock overrides
-  where test order or concurrency could otherwise affect the result.
-- Compare the same cases, interpreter, instrumentation and isolation before and
-  after a speed change. Report statuses, per-case and total timings, and work
-  counts separately from profiled time. Verify that existing independent
-  assertions still reject representative wrong behavior; retain failed logs.
-  There is no universal seconds threshold.
+Follow [test-design.md](test-design.md). It does not change the scope-specific
+verification routes above. This section keeps only the OpenTrader examples.
 
 For example, the native-cash entry and single-item Kelly fixtures in
 `services/trend_v3/tests/test_paper_entry.py` retain real submission, pending
@@ -389,31 +275,6 @@ no-replay checks. Historical Kelly coverage also retains the renderer CLI and
 reader binding checks. A mixed-market opening test must retain the complete schedule:
 jumping to the first order's close could skip another market's submission or
 approval deadline. Do not apply that shortcut to the shared default clock.
-
-### Diagnose and verify repairs
-
-1. Keep the original failure, exact SHA, command, environment, worker count,
-   and logs. Reproduce and distinguish a product defect, invalid fixture,
-   scheduling dependency, or environmental blocker before choosing a repair.
-   A tight timeout or one green rerun alone does not prove a test is flaky;
-   report an unconfirmed diagnosis as such.
-2. After an authorized repair, show regression/negative evidence that the test
-   still rejects the original wrong behavior. Where needed, use a temporary
-   targeted mutation or fault injection and verify that it fails; do not publish
-   the mutation. For example, accepting expired data or declaring readiness
-   before every recovery worker finishes must still fail the test.
-3. Repeat the affected tests with reproducible settings in serial and relevant
-   supported concurrency. Exercise
-   controlled scheduling delays/alternate interleavings, then run the required
-   affected-scope checks. Record repetition counts, settings, and every outcome;
-   a later pass does not erase a failed attempt, and repetition alone does not
-   prove correctness. Diagnostic retries must not turn failures into success.
-4. Report all failures and any remaining uncertainty or blocked verification.
-   Main stages/commits only the exact changes and publishes the task update, then
-   obtains refreshed independent review of the published head/base. For unpublished
-   local-only work, restage task files and review `git diff --cached` without
-   publishing. Existing exact-SHA, conflict-resolution, CI,
-   and approval requirements still apply.
 
 ## Verification and deployment boundaries
 
@@ -488,104 +349,60 @@ as pending permission. Claim dots has started only with observed evidence.
 
 ### Parallel post-publication review and delivery
 
-After PR publication, Main automatically starts a fresh independent reviewer in
-a visible pane. Use the same owning task tab unless the operator's rules name
-another location. Use the personal delegation-channel SOP for host launch
-mechanics and the verified parent, labels, pane, session, cwd, foreground argv,
-and explicit brief ACK checks from
-[implementation setup](#implementation-and-tdd).
+After PR publication, Main starts the independent reviewer under the
+[repository review rules](../../AGENTS.md#review-and-merge). Verify the parent,
+labels, pane, session, cwd, foreground argv, and explicit brief ACK as described
+in [implementation setup](#implementation-and-tdd).
 
-The reviewer's model must come from a different company than Main's model.
-Choose the model, host, and launch settings from the operator's personal rules.
-If those rules do not name a reviewer for Main's verified model, ask the
-operator. An explicit user choice for a task takes precedence. Keep the reviewer
-read-only for the reviewed files, worktree, and Git paths.
-
-Before releasing review work, verify Main's actual model and the reviewer's
-effective model, effort or mode, tier where applicable, owning pane and session,
-explicit brief ACK, and read-only enforcement by live readback. If a required
-check cannot be verified, stop the dispatch. Reuse the same verified reviewer
-for scope-local repairs on the same target. The reviewer uses Git read-only
-and reports to Main.
-Main collects external dots/Opus GitHub feedback in parallel.
-
-Main and the independent reviewer must apply
+Main and the independent reviewer apply
 [review-disposition.md](review-disposition.md) on each initial review and
-re-review. Before dispatch, Main verifies all four pins as described below, prepares
-the Section 1 fixed inputs and Section 4 brief, and attaches Sections 1–3 or
-directs the reviewer to the hash-verified candidate object or staged index.
-Include the data trust boundary, exclusions, and failure-recovery strategy in
-the fixed inputs and brief.
-For changes that follow the requirements workflow, include both the approved
-user expectations checklist and the approved plan.
-The reviewer performs the Section 1 identity and context checks and submits
-one report per round grouped by root cause under Section 2.
-
-For findings about trusted internal state or parameters, cite the actual
-producer or lifecycle code path that can create the state. Check normal
-interruption, scheduled cleanup, and migration where applicable. This evidence
-requirement has two exceptions. The brief can explicitly require the case, or
-the reviewer can show that the candidate introduced an unapproved regression
-to an existing `base` protection or negative assertion. Omit unsupported
-internal-tampering scenarios from the report, including advisory items.
-
-- Published PR reviews pin the PR URL, state, and full base and head SHAs. Use
-  `git diff <base>...<head>`.
-- Explicitly unpublished local-only reviews use the Section 1 staged-index
-  target.
-- Personal control-file reviews use the exact diff against the backed-up source
-  files in the Section 4 candidate and context fields.
+re-review. Before dispatch, Main verifies all pins as described below. Personal
+control-file reviews use the exact diff against the backed-up source files as
+the Section 1 candidate.
 
 The following files are verbatim copies from Agent Harness commit
-`95f4efe504c6926df099c86a29538076b2ae433f`:
+`4838283957b2830b468e244cbfd18ca7242ffb0e`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
-| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `6be6ea185f81feba70e8e37d32e3e6b7e0b58050a6220a0b0108fb98d2021c10` |
-| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `14eeca3c3539eefb8e633dc0287ef9003093f6e95a6ff4c72369b40633e8a256` |
-| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `e7f059ae6b2c6669f3829efbe538c5c403b7d66c5d0291794f3adfebfb3f7a26` |
-| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `41ed29a21fed0bf0547490a118a0ecce460b7b50b82ca86c1be16727df500c15` |
+| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `20863bca47c633e95212de9ac5e23d2e91e0c13137e0d32b41fa2a9c6aa999a3` |
+| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `39c28899142f45278673335621335d68db815665e63b720de156664efcb675d5` |
+| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `a527e6eb00c92ace903b4840f9c7f75dcd26bbcd05078ddbb8d830666f38d493` |
+| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `d5694fbdf65338d18d0cfb5f82623398da36a763638ee14c321ce41ce9c8f54c` |
+| `docs/test-design.md` | [`docs/operations/test-design.md`](test-design.md) | `40786de13072e928aa388f556cc370304723722cfd1612c6dda6c8c7a7e606cb` |
+| `docs/test-design-cases.md` | [`docs/operations/test-design-cases.md`](test-design-cases.md) | `855d8eb54a354e98c3bf94fd4c7d6c2a2b62f4101b81d840d55992c013ddcf58` |
 
 Before dispatching plan review, independent acceptance, or code review, run
-the four checks for the applicable target. For plan review before there is an
+the checks for the applicable target. For plan review before there is an
 implementation candidate, use the fixed project rules commit for the task. For
-a committed target, set `review_head` to the full pinned SHA. Enable `pipefail`
-so a failed Git read fails the pipeline. Stop immediately if any read or hash
-command fails, or any SHA256 digest differs from its pin above.
+a committed target, set `rev` to the full pinned SHA. For an explicitly
+unpublished staged candidate, set `rev` to an empty string. Stop if any read
+fails or any SHA256 digest differs from its pin above.
 
 ```bash
 set -o pipefail
-
-# Published or committed candidate
-git show "${review_head}:docs/operations/requirements-acceptance.md" | shasum -a 256
-git show "${review_head}:docs/operations/requirements-acceptance-cases.md" | shasum -a 256
-git show "${review_head}:docs/operations/review-disposition.md" | shasum -a 256
-git show "${review_head}:docs/operations/review-disposition-cases.md" | shasum -a 256
-
-# Explicitly unpublished local-only staged candidate
-git show :docs/operations/requirements-acceptance.md | shasum -a 256
-git show :docs/operations/requirements-acceptance-cases.md | shasum -a 256
-git show :docs/operations/review-disposition.md | shasum -a 256
-git show :docs/operations/review-disposition-cases.md | shasum -a 256
+for f in requirements-acceptance requirements-acceptance-cases \
+         review-disposition review-disposition-cases \
+         test-design test-design-cases; do
+  git show "${rev}:docs/operations/$f.md" | shasum -a 256 || { echo "FAILED $f"; break; }
+done
 ```
 
-**Offline update.** In an isolated OpenTrader branch and PR, update the four
-files as a set from one selected Agent Harness commit. Copy changed files
-verbatim and verify byte parity for all four, including any unchanged file.
-Check relative links offline. Hash the working-tree copies with
-`shasum -a 256` only during offline update maintenance before staging. Record
-the source commit and all four pins together in the same PR. When upstream
-rules change, update the corresponding workflow sections in `AGENTS.md` and
-`docs/operations/agent-verification.md` in that PR. Keep personal rules and
-installed skills outside this update.
+**Offline update.** In an isolated OpenTrader branch and PR, replace all listed
+files as a set from one selected Agent Harness commit. Copy them verbatim,
+verify byte parity, and check relative links offline. Update the source commit
+and all pins in the same PR. `AGENTS.md` and this runbook only reference these
+files and list OpenTrader additions, so a rule update needs no other edit unless
+it conflicts with an addition. Do not restate the copied rules elsewhere.
 
 **Rollback.** Use an isolated PR for each type of rollback.
 
-- To roll back a later update, restore the four files, source commit, all pins,
-  and corresponding workflow sections in `AGENTS.md` and
-  `docs/operations/agent-verification.md` together from the previous OpenTrader
-  commit. Verify all four SHA256 digests from the rollback candidate's Git
-  objects and run `git diff --check`.
+- To roll back a later update, restore the copied files, source commit, and all
+  pins together from the previous OpenTrader commit. If that commit predates
+  the reference-only sections (2026-12-24), also restore the corresponding
+  sections of `AGENTS.md` and `docs/operations/agent-verification.md`. Verify
+  all SHA256 digests from the rollback candidate's Git objects and run
+  `git diff --check`.
 - To roll back only the `#36` adoption, remove `requirements-acceptance.md` and
   `requirements-acceptance-cases.md` under `docs/operations/`. Restore
   `review-disposition.md`, `review-disposition-cases.md`, and both pins to the
@@ -644,73 +461,14 @@ disposition with its source URL, evidence, blocking decision, and owner. Record
 inline thread state separately. Track top-level and review-body findings in the
 ledger.
 
-First check the trust boundary and the trigger path. Reject internal tampering
-outside the approved boundary and demands to extend approved fail-fast or
-clean-retry behavior into local state stitching. Reject internal-state
-combinations with no real producer or lifecycle path unless the brief explicitly
-requires the case or the candidate regresses an existing `base` protection or
-negative assertion. Record verifiable evidence for each rejection, such as the
-locations of all checked writers and which values they can produce. Do not
-dispatch a repair or relabel a rejected scenario as `P2` or optional, even for a
-few-line patch. Keep the evidence for re-review. In every readiness or escalation
-handoff to Ray, list each rejected original `P0` or `P1` on its own line with
-a summary and evidence that disproves it.
+The [protected OpenTrader contracts](../../AGENTS.md#review-and-merge) block in
+addition to the Section 3 rules.
 
-Apply the existing blocker rules to missing validation of untrusted external
-input and to defects reachable through real producers, interruptions, cleanup,
-or migrations. The trust boundary and low probability do not justify rejecting
-these findings or a confirmed regression to an existing `base` protection.
-Regressions introduced by the current diff to existing contracts or protections
-always block, including financial, identity, `UNKNOWN` resource ownership,
-no-replay, and negative assertions. Severity labels, unchanged lines, and
-non-goal subsystems do not waive this rule. Fix and re-verify these regressions
-or obtain Ray's explicit disposition.
-
-Subject to the circuit breaker below, automatically assign one batch to the
-existing worker for confirmed `P1` blockers and real bugs that fit the approved
-scope, design architecture, and trust boundary. Include valid `P2` findings
-that an active Skill or project rule requires fixing. Preserve TDD and directly
-affected consumer checks. Record valid advisory-only `P2` or `P3` findings
-without a blanket fix round when behavior is verified and proof is complete.
-
-An implementation that diverges from the approved design architecture or an
-existing architecture that prevents the approved design is a `P0` blocker.
-Main immediately pauses automatic worker dispatch and asks Ray whether to
-redo the work under the approved architecture or explicitly approve an
-architecture change. Passing tests and matching outputs leave the blocker open.
-Keep the approved baseline until Ray decides.
-
-**Review circuit breaker.** Main immediately pauses dispatch of a new repair
-round and keeps the candidate blocked when any of these conditions applies.
-
-1. Three consecutive code-review rounds (the initial review and two repair
-   re-reviews) leave one or more blockers in round three.
-2. The cumulative review-repair diff from the initial review head to the
-   current head, including tests, has net additions (insertions minus deletions)
-   greater than 50% of the initial review candidate's insertions or greater
-   than 500 lines, whichever threshold is crossed first. For a candidate that
-   only deletes lines, use its initial deletions for the percentage.
-3. The candidate has a `P0` design-architecture mismatch, a proposed repair
-   would touch a downstream file outside the approved plan, or a repair patch
-   introduces a new confirmed regression.
-
-Send Ray the ledger with pending findings, one line of summary and verifiable
-evidence for each rejected original `P0` or `P1`, and cumulative diff statistics.
-Keep confirmed blockers open, including design-architecture mismatches.
-Wait for Ray's decision before dispatching another repair round. While the
-circuit breaker is active, the candidate cannot pass review or merge.
-
-Reviewer `PASS` or "no blockers", empty comments, outdated markers, and green CI
-do not establish resolution or replace missing current-candidate verification.
-Supply any missing material proof before requesting merge approval. When Main
-declines an out-of-scope enhancement or unplanned subsystem, Main
-records the nonblocking rationale in the Section 3 ledger and clarifies the
-approved design intent to the reviewer through the existing local or PR channel.
-Reopen those findings only on new candidate evidence. Confirm with Ray in
-concise normal chat before expanding the approved design or changing any design
-expectation, contract, or existing test expectation or fixture semantics.
-Continue independent in-scope work where possible. Record any disputed or blocked
-decision with its reason, the decision needed, and the next owner.
+Empty comments, outdated markers, and green CI do not establish resolution.
+Clarify the approved design intent to the reviewer through the existing local or
+PR channel. Continue independent in-scope work where possible. Record any
+disputed or blocked decision with its reason, the decision needed, and the next
+owner.
 
 After focused checks, Main stages, commits, and pushes only task changes to the
 same open PR under standing publication authority. Refresh independent review
@@ -751,9 +509,7 @@ for the current PR candidate.
    exact current PR candidate.
 
 Record fresh complete feedback and concise dispositions in the merge handoff.
-Include declined out-of-scope and nonblocking advisory items. List every
-rejected original `P0` or `P1` on its own line with a summary and verifiable
-evidence that disproves it.
+Include the items that Section 3 requires Main to disclose.
 Main owns unfinished verification, review, and repairs. Continue pending
 dots/Opus collection alongside delivery.
 

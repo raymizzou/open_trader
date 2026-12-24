@@ -98,38 +98,10 @@ pulling this file alone does not synchronize global configuration or dependencie
 
 ## Plans and handoffs
 
-Follow [the requirements and independent acceptance procedure](docs/operations/agent-verification.md#requirements-and-independent-acceptance)
-and [requirements-acceptance.md](docs/operations/requirements-acceptance.md)
-starting with the next eligible new development ticket. Before planning a new
-feature, a change to user-visible behavior, interactions or business rules, or a
-defect with unclear expected behavior, use the existing `grill-with-docs`
-skill and record a short user expectations checklist. For a defect that
-clearly restores existing behavior or a refactor that preserves behavior, Main
-can skip clarification after recording the existing behavior or contract.
-Resume clarification if a tradeoff remains unresolved.
-
-When external inputs, persistent state, caches, or recovery flows are involved,
-record the data trust boundary and the fail-fast or clean-retry strategy in the
-expectations checklist. If the existing architecture prevents the approved
-design or the implementation diverges from it, keep a `P0` blocker and pause
-automatic worker dispatch for Ray's decision, even when tests pass.
-
-When Mini Neon Main (AGY) has no automatic skill discovery or
-`/grill-with-docs` command, explicitly read the existing
-`/Users/ray/.codex/skills/grill-with-docs/SKILL.md`,
-`/Users/ray/.codex/skills/grilling/SKILL.md`, and
-`/Users/ray/.codex/skills/domain-modeling/SKILL.md` and its format files.
-Use existing read-only permissions. Keep skill installation, skill content,
-and document write permissions as they are.
-
-Before approval, an independent Review Agent checks the plan against the
-original requirements and confirmed scenarios. Main submits the expectations
-checklist and revised plan together for the decision-maker to approve. Record
-both approved versions, the source of approval, and its time. Worker starts
-after approval. Record issues found early, actual rework, and extra time and
-cost. A live pilot and any exception for review session continuity each need
-explicit approval for the specific ticket. The first code review uses a fresh
-independent session.
+Follow [requirements-acceptance.md](docs/operations/requirements-acceptance.md)
+to clarify expectations, write and review plans, and run independent
+acceptance. Apply the
+[OpenTrader additions](docs/operations/agent-verification.md#requirements-and-independent-acceptance).
 
 The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. On Mini,
 launch Neon Main (AGY) with `agy --dangerously-skip-permissions` (without
@@ -249,19 +221,8 @@ and the [legacy release index](ops/release-deployment.md).
 
 ## Test design and stability
 
-All tests must preserve the intended contract and fail for incorrect behavior,
-without relying on machine speed or accidental scheduling. Use controlled
-clocks for business deadlines and explicit events/barriers for synchronization,
-with independent real-time watchdogs and isolated clock overrides. Keep real
-integration, timeout, cancellation, cleanup, and performance coverage when
-those behaviors are the subject; fake time is not mandatory everywhere.
-Diagnose failures from evidence before calling them flaky. Stability repairs
-must retain negative assertions, prove the regression still catches wrong
-behavior, and repeat relevant serial/concurrent runs with controlled scheduling
-delays. Do not hide failures by skipping, weakening assertions, inflating
-timeouts, or retrying until green; report every failed attempt. Contract changes
-require explicit user approval. Follow the detailed
-[test stability guidance](docs/operations/agent-verification.md#test-design-and-stability).
+Follow [test-design.md](docs/operations/test-design.md) and the
+[OpenTrader examples](docs/operations/agent-verification.md#test-design-and-stability).
 
 ## Review and merge
 
@@ -331,95 +292,32 @@ The reviewer reports to Main. Collect dots/Opus feedback in parallel. Record
 observed Main and reviewer identities, local independent review, external
 dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
 
-Both Main and the independent reviewer must apply
-[review-disposition.md](docs/operations/review-disposition.md). Before dispatch,
-Main verifies the SHA256 digests of all four pinned documents from the
-candidate object or staged index and prepares the Section 1 fixed inputs and
-Section 4 reviewer brief with the trust boundary and failure-recovery strategy.
-For an applicable change, include the approved user expectations checklist and
-plan so the reviewer can verify the scenarios and the approved architecture.
-The first code review uses a fresh independent session. Keep the reviewer
-selection rule above, the standing PR publication authorization
-from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
-`CI / required`, and separate merge and deployment approvals.
-Main records an evidence-based disposition for each finding in the Section 3
-ledger. The reviewer follows Section 2 to trace the approved flow and report
-once per round, grouped by root cause and affected consumers. Follow the
-[pin, offline update, and rollback rules](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
+Main and the independent reviewer apply
+[review-disposition.md](docs/operations/review-disposition.md), including its
+circuit breaker for plan and code reviews. Ray is the decision-maker. Before
+dispatch, Main verifies the SHA256 digests of all pinned documents under the
+[pin, update, and rollback rules](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
+The standing PR publication authorization from 2026-10-09, the reply and thread
+resolution authority from 2026-10-23, `CI / required`, and separate merge and
+deployment approvals remain in force.
 
 Main owns delivery through the recorded stopping condition or accepted handoff.
-After publication and each push, before requesting or executing a merge, and
-at each pending review or CI check, Main freshly retrieves PR state, head, base,
-mergeability, exact-SHA checks, all review submissions, inline threads with
-resolution state and nested comments, and conversation comments. Paginate all
-collections. Use a durable task-owned wake/check mechanism and record the owner
-and next check. Empty comments establish only that no feedback was observed.
-A missing head CI run is unverified. Follow the
-[authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop).
+Follow the
+[authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop)
+and its [feedback procedure](docs/operations/agent-verification.md#feedback-ci-and-conflict-repair).
 
-For findings about trusted internal state or parameters, require a real
-producer or lifecycle path, an explicit requirement in the brief, or evidence
-of an unapproved regression to an existing `base` protection or negative
-assertion. Reject out-of-boundary tampering assumptions, unreachable
-combinations without either exception, and demands to expand approved
-fail-fast or clean-retry behavior into local state stitching. Record verifiable
-evidence for the rejection and clarify the approved design intent to the reviewer.
-Patch size never justifies dispatching a repair or reclassifying the claim
-as advisory. Retain the evidence for re-review and list each rejected original
-`P0` or `P1` on its own line with its summary and evidence in readiness, merge,
-and escalation handoffs.
+OpenTrader's protected contracts include financial, identity, `UNKNOWN` resource
+ownership, no-replay, and negative assertions. A regression to any of them
+blocks regardless of severity label, changed lines, or subsystem scope. Fix and
+re-verify it or obtain Ray's explicit disposition. A change to fixture semantics
+needs Ray's confirmation in the same way as a change to a test expectation.
 
-Apply the blocker rules to validation gaps for untrusted input, reachable
-lifecycle defects, and regressions the current diff introduces to existing
-contracts or protections. Financial, identity, `UNKNOWN` resource ownership,
-no-replay, and negative-assertion regressions block regardless of severity
-label, changed lines, or subsystem scope. Fix and re-verify regressions or
-obtain Ray's explicit disposition.
+Main requests Ray's merge approval only when the
+[merge conditions](docs/operations/agent-verification.md#review-completion-authorized-merge-and-stopping-conditions)
+hold for the current PR candidate.
 
-Subject to the circuit breaker, automatically batch confirmed in-scope `P1`
-blockers and real bugs within the approved design and trust boundary with the
-existing worker. Include valid `P2` findings that active Skill or project rules
-require fixing. Preserve TDD,
-negative assertions, and directly affected consumer checks. Record valid
-advisory-only `P2` or `P3` items when behavior is verified and required proof is
-complete. Confirm with Ray in normal chat before expanding the approved design
-or changing a design expectation, contract, or existing test expectation.
-
-Pause automatic worker dispatch and keep the candidate blocked if blockers
-remain after three consecutive reviews (initial review plus two re-reviews),
-or if cumulative repair net additions including tests exceed +50% of initial
-candidate insertions (deletions for a pure-delete candidate) or +500 lines,
-whichever threshold is crossed first. Apply the same pause for a `P0` mismatch
-with the approved architecture, a repair that would touch an unapproved
-downstream file, or a repair that introduces a confirmed regression. Give Ray
-the ledger and cumulative diff statistics for a decision. For architecture,
-Ray decides whether to redo the work under the approved design or formally
-approve a change. Keep confirmed blockers open while dispatch is paused. See the
-[feedback and repair procedure](docs/operations/agent-verification.md#feedback-ci-and-conflict-repair).
-
-Main completes the disposition ledger even if the reviewer reports `PASS` or
-"no blockers". A material proof gap on the candidate blocks the approval request.
-
-Under the 2026-10-23 reply and resolution authority, Main posts the fix commit
-and focused-check evidence in each relevant thread. Resolve inline threads only
-after publication and verification. Reply to top-level comments and review-body
-findings and track their dispositions.
-
-Main requests Ray's merge approval only after the current-head routed local
-independent review and the Section 3 disposition ledger are complete. Every
-confirmed blocker, real in-scope bug, and protected regression needs a published
-fix with focused verification and refreshed review, or Ray's explicit disposition.
-Close material proof gaps and verify `CI / required` is `SUCCESS` on the
-current PR candidate. Record declined out-of-scope and nonblocking items in the
-merge handoff, including the line-by-line evidence for rejected original
-`P0` and `P1` findings.
-
-After explicit authorization, verify the repository, base `main`, open PR
-state, expected head SHA, absence of conflicts, and `CI / required` success on
-the current candidate. Use a bounded metadata refresh for unknown mergeability
-and resolve actual conflicts within scope. Merge through GitHub with the
-expected head. Continue collecting pending dots/Opus feedback in parallel.
-Do not integrate through local `main` or direct push. See
+Merge only after Ray explicitly authorizes the current PR head. Merge through
+GitHub with the expected head, never through local `main` or a direct push. See
 [CI identity](docs/operations/ci.md) and the
 [repository protections](docs/operations/repository-protection.md). Use dated
 read-back evidence for settings. Old feature branches can carry workflows that
@@ -427,23 +325,16 @@ trigger duplicate runs. Do not synchronize or push solely to remove them.
 
 ## OpenTrader PR review publication
 
-Main owns PR and issue publication, task-related feedback replies and resolution
-of threads with published, verified fixes. The routed local independent reviewer
-uses verified read-only access to files and Git and sends findings to Main.
 A reviewer may publish its result comment only with Ray's explicit permission
-for that PR.
-Follow the [publication procedure](docs/operations/agent-verification.md#open-trader-pr-review-publication).
+for that PR. Follow the
+[publication procedure](docs/operations/agent-verification.md#opentrader-pr-review-publication).
 
 ## Issue acceptance after delivery
 
-Run every round of independent acceptance, including retests after fixes, in
-a fresh session in a new visible pane in the owning development tab. Give the
-session only the fixed candidate, its permissions, original requirements,
-confirmed scenarios, and acceptance criteria. Exclude earlier conversations,
-findings, conclusions and workarounds. Follow
+Follow Section 4 of
 [requirements-acceptance.md](docs/operations/requirements-acceptance.md) for
-target-environment evidence in critical scenarios and justified equivalent
-environments for ordinary scenarios. Use these results as evidence for
+every round of independent acceptance. Open each round in a new visible pane in
+the owning development tab. Use the results as evidence for
 criterion-by-criterion issue acceptance and apply the existing closure gates.
 
 After merge and any applicable authorized deployment, the existing task Main
