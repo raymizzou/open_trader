@@ -240,7 +240,9 @@ def test_btc_page_uses_crypto_strength_not_page_rank(host):
     assert (saved["instrument_id"], saved["strength"]) == ("BTC", 3)
 
 
-@pytest.mark.parametrize("defect", ["missing", "untyped", "crypto_spot"])
+@pytest.mark.parametrize(
+    "defect", ["missing", "untyped", "crypto_spot", "foreign-id", "foreign-code"],
+)
 def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
     start(host)
     self_row = btc_self()
@@ -248,14 +250,22 @@ def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
         self_row = None
     elif defect == "untyped":
         del self_row["row_type"]
-    else:
+    elif defect == "crypto_spot":
         self_row["instrument_type"] = "crypto_spot"
+    elif defect == "foreign-id":
+        self_row["instrument_id"] = "RSR"
+    else:
+        self_row["code"] = "RSR"
     listing = [instrument("BTC", 9, hit=False, section="BTC")]
     pending = submit(host, "BTC", listing, self_row=self_row)
     assert not pending["complete"]
     assert following(pending)["task_id"] == "root"
     assert snapshot(host)["status"] == "interrupted"
-    assert submit(host, "BTC", listing, clock="09:32")["complete"]
+    corrected = (
+        btc_self(instrument_id="CC.BTC", code="BTC-USD")
+        if defect in ("foreign-id", "foreign-code") else btc_self()
+    )
+    assert submit(host, "BTC", listing, clock="09:32", self_row=corrected)["complete"]
     assert snapshot(host)["status"] == "complete"
 
 
@@ -282,6 +292,35 @@ def test_btc_self_row_supplies_hit_and_missing_code(
         score, [signal], BASIS,
     )
     assert saved["observed_at"] == time("09:31:00")
+
+
+@pytest.mark.parametrize(("fields", "gap", "observed"), [
+    pytest.param({"status": "conflicting_identity"}, "conflicting_identity", False,
+                 id="conflict"),
+    pytest.param({"withdrawn": True}, "member_withdrawn", False, id="withdrawn"),
+    pytest.param({"removed": True}, None, False, id="removed"),
+    pytest.param({"leveraged": True}, None, True, id="leveraged"),
+    pytest.param({"inverse_proxy": True}, None, True, id="inverse"),
+])
+def test_btc_list_row_keeps_vetoes_for_top_hit(host, fields, gap, observed):
+    start(host)
+    listing = instrument("BTC", 9, hit=False, section="BTC", **fields)
+    top = btc_self(signals=["凉转寒"], temperature="寒")
+    result = submit(host, "BTC", [listing], self_row=top)
+    assert result["complete"] is (gap is None)
+    saved = snapshot(host)
+    assert saved["assets"] == []
+    if gap:
+        assert following(result)["task_id"] == "root"
+        assert (gap, "BTC/BTC") in {
+            (entry["reason"], entry["scope"]) for entry in saved["gaps"]
+        }
+    else:
+        assert saved["gaps"] == []
+    assert [
+        (row["instrument_id"], row["channel"], row["reason"])
+        for row in saved["observations"]
+    ] == ([("BTC", "read_only", "unsupported_channel_read_only")] if observed else [])
 
 
 def test_btc_self_row_no_hit_and_weak_money_does_not_block_completion(host):
@@ -560,6 +599,17 @@ def test_self_row_outside_counted_sections_is_skipped(host):
     )
     assert money["complete"] and following(money) is None
     assert {row["instrument_id"] for row in candidate_rows(snapshot(host))} == {"RSR"}
+
+
+def test_non_root_self_row_cannot_supply_an_instrument_hit(host):
+    start(host)
+    root = submit(host, "BTC", [group_row(MONEY, 13, "凉")])
+    self_row = instrument(
+        MONEY, 20, clock="09:32", instrument_id="RSR", source="fixture/money-top",
+    )
+    result = enter(host, root, MONEY, [], clock="09:32", self_row=self_row)
+    assert result["complete"] and following(result) is None
+    assert result["drilldown_candidates"] == candidate_rows(snapshot(host)) == []
 
 
 def test_depth_first_sequence_with_return_and_known_page_names(host):

@@ -1122,36 +1122,40 @@ def test_btc_upgraded_by_late_calendar(btc_capture_builder):
 
 
 @pytest.mark.parametrize(
-    ("code", "data_date", "has_calendar", "risk", "channel", "reason"),
+    ("code", "data_date", "has_calendar", "risk", "kind", "channel", "reason"),
     [
         pytest.param(
-            "XPL", CRYPTO_BASIS, True, False, "binance_demo", "connected_crypto",
+            "XPL", CRYPTO_BASIS, True, False, "crypto spot",
+            "binance_demo", "connected_crypto",
             id="current",
         ),
         pytest.param(
-            "RSR", "2026-12-20", True, False, "read_only",
+            "RSR", "2026-12-20", True, False, "crypto spot", "read_only",
             "unverified_market_calendar_read_only", id="stale",
         ),
         pytest.param(
-            "XPL", CRYPTO_BASIS, False, False, "read_only",
+            "XPL", CRYPTO_BASIS, False, False, "crypto spot", "read_only",
             "unverified_market_calendar_read_only", id="no-calendar",
         ),
         pytest.param(
-            "SOXL", CRYPTO_BASIS, True, True, "read_only",
+            "SOXL", CRYPTO_BASIS, True, True, "crypto spot", "read_only",
             "unsupported_channel_read_only", id="leveraged",
+        ),
+        pytest.param(
+            "SOXL", CRYPTO_BASIS, True, False, "crypto_tradfi", "read_only",
+            "unsupported_channel_read_only", id="crypto-tradfi",
         ),
     ],
 )
 def test_btc_publication_resolves_only_current_calendar_observations(
-    btc_capture_builder, code, data_date, has_calendar, risk, channel, reason,
+    btc_capture_builder, code, data_date, has_calendar, risk, kind, channel, reason,
 ):
     host, build = btc_capture_builder
     start(host, btc_parent(row_date=data_date), calendar=False)
-    assert submit(
-        host,
-        "BTC",
-        [instrument(code, 20, data_date=data_date, leveraged=risk)],
-    )["complete"]
+    row = instrument(
+        code, 20, data_date=data_date, leveraged=risk, instrument_type=kind,
+    )
+    assert submit(host, "BTC", [row])["complete"]
     path = host.root / "reports" / CRYPTO_DAY / f"{CRYPTO_DAY}.json"
     input_bytes = path.read_bytes()
     source = json.loads(input_bytes)["classes"]["BTC"]

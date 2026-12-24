@@ -25,6 +25,7 @@ from .paper_evidence import (
     TEMPERATURES,
     continuous_target,
     instant,
+    product_for,
     strength_meets_direction,
     strength_score,
     text,
@@ -146,6 +147,9 @@ def _apply_btc_publication_calendar(snapshot, board, report_day):
             row["reason"] == "unverified_market_calendar_read_only"
             and valid_day(row["data_date"]) == target
         ):
+            if product_for(row["instrument_type"], "CRYPTO") != "crypto":
+                observations.append(row | {"reason": "unsupported_channel_read_only"})
+                continue
             candidate = classify_candidate_channel(
                 row | {"removed": False}, group="BTC", direction=row["direction"],
             )

@@ -100,7 +100,12 @@ from trend_v3.paper_evidence import (  # noqa: E402
     strength_score,
 )
 from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
-from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
+from trend_v3.paper_facts import (  # noqa: E402
+    FactsMissing,
+    crypto_query_code,
+    hourly_scan_is_later,
+    observation_product,
+)
 from trend_v3.paper_visual_revision import (  # noqa: E402
     FRAME_FIELDS,
     OBSERVATIONS,
@@ -2924,7 +2929,7 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
         and crypto_page_name(self_row["name"]) == page_name
     ):
         return None
-    self_kind = self_row.get("row_type") if self_row is not None else None
+    self_kind = self_row.get("row_type") if len(path) == 1 and self_row else None
     if len(path) == 1 and self_kind not in ("instrument", "group", "list"):
         return None
     rows = payload["members"]
@@ -2933,6 +2938,16 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
             board_text(self_row.get("source"))
             and observation_product(self_row.get("instrument_type"), "CRYPTO") == "crypto"
         ):
+            return None
+        instrument_id, code = self_row.get("instrument_id"), self_row.get("code")
+        codes = (instrument_id,) if code in (None, "") else (instrument_id, code)
+        try:
+            if any(
+                crypto_query_code(value, None)[1].lower() != page_name
+                for value in codes
+            ):
+                return None
+        except FactsMissing:
             return None
         self_row = self_row | {"detail_source": self_row["source"]}
         if self_row.get("observed_at") is None:
@@ -2951,6 +2966,12 @@ def crypto_page_rows(payload, candidate, path, page_stamp, observed, day):
             return None
         key = crypto_page_name(name)
         if self_kind == kind == "instrument" and key == page_name and row is not self_row:
+            if row.get("status") == CONFLICTING_IDENTITY:
+                members[0]["status"] = CONFLICTING_IDENTITY
+            members[0].update({
+                flag: True for flag in ("withdrawn", "removed", *MEMBER_RISK_FLAGS)
+                if row.get(flag) is True
+            })
             continue
         if kind != "instrument":
             if key in navigation_names:
