@@ -178,20 +178,12 @@ describes the private journal shared with the official daily report.
 
 ## Implementation
 
-Follow the OpenTrader three-role workflow. On Mini, start Neon Main (AGY) with
-`agy --dangerously-skip-permissions` (without `--agent mini-main`, which drops
-shell/write tools in AGY CLI). At task start, Main reads
-`/Users/ray/.gemini/config/agents/mini-main/agent.md`,
-`/Users/ray/.codex/AGENTS.md`, and the target checkout's `AGENTS.md`. After plan approval, Main
-launches a fresh worker in a visible Herdr pane in the same owning task tab.
-Use `gpt-6.2-sol`, `high` reasoning and `service_tier="fast"` (readback
-`priority`). Main verifies the launch and the worker's explicit brief ACK
-before editing starts. The worker owns TDD and implements the full assigned
-batch in the isolated worktree with read-only Git access. Reuse the worker for
-in-scope repairs to the same target.
+Follow the
+[OpenTrader three-role workflow](../../docs/operations/agent-verification.md#implementation-and-tdd)
+to launch Main and the worker and to run
+[worker batches](../../docs/operations/agent-verification.md#approved-worker-batches).
 Main reads the actual code, tests and diff, verifies the evidence, and assigns
-in-scope corrections. Main owns verification, acceptance, all Git writes and
-external PR delivery.
+in-scope corrections.
 
 For test scope, clock isolation and efficient coverage, follow the
 [test design and stability guide](../../docs/operations/agent-verification.md#test-design-and-stability).

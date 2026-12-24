@@ -108,7 +108,8 @@ For serial-to-concurrent migrations, include these checks in the map:
 - State whether an assertion concerns a historical return snapshot or fresh
   public state. After the original sender completes, fetch current state when
   testing current resource ownership; do not treat an old snapshot as fresh.
-- Retain cleanup and negative regression evidence.
+- Retain cleanup and negative regression evidence, and the
+  [real-time watchdog](test-design.md#区分业务时间与调度).
 
 Preserve financial, identity, UNKNOWN resource ownership and no-replay
 protections, along with success, boundary and negative assertions. Give the
@@ -332,9 +333,9 @@ before publication or separate push/PR permission.
 
 Publish before local independent review, dots/Opus feedback, repair closure,
 final acceptance or merge. Do not wait for complete branch CI, add unneeded
-local full suites, or iterate on nonblocking polish before the first PR. Once
-published, dispatch the routed independent local reviewer and collect dots/Opus
-feedback in parallel. Publication starts the review handoff.
+local full suites, or iterate on nonblocking polish before the first PR.
+Publication starts the
+[review handoff](#parallel-post-publication-review-and-delivery).
 
 Verify the remote PR exists, its URL and exact head/base, and that its head
 matches the pushed task commit. Record issue scope, local verification, known
