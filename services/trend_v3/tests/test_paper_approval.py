@@ -1537,10 +1537,143 @@ def _wave_pool(service, **observations):
     )
 
 
+@pytest.mark.parametrize("coverage", ["complete", "pending"])
+def test_approval_uses_frozen_equity_class_completion(tmp_path, coverage):
+    import json
+    from datetime import timedelta
+
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import DATA_DAY
+
+    from trend_v3.paper_store import readonly_store
+
+    cutoff = NOW.replace(hour=9)
+    root, _, revision, report, selection, native = crypto_bridge(
+        tmp_path, btc=False, stock=True, cutoff=cutoff,
+    )
+    [group] = report["long"]
+    group["coverage"] = {"state": coverage}
+    board = report["collection"]["parent_board"]
+    [parent] = board["groups"]
+    parent.update(market="US", strength=85, temperature="热")
+    board["groups"].append(parent | {"name": "Neutral fixture", "strength": 50})
+    stamp = report["board_version"] = board["version"] = cutoff.isoformat()
+    save_crypto_bridge(revision, report, selection, native)
+    now = cutoff + timedelta(minutes=46 if coverage == "pending" else 1)
+    service, _, _ = approval_case(tmp_path, root=root, clock=lambda: now)
+    reading = {
+        "observed_at": stamp,
+        "page_timestamp": stamp,
+        "complete": True,
+        "rows": [row | {"version": "v2"} for row in board["groups"]],
+    }
+    scan = {
+        "group": group["name"],
+        "row_date": DATA_DAY,
+        "version": ["class", "v2"],
+        "observed_at": stamp,
+        "complete": coverage == "pending",
+    }
+    _wave_pool(service, board_observations=[reading], member_observations=[scan])
+    inspection = service.inspect_report(DAY)
+
+    if coverage == "pending":
+        assert inspection["wave_ready"]
+        assert inspection["pending_drill_classes"] == [group["name"]]
+        assert group["name"] not in inspection["ready_classes"]
+        assert not any(item.get("approve_token") for item in inspection["items"])
+        with readonly_store(service.database) as store:
+            [body] = store.execute(
+                "SELECT body FROM plans WHERE id = ?", (inspection["plan_id"],),
+            ).fetchone()
+        assert json.loads(body)["lines"] == []
+        return
+
+    assert group["name"] in inspection["ready_classes"], inspection
+    [item] = inspection["items"]
+    assert (item["code"], item["state"]) == ("US.ABC", "actionable"), item
+    assert item["approve_token"]
+    receipt = service.decide(**request_for(item, inspection))
+    assert (receipt["status"], receipt["item"]["state"]) == ("ok", "queued_preopen")
+    now += timedelta(minutes=1)
+    refreshed_at = now.isoformat()
+    refresh = reading | {"observed_at": refreshed_at, "page_timestamp": refreshed_at}
+    _wave_pool(
+        service, board_observations=[reading, refresh], member_observations=[scan],
+    )
+    refreshed = service.inspect_report(DAY)
+    assert group["name"] in refreshed["ready_classes"]
+    assert (refreshed["revision"], refreshed["plan_id"]) == (
+        inspection["revision"], inspection["plan_id"],
+    )
+
+
+def test_revised_report_rejects_old_click_and_does_not_dispatch_queued_order(tmp_path):
+    import json
+    from datetime import timedelta
+    from shutil import copytree
+
+    from test_paper_crypto_exec import FilledOpenD, binance_writes
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import OPEN
+
+    from trend_v3.paper_approval import ApprovalStaleError
+
+    now = OPEN - timedelta(minutes=10)
+    sdk = FilledOpenD()
+    service, _, http = approval_case(
+        tmp_path, eth=True, stock=True, sdk=sdk, cutoff=now, clock=lambda: now,
+    )
+    first = service.inspect_report(DAY)
+    items = {item["code"]: item for item in first["items"]}
+    assert service.decide(**request_for(items["US.ABC"], first))["item"]["state"] == (
+        "queued_preopen"
+    )
+    old_click = request_for(items["CC.ETHUSDT"], first)
+
+    now += timedelta(minutes=2)
+    report, selection, info = service.latest_report(DAY, source_only=True)
+    initial = service.evidence / DAY / "v02"
+    revised = copytree(initial, initial.with_name("v03"))
+    native = json.loads((revised / "bridge-fixture-native.json").read_bytes())
+    [short] = report["short"]
+    report["short"] = []
+    for parent in report["collection"]["parent_board"]["groups"]:
+        if parent["name"] == short["name"]:
+            parent["strength"] = 50
+    # ETH is the last native observation in this fixture.
+    selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+    bridge = selection["daily_bridge"]
+    assert bridge["observations"].pop()["code"] == "ETH"
+    assert native["data"].pop()["tickerSymbol"] == "ETH"
+    report["cutoff"] = now.isoformat()
+    selection.update(revision="v03", cutoff=report["cutoff"])
+    bridge.update(revision="v03", cutoff=report["cutoff"])
+    info = info | {"revision": "v03", "cutoff": report["cutoff"]}
+    save_crypto_bridge(revised, report, selection, native)
+    publish_fixture(tmp_path, (report, selection, info, revised))
+
+    with pytest.raises(ApprovalStaleError):
+        service.decide(**old_click)
+    now = OPEN
+    assert service.dispatch_due_openings(DAY) == []
+    second = service.inspect_report(DAY)
+    assert second["revision"] == "v03"
+    assert second["plan_id"] and second["plan_id"] != first["plan_id"]
+    assert not any(item["code"] in {"ETH", "CC.ETHUSDT"} for item in second["items"])
+    assert not sdk.writes and not binance_writes(http)
+
+
 def test_neutral_class_cannot_create_empty_waiting_wave_plan(tmp_path):
+    from test_paper_entry import save_bridge_fixture
+
     service, _, _ = _wave_report(tmp_path, unfinished=True, partial_note=False)
-    projection, _, info = service.latest_report(DAY)
+    projection, selection, info = service.latest_report(DAY)
     [candidate] = projection["long"]
+    candidate.pop("coverage")
+    edition = service.evidence / DAY / info["revision"]
+    save_bridge_fixture(edition, projection, selection)
     parent = projection["collection"]["parent_board"]["groups"][0]
     scan = {
         "group": candidate["name"],
@@ -2008,6 +2141,7 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     native_hash = sha256(private_input(directory, native, document).read_bytes())
     projection = read_json(candidate / "reader-projection.json")
     [group] = projection["long"]
+    group.pop("coverage")
     group["name"] = "港股"
     [asset] = group["direct"]
     asset.update(market="HK", currency="HKD", code="00005")
