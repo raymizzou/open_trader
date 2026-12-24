@@ -13,7 +13,7 @@ clarification, plans, plan review, implementation, and independent acceptance.
 This section lists only the OpenTrader additions. Ray is the decision-maker.
 
 Open each independent acceptance round in a new visible pane in the owning
-development tab.
+development tab. Give that session only the inputs listed in Section 4.
 
 When Mini Neon Main (AGY) has no automatic skill discovery or
 `/grill-with-docs` command, explicitly read these installed files within its
@@ -28,7 +28,8 @@ Keep skill installation and skill content as they are. Use only the existing
 document and repository write permissions.
 
 For the next eligible ticket, record which issues surfaced early and at which
-stage, what rework actually occurred, and the additional time and cost.
+stage, what rework actually occurred, and the additional time and cost. A live
+pilot needs Ray's explicit approval for that specific ticket.
 
 Before dispatching plan review, independent acceptance, or code review,
 Main checks all document pins using the
@@ -81,12 +82,8 @@ cadence. Use actual reads, edits or tool execution to record progress. Assess a
 stall after ten continuous minutes without that evidence under the recovery
 procedure below.
 
-After first publication, Main automatically dispatches the routed independent
-read-only local reviewer in the same tab unless the operator's rules name
-another location. The author and reviewer are different agents. Collect external
-dots/Opus feedback in parallel. Follow
-[post-publication review](#parallel-post-publication-review-and-delivery) for the
-Main-to-reviewer routing, fail-closed read-only checks, and review target. Retain
+After first publication, follow
+[post-publication review](#parallel-post-publication-review-and-delivery). Retain
 the approved policy for existing sessions and any user-selected model or
 delegation surface.
 
@@ -111,8 +108,7 @@ For serial-to-concurrent migrations, include these checks in the map:
 - State whether an assertion concerns a historical return snapshot or fresh
   public state. After the original sender completes, fetch current state when
   testing current resource ownership; do not treat an old snapshot as fresh.
-- Keep an independent real-time watchdog for synchronization, separate from
-  controlled business time. Retain cleanup and negative regression evidence.
+- Retain cleanup and negative regression evidence.
 
 Preserve financial, identity, UNKNOWN resource ownership and no-replay
 protections, along with success, boundary and negative assertions. Give the
@@ -157,9 +153,8 @@ changes through the reassessment procedure above.
 
 Use the same worker for in-scope repairs to the same target and architecture.
 Give the worker an updated brief when needed. Use a fresh worker for a new target.
-The worker owns TDD and uses Git read-only. Dispatch the routed local independent
-reviewer after publication and collect dots/Opus feedback in parallel. Do not
-add agents merely to satisfy a skill recipe.
+The worker owns TDD and uses Git read-only. Do not add agents merely to satisfy a
+skill recipe.
 
 ### Task state and recovery
 
@@ -356,7 +351,8 @@ in [implementation setup](#implementation-and-tdd).
 
 Main and the independent reviewer apply
 [review-disposition.md](review-disposition.md) on each initial review and
-re-review. Before dispatch, Main verifies all pins as described below. Personal
+re-review. Before dispatch, Main verifies all pins as described below. For a
+published PR, the review brief also names the PR URL and state. Personal
 control-file reviews use the exact diff against the backed-up source files as
 the Section 1 candidate.
 
@@ -380,12 +376,14 @@ unpublished staged candidate, set `rev` to an empty string. Stop if any read
 fails or any SHA256 digest differs from its pin above.
 
 ```bash
-set -o pipefail
-for f in requirements-acceptance requirements-acceptance-cases \
-         review-disposition review-disposition-cases \
-         test-design test-design-cases; do
-  git show "${rev}:docs/operations/$f.md" | shasum -a 256 || { echo "FAILED $f"; break; }
-done
+(
+  set -o pipefail
+  for f in requirements-acceptance requirements-acceptance-cases \
+           review-disposition review-disposition-cases \
+           test-design test-design-cases; do
+    git show "${rev}:docs/operations/$f.md" | shasum -a 256 || { echo "FAILED $f"; exit 1; }
+  done
+)
 ```
 
 **Offline update.** In an isolated OpenTrader branch and PR, replace all listed
@@ -394,31 +392,15 @@ verify byte parity, and check relative links offline. Update the source commit
 and all pins in the same PR. `AGENTS.md` and this runbook only reference these
 files and list OpenTrader additions, so a rule update needs no other edit unless
 it conflicts with an addition. Do not restate the copied rules elsewhere.
+Personal rules and installed skills are outside this update.
 
-**Rollback.** Use an isolated PR for each type of rollback.
-
-- To roll back a later update, restore the copied files, source commit, and all
-  pins together from the previous OpenTrader commit. If that commit predates
-  the reference-only sections (2026-12-24), also restore the corresponding
-  sections of `AGENTS.md` and `docs/operations/agent-verification.md`. Verify
-  all SHA256 digests from the rollback candidate's Git objects and run
-  `git diff --check`.
-- To roll back only the `#36` adoption, remove `requirements-acceptance.md` and
-  `requirements-acceptance-cases.md` under `docs/operations/`. Restore
-  `review-disposition.md`, `review-disposition-cases.md`, and both pins to the
-  pre-`#36` OpenTrader versions, sourced from Agent Harness commit
-  `056ef6b38c8fe2c7beeeedae2a95f8486d57699f`. Restore the corresponding sections
-  and pins in `AGENTS.md` and `docs/operations/agent-verification.md`.
-  Verify the restored pair's digests, confirm both removed paths are absent
-  from the candidate tree, and run `git diff --check`.
-- To roll back both the `#20` and `#36` adoptions, remove all four files and
-  restore the pre-adoption sections of `AGENTS.md` and
-  `docs/operations/agent-verification.md`. Restore the affected sections in
-  direct consumers such as `services/trend_v3/AGENTS.md` to their pre-adoption
-  versions. Remove any remaining links or section references to the removed
-  documents. Confirm all four paths are absent from the candidate tree, check
-  relative links and anchors across all restored or updated files, and run
-  `git diff --check`.
+**Rollback.** In an isolated PR, choose one earlier OpenTrader commit and restore
+from it as a set: the copied files, the source commit and pins, the check command
+above, and the sections of `AGENTS.md`, this runbook, and
+`services/trend_v3/AGENTS.md` that refer to the copied files. Delete any copied
+file that the chosen commit does not contain. Keep unrelated later changes. Verify
+the digests from the rollback candidate's Git objects, check relative links and
+anchors, and run `git diff --check`.
 
 Record the observed Main model and reviewer model, effort or mode, applicable
 tier, read-only enforcement, session, pane, and brief ACK in task state, review

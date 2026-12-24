@@ -220,17 +220,9 @@ branch.
 
 ## PR review and merge
 
-After the first reviewable implementation passes the applicable focused checks,
-Main promptly publishes a normal PR and automatically starts a fresh, routed
-local independent read-only reviewer in a visible pane in the same task tab
-unless the operator's rules name another location.
-Follow the [repository PR workflow](../../AGENTS.md#review-and-merge) for model
-routing and live identity and read-only checks. If a required check cannot be
-verified, stop before releasing review work.
-
-Main owns GitHub publication and collects external dots/Opus feedback in
-parallel. The [merge conditions](../../docs/operations/agent-verification.md#review-completion-authorized-merge-and-stopping-conditions)
-apply.
+Follow the [repository PR workflow](../../AGENTS.md#review-and-merge) for
+publication, independent review, live identity and read-only checks, feedback, and
+merge conditions.
 
 Ray must explicitly authorize the merge for the current PR head.
 

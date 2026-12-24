@@ -103,16 +103,12 @@ to clarify expectations, write and review plans, and run independent
 acceptance. Apply the
 [OpenTrader additions](docs/operations/agent-verification.md#requirements-and-independent-acceptance).
 
-The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. On Mini,
-launch Neon Main (AGY) with `agy --dangerously-skip-permissions` (without
-`--agent mini-main`, which drops shell/write tools in AGY CLI). At task start,
-Main reads `/Users/ray/.gemini/config/agents/mini-main/agent.md`,
-`/Users/ray/.codex/AGENTS.md`, and this checkout's `AGENTS.md`. Main owns investigation,
-planning, dispatch, verification, acceptance, and all Git and GitHub writes.
-After plan approval, Main launches a fresh worker in a visible Herdr pane in the
-same task tab. The worker uses `gpt-6.2-sol` with `high` reasoning and
-`service_tier="fast"` (readback `priority`). Main verifies the launch and the
-worker's explicit brief ACK before editing starts. See
+The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. Main owns
+investigation, planning, dispatch, verification, acceptance, and all Git and
+GitHub writes. After plan approval, Main launches a fresh worker in a visible
+Herdr pane in the same task tab, and verifies the launch and the worker's
+explicit brief ACK before editing starts. The launch commands, models and startup
+reads for Main and the worker are in
 [implementation setup](docs/operations/agent-verification.md#implementation-and-tdd).
 
 Before requesting plan approval, explain the current problem, intended design
@@ -122,22 +118,16 @@ without repeated approval requests; material scope, design-flow, expectation,
 or risk changes and the existing action-specific approval boundaries still
 apply.
 
-Main owns investigation, planning, acceptance, Git and publication. Before
-implementation, include one concise [impact map](docs/operations/agent-verification.md#implementation-impact-map)
-in the approved plan: changed behavior, production seams/direct consumers, exact
-test nodeids, old expectations to migrate and assertions to preserve. Update that
-map as evidence changes; it does not add a verification gate or full suite.
+Include one concise
+[impact map](docs/operations/agent-verification.md#implementation-impact-map) in
+the approved plan before implementation, and update it as evidence changes.
 
-When modules/services, behavior, risk or expected effort/time materially exceed
-the approved plan, pause expanded repairs. Main may classify causes and check
-representative cases read-only, then present impact, repair batches, dependencies,
-verification, exclusions, uncertainty and continue/narrow/split options. Obtain
-approval before expanded implementation; failure counts are not defect counts.
-Follow [scope reassessment](docs/operations/agent-verification.md#scope-expansion-and-reassessment).
-The worker autonomously batches routine in-scope repairs, preserving the contract
-and protected assertions; do not require another release instruction per test or
-small correction. Keep the worker for in-scope repairs to the same target.
-See [worker batches](docs/operations/agent-verification.md#approved-worker-batches).
+When modules/services, behavior, architecture, risk or expected effort/time
+materially exceed the approved plan, pause expanded repairs and obtain approval
+before expanded implementation. Follow
+[scope reassessment](docs/operations/agent-verification.md#scope-expansion-and-reassessment).
+The worker batches routine in-scope repairs without a release instruction for
+each one. See [worker batches](docs/operations/agent-verification.md#approved-worker-batches).
 
 Keep one compact [task state and execution record](docs/operations/agent-verification.md#task-state-and-recovery),
 updating state after a batch or commit and linking original evidence at handoff.
@@ -309,8 +299,8 @@ and its [feedback procedure](docs/operations/agent-verification.md#feedback-ci-a
 OpenTrader's protected contracts include financial, identity, `UNKNOWN` resource
 ownership, no-replay, and negative assertions. A regression to any of them
 blocks regardless of severity label, changed lines, or subsystem scope. Fix and
-re-verify it or obtain Ray's explicit disposition. A change to fixture semantics
-needs Ray's confirmation in the same way as a change to a test expectation.
+re-verify it or obtain Ray's explicit disposition. Confirm with Ray in normal
+chat before changing fixture semantics, as for a change to a test expectation.
 
 Main requests Ray's merge approval only when the
 [merge conditions](docs/operations/agent-verification.md#review-completion-authorized-merge-and-stopping-conditions)
@@ -333,9 +323,10 @@ for that PR. Follow the
 
 Follow Section 4 of
 [requirements-acceptance.md](docs/operations/requirements-acceptance.md) for
-every round of independent acceptance. Open each round in a new visible pane in
-the owning development tab. Use the results as evidence for
-criterion-by-criterion issue acceptance and apply the existing closure gates.
+every round of independent acceptance, with the
+[OpenTrader additions](docs/operations/agent-verification.md#requirements-and-independent-acceptance).
+Use the results as evidence for criterion-by-criterion issue acceptance and apply
+the existing closure gates.
 
 After merge and any applicable authorized deployment, the existing task Main
 checks every criterion in the current associated issue and approved changes,
