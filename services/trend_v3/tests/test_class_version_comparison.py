@@ -24,7 +24,11 @@ from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
 from trend_v3.collection_recovery import PageCheckpointStore
-from trend_v3.daily_class_store import read_daily_json, upsert_class
+from trend_v3.daily_class_store import (
+    read_capture_watermark,
+    read_daily_json,
+    upsert_class,
+)
 from trend_v3.paper_approval import wave_readiness
 
 
@@ -357,12 +361,16 @@ def test_daily_class_page_only_change_keeps_business_snapshot(tmp_path, kind):
     ] == "updated"
 
 
-def capture_class_read(visual, args, state, action, payload):  # noqa: F811
+def capture_class_read(
+    visual, args, state, action, payload, *, builtin_calendar=True,  # noqa: F811
+):
     args = SimpleNamespace(**(vars(args) | {"action": action}))
     observed = visual.instant(payload["observed_at"])
     candidate = None
     if action == "board":
-        payload = visual.with_builtin_applicability(payload, args.day, enabled=True)
+        payload = visual.with_builtin_applicability(
+            payload, args.day, enabled=builtin_calendar,
+        )
         result = visual.board_observation(state, args, payload, observed)
     else:
         candidate = state["active"]["candidates"][payload["group"]]
@@ -458,6 +466,52 @@ def test_release_switch_reopens_completed_class(
     assert capture_board(next_day, "17:31", date=DAY)["candidates"] == names
     assert not state["completed"]
     assert visual.instant(state["release_since"]) == visual.instant(mark("18:31"))
+
+
+def test_release_switch_flashing_board_revokes_completion_until_rescan(
+    visual, tmp_path, monkeypatch,  # noqa: F811
+):
+    current = "a" * 40
+    monkeypatch.setattr(visual, "collector_release_identity", lambda: current)
+    state = {"completed_release": current}
+    row = parent(version="same")
+    args = release_class_args(tmp_path, "17")
+    evidence = args.state.parent
+    reports = evidence.parent
+
+    def capture_board(args, clock, row):
+        payload = release_board(clock, [row])
+        del payload["applicability"]
+        return capture_class_read(
+            visual, args, state, "board", payload, builtin_calendar=False,
+        )
+
+    assert capture_board(args, "17:31", row)["candidates"] == [NAME]
+    members = membership(
+        NAME, f"{TRADE}T17:32",
+        [member("0001.HK", market="HK", data_date=TRADE)],
+        page_timestamp=state["active"]["page_timestamp"], class_version="same",
+    )
+    assert capture_class_read(visual, args, state, "members", members)["raw_complete"]
+    before = read_daily_json(reports, evidence, DAY)["classes"][NAME]
+    assert before["status"] == "complete"
+    assert read_capture_watermark(reports, evidence, DAY)["completed_classes"] == [NAME]
+
+    current = "b" * 40
+    next_args = release_class_args(tmp_path, "18")
+    next_args.launch = "b" * 32
+    flashing = capture_board(next_args, "18:31", row | {"indicator": "flashing_yellow"})
+    assert flashing["candidates"] == []
+    assert [item["reason"] for item in flashing["class_decisions"]] == ["updating"]
+    assert state["completed_release"] == current
+    assert not state["completed"]
+    snapshot = read_daily_json(reports, evidence, DAY)["classes"][NAME]
+    assert snapshot["status"] == "pending_update"
+    assert read_capture_watermark(reports, evidence, DAY)["completed_classes"] == []
+
+    settled_args = release_class_args(tmp_path, "19")
+    settled_args.launch = next_args.launch
+    assert capture_board(settled_args, "19:31", row)["candidates"] == [NAME]
 
 
 def test_release_switch_probe_requests_board_on_unchanged_page(

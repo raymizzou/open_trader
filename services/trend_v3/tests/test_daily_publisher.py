@@ -310,6 +310,36 @@ def test_same_day_board_rescan_does_not_call_formal_entry(publisher_case, change
     )
 
 
+def test_completed_lagging_class_flashing_does_not_call_formal_entry(publisher_case):
+    home, reports, evidence, run, publish, _, parent = publisher_case
+    name = parent["name"]
+    old_date = "2026-12-11"
+    parent = parent | {"row_date": old_date}
+    initial = board(f"{BASIS}T17:31", f"{BASIS}T17:30+08:00", [parent])
+    del initial["applicability"]
+    assert run("board", initial)["candidates"] == [name]
+    _submit_members(run, name, [_stock() | {"data_date": old_date}])
+    assert read_capture_watermark(reports, evidence, DAY)["completed_classes"] == [name]
+    assert publish(at()) == {"status": "published", "revision": "v01"}
+    facts = read_json(fixture_state(home) / f"{DAY}.publisher.json")["revision"][
+        "collection_facts"
+    ]
+    assert facts["targets"]["CN"] == BASIS
+    assert facts["board"] == [[name, old_date]]
+    assert facts["completed"] == [name]
+    assert facts["verified"] == []
+
+    flashing = board(f"{BASIS}T18:01", f"{BASIS}T18:00+08:00", [
+        parent | {"indicator": "flashing_yellow"},
+    ])
+    del flashing["applicability"]
+    result = run("board", flashing, hour="18")
+    assert [item["reason"] for item in result["class_decisions"]] == ["updating"]
+    assert (publish(at("18:02")), len(publisher_calls(reports))) == (
+        {"status": "unchanged_facts", "revision": "v01"}, 1,
+    )
+
+
 def test_in_progress_class_evidence_does_not_call_formal_entry(publisher_case):
     _, reports, evidence, run, publish, _, parent = publisher_case
     second = publish_before_second_class_completion(run, publish, parent)

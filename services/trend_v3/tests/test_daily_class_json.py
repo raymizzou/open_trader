@@ -1391,6 +1391,118 @@ def test_repeat_board_without_calendars_keeps_raw_completion(tmp_path):
     assert read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES] == before
 
 
+def test_completed_class_keeps_daily_snapshot_until_data_date_advances(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    old_date = "2026-12-11"
+    parent = group(COMMODITIES, market=None, data_date=old_date, strength=20,
+                   temperature="凉")
+
+    def observe(hour, row):
+        payload = board(f"{TRADE}T{hour}:31", mark(f"{hour}:30"), [row])
+        del payload["applicability"]
+        return run("board", payload, hour=hour)
+
+    assert observe("17", parent)["candidates"] == [COMMODITIES]
+    assert run("members", membership(
+        COMMODITIES, f"{TRADE}T17:32",
+        [future("I", "DCE", 12) | {"data_date": old_date}],
+        page_timestamp=STAMP, subpool_directory=False,
+    ))["raw_complete"]
+    before = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+    assert before["status"] == "complete"
+    assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+        "completed_classes"
+    ] == [COMMODITIES]
+
+    for hour, row, reason in (
+        ("18", parent | {"indicator": "flashing_yellow"}, "updating"),
+        ("19", parent, "already_completed"),
+    ):
+        result = observe(hour, row)
+        assert result["candidates"] == []
+        assert [item["reason"] for item in result["class_decisions"]] == [reason]
+        assert read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES] == before
+        assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+            "completed_classes"
+        ] == [COMMODITIES]
+
+    assert observe("20", parent | {"row_date": TRADE, "strength": 17})[
+        "candidates"
+    ] == [COMMODITIES]
+
+
+def test_verified_flashing_row_on_partial_board_still_revokes_completion(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    parent = commodity_parent()
+    initial = board(f"{TRADE}T17:31", STAMP, [parent])
+    del initial["applicability"]
+    assert run("board", initial)["candidates"] == [COMMODITIES]
+    assert submit_commodities(run, [future("I", "DCE", 12)])["raw_complete"]
+    assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+        "completed_classes"
+    ] == [COMMODITIES]
+
+    flashing = board(f"{TRADE}T18:01", mark("18:00"), [
+        parent | {"indicator": "flashing_yellow"},
+    ], complete=False)
+    del flashing["applicability"]
+    result = run("board", flashing, hour="18")
+    assert result["status"] == "partial"
+    assert [item["reason"] for item in result["class_decisions"]] == ["updating"]
+    saved = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+    assert saved["status"] == "pending_update"
+    assert saved["gaps"][0]["reason"] == "updating"
+    assert saved["assets"] == []
+    assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+        "completed_classes"
+    ] == []
+
+
+@pytest.mark.parametrize("missing_market", [False, True], ids=["market", "no-market"])
+def test_completed_btc_flashing_still_revokes_completion(tmp_path, missing_market):
+    from test_crypto_page_tree import btc_parent, reading
+
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    parent = btc_parent(row_date=TRADE)
+    if missing_market:
+        # A BTC row without a market uses the ordinary member scan.
+        del parent["market"]
+    initial = board(f"{TRADE}T17:31", STAMP, [parent])
+    del initial["applicability"]
+    assert run("board", initial)["candidates"] == ["BTC"]
+    if missing_market:
+        members = membership(
+            "BTC", f"{TRADE}T17:32", [], page_timestamp=STAMP,
+            class_version=parent["version"], subpool_directory=False,
+        )
+    else:
+        members = reading(
+            "BTC", [], observed_at=mark("17:32"), page_timestamp=STAMP,
+            class_version=parent["version"],
+        )
+    result = run("members", members)
+    assert result["complete"], result
+    assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+        "completed_classes"
+    ] == ["BTC"]
+
+    flashing = board(f"{TRADE}T18:01", mark("18:00"), [
+        parent | {"indicator": "flashing_yellow"},
+    ])
+    del flashing["applicability"]
+    result = run("board", flashing, hour="18")
+    assert [item["reason"] for item in result["class_decisions"]] == ["updating"]
+    saved = read_daily_json(reports, evidence, DAY)["classes"]["BTC"]
+    assert saved["status"] == "pending_update"
+    assert saved["gaps"][0]["reason"] == "updating"
+    assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
+        "completed_classes"
+    ] == []
+
+
 @pytest.mark.parametrize("pure_held", [False, True], ids=["missing", "zero"])
 def test_first_document_ahead_blocks_readers_and_held(tmp_path, monkeypatch, pure_held):
     reports, run = hourly_command(tmp_path)

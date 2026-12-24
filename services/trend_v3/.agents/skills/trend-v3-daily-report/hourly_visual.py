@@ -5996,6 +5996,12 @@ def sync_daily_json_from_hourly(
                 has_calendar = bool(
                     declared_member_targets(payload, args.day, observed),
                 )
+                if (
+                    reason == "updating" and prior.get("status") == "complete"
+                    and name in state.get("completed", {}) and name != "BTC"
+                    and not partial_board and not retry_board and not has_calendar
+                ):
+                    continue
                 applicability_changed = (
                     prior.get("status") == "complete"
                     and (prior["assets"], prior["observations"])
