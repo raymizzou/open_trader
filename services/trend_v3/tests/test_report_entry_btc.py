@@ -44,6 +44,7 @@ from trend_v3.paper_facts import (
     produce,
     retained_bridge,
 )
+from trend_v3.paper_futu import FutuPaperBroker
 from trend_v3.report_inputs import build_report_inputs
 
 if TYPE_CHECKING:
@@ -500,6 +501,126 @@ def test_frozen_us_class_reaches_paper_plan(tmp_path, capsys, case, coverage):
         if row["state"] == "awaiting_approval"
     ]
     assert awaiting == (["ABC"] if complete else [])
+    assert not sdk.writes
+
+
+@pytest.mark.parametrize(
+    "complete", [True, False], ids=["all-sections", "unreported-group"],
+)
+def test_threshold_section_scan_reaches_opening_plan(tmp_path, capsys, complete):
+    from publish_report import main
+    from test_daily_class_json import hourly_command
+    from test_daily_tab_schedule import group, member, membership
+
+    day, basis, name = "2026-12-24", "2026-12-23", "Synthetic mixed-market class"
+    home = tmp_path / "collector"
+    reports, run = hourly_command(home, day, day)
+    # Keep the launch timestamp on the preceding day while collecting in today's slot.
+    hourly_command(home, day, basis)
+    parent = group(name, market=None, data_date=basis, strength=83, temperature="温")
+    reading = board(f"{day}T08:33", f"{day}T07:30+08:00", [parent])
+    reading.pop("applicability", None)
+    assert run("board", reading, hour="08", options=("--builtin-calendars",))[
+        "candidates"
+    ] == [name]
+
+    # Positions 29 and 30 straddle 80. The second section ties at 80.
+    a_rows = [
+        member(
+            f"0099{i:02}.SZ", name=f"Synthetic A row {i}",
+            data_date=basis, strength=score, market="CN", instrument_type="stock",
+            temperature="热", signals=["温转热"] if i in (1, 29, 30) else [],
+            source="fixture/a-rows", detail_source="fixture/a-detail",
+            section_group="A股",
+        ) | {"code": f"0099{i:02}.SZ"}
+        for i, score in enumerate((92, *(85,) * 27, 80, 79), 1)
+    ]
+    hk_rows = [
+        member(
+            code, name=f"Synthetic HK row {i}",
+            data_date=basis, strength=score, market="HK", instrument_type="stock",
+            temperature="热", signals=["温转热"] if i == 0 else [],
+            source="fixture/hk-rows", detail_source="fixture/hk-detail",
+            section_group="港股",
+        ) | {"code": code}
+        for i, (code, score) in enumerate((("00000", 80), ("99999", 79)))
+    ]
+    sections = [{"name": "A股", "count": 136}, {"name": "港股", "count": 14}]
+    scan = run("members", membership(
+        name, f"{day}T08:40", a_rows + (hk_rows if complete else []), complete=False,
+        page_timestamp=f"{day}T07:30+08:00", subpool_directory=False,
+        member_count=150 if complete else 136,
+        section_groups=sections if complete else sections[:1],
+        section_index={
+            "source": "fixture/index",
+            "groups": [{"name": name, "count": 1}, *sections],
+        },
+    ), hour="08")
+    assert scan["raw_complete"] is complete
+
+    evidence = reports / "_evidence"
+    calendar = builtin_applicability(day)
+    targets = {market: date for market, date in calendar["targets"].items() if date}
+    cutoff = f"{day}T08:50:00+08:00"
+    capture = build_report_inputs(
+        reports, evidence, tmp_path / "capture", day=day, cutoff=cutoff,
+        launch="f" * 32, launched_at=f"{basis}T16:00:00+08:00", revision="v01",
+        release=RELEASE, source_release=SOURCE_RELEASE, calendar={
+            "targets": targets,
+            "target_evidence": {
+                market: calendar["target_evidence"][market]
+                | {"acquired_at": f"{basis}T17:39:00+08:00"}
+                for market in targets
+            },
+        },
+    )
+    root = tmp_path / "publisher"
+    args = [
+        str(root), str(capture), "--release", RELEASE,
+        "--source-release", SOURCE_RELEASE,
+    ]
+    visual = "component-observations.json"
+    if (capture / visual).is_file():
+        args.extend(("--visual", visual))
+    main(args)
+    info = json.loads(capsys.readouterr().out)
+    directory = root / "reports/_evidence" / day / info["revision"]
+    report = json.loads((directory / "reader-projection.json").read_bytes())
+    selection = json.loads((directory / "selection-evidence.json").read_bytes())
+    assert [item["coverage"]["state"] for item in report["long"]] == [
+        "complete" if complete else "pending",
+    ]
+    assert positive_codes(directory) == (
+        ["009901.SZ", "009929.SZ", "00000"] if complete else []
+    )
+    reader = Parser((directory / "reader-original.html").read_text()).root
+    watched = " ".join(block.text() for block in reader.all(cls="entry-watch"))
+    assert all((code in watched) is not complete for code in ("009901.SZ", "009929.SZ"))
+
+    now = instant(cutoff)
+    readiness = wave_readiness(
+        day, (report, selection, info), now, [evidence / day / "pool"],
+    )
+    assert readiness["ready_classes"] == ([name] if complete else [])
+    assert readiness["pending_drill_classes"] == ([] if complete else [name])
+    sdk = PlanningOpenD(market="HK")
+    sdk.snapshot_time = f"{basis} 16:00:00"
+    broker = FutuPaperBroker({"port": 11111}, sdk=sdk)
+    projection, facts = produce(
+        report, selection, info, directory.parents[1], broker, now,
+    )
+    entry = PaperEntry(tmp_path / "paper.sqlite", broker, session() | {"date": day})
+    plan = entry.plan(
+        limit_wave_candidates(projection, facts, readiness), facts, now=now,
+    )
+    assert [line["code"] for line in plan["lines"]] == (
+        ["HK.00000"] if complete else []
+    ), plan["skipped"]
+    awaiting = [
+        row["code"] for row in plan["observations"]
+        if row["state"] == "awaiting_approval"
+    ]
+    assert awaiting == (["00000"] if complete else [])
     assert not sdk.writes
 
 

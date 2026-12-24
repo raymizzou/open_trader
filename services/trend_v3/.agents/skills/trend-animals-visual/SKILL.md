@@ -68,7 +68,9 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
 
 **面包屑上跳（其他大类）**。任一入选母榜行打开单品种代表页时，核对完整母榜上是否单列其面包屑父级。父级未单列时点击面包屑并读取父级目录，提交 `class_components` 及实际 `directory_group` 和 `breadcrumb`。父级已单列时，例如商品期货，黄金、原油等单品种只查自身合约。
 
-进入大类或面包屑父级后，若右上角显示「全部展开 ⌄」且各组显示 `>`，先点「全部展开 ⌄」。直接列具体标的且分组无自身强度和温度时，逐组读到尾，统一提交 `class_components`、`subpool_directory: false`。按可见行数填写 `section_groups` 及逐行 `section_group`。若页头将「关联品种」计入总数，用 `non_instrument_count` 和 `non_instrument_evidence` 核实差额，否则 `member_count` 只填直属标的数。逐只打开达到该方向强度门槛且带自身开仓标签（「凉转寒」或「温转热」）的未移出行详情，记录真实 `data_date` 和 `detail_source`。未命中行仅在成分页达到已核实的适用行情日收盘门槛时可填 `data_date: null`。已核实连续加密市场的直接成分页按台北次日 00:00 核对。
+进入大类或面包屑父级后，先辨认是直接品种还是目录。做多大类直接列具体标的且分组无自身强度和温度时，先折叠各组并截图，照图填写 `section_index: {source, groups: [{name, count}]}`。`source` 填已登记的折叠截图引用，`groups` 照图抄全分组及总行数，包括大类自身行和「关联品种」。再点「全部展开 ⌄」，从每组成分的首行连续读，相邻两屏至少重叠一行。确认组内强度从高到低时，每组读到第一条低于 80 的行即可停并保留该行，遇到 80 继续读。若没读到低于 80 或无法确认降序，则读到组尾。任何一组成分未读到尾，填 `tail_seen: false`。目录、子池、期权系列、BTC 和做空照旧展开各组并读到尾。
+
+直接品种统一提交 `class_components`、`subpool_directory: false`。`section_groups: [{name, count}]` 填直属品种各组的总行数，排除大类自身行和「关联品种」。提交 `section_index` 时，必须同时提交 `section_groups` 和每行的 `section_group`。页面只有「成分」一组也必须填写，否则保持未完成。若页头将「关联品种」计入总数，用 `non_instrument_count` 和 `non_instrument_evidence` 核实差额，否则 `member_count` 只填直属标的数。逐只打开达到该方向强度门槛且带自身开仓标签（「凉转寒」或「温转热」）的未移出行详情，记录真实 `data_date` 和 `detail_source`。未命中行仅在成分页达到已核实的适用行情日收盘门槛时可填 `data_date: null`。已核实连续加密市场的直接成分页按台北次日 00:00 核对。
 
 大类先列具有自身温度和强度的行业、ETF 分类、期货系列或加密币子池时，提交 `subpool_directory: true`，先扫完目录的所有分组，逐组留首尾及行数证据。每行记录强度、温度、完整 `signals`，只有确认没有可见标签才写 `[]`。加密币分组用 `crypto_group`，行业用 `industry`。国债期货页头计入的「榜」等导航行用 `non_instrument_count` 和 `non_instrument_evidence` 对清。对完整目录沿用父类方向筛选，做多取强度 ≥80 且温／热／沸，做空取强度 ≤20 且凉／寒／冻。做空大类中的反向 ETF 分类按强度 ≥80 且温／热／沸筛选，其成分也须强度 ≥80 且带自身「温转热」，作为空头代理。平温子池只在带「龙头已死」时按相应强度门槛入池，反向 ETF 分类也按对应的镜像门槛处理。证券账户的反向及杠杆 ETF 属于观察或代理范围。
 

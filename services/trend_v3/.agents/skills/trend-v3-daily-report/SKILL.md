@@ -40,7 +40,7 @@ description: Prepare or retrieve the mobile Trend V3 daily report for Trend Anim
 定时或手工需要新增数据时，同一个日报会话在候选和信号发现期间执行同版视觉技能的「当前大类成分页强度」。读一行就保留其正式证据、页内分数和全页顺序。原行资料进入本版私有 `reader-projection.json` 的 `signal_search.component_pages`；该数组提供逐只强度核验和排序的原件，现有 `memberships`、信号榜及选股链路继续使用各自的原证据。
 
 - 每份成分页取证记录含预期 `group`、本次母榜 `version`、实际带时区的 `observed_at`、组首证据 `source`、`state: "verified"`，以及 `component_page: {kind: "class_components", group, direction, report_date, version, column}`。内层记录的是实见页的所属大类、日报方向 `long`／`short`、本报告日、该成分页自己的版次和实际强度列名。
-- `members` 中同一行保留 `code`、`instrument_id`、`market`、`instrument_type`、适用的 `data_date`、`state`、显式 `removed`、`class_page_strength`、`class_page_position`、`class_page_version` 和 `class_page_source`（实际行画面引用）。身份含币种且可核实的，和对应卡使用同一币种。强度原样写为 0 到 100 的数值或保留显示精度的数值文本；位置按全页次序从 1 起。私有引用指向该日证据根内可定位的现场记录。缺值只保留实际证据，既不补造原值也不借用别榜。
+- `members` 中同一行保留 `code`、`instrument_id`、`market`、`instrument_type`、适用的 `data_date`、`state`、显式 `removed`、`class_page_strength`、`class_page_position`、`class_page_version` 和 `class_page_source`（实际行画面引用）。身份含币种且可核实的，和对应卡使用同一币种。强度原样写为 0 到 100 的数值或保留显示精度的数值文本；位置按全页次序从 1 起，提前停时按已读行的次序连续编号。私有引用指向该日证据根内可定位的现场记录。缺值只保留实际证据，既不补造原值也不借用别榜。
 
 完成本版投影后，在正常成稿内执行同版命令。输出只留本版私有目录，有缺项也照常执行。
 
@@ -108,7 +108,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    港股现金证券成分页按适用交易日的收市竞价时段核验。台北时间半日市最早 12:10，完整交易日最早 16:10。已核实日历的 `session_closes` 可指定实际收盘时间，`half_days` 可指定半日市事实。实时核验和离线复用使用同一已验证日历。香港期货沿用其独立时间核验。
 
-   母榜和成分页都要核实组首来源及组尾（`tail_seen: true` 和 `tail_evidence`），逐行查重。可见行数与页头相符时照实填。若页头仍计入已移出而未显示的行，用 `removed_count` 及 `removed_evidence`（或 `reconciliation_evidence`）证明差额。若另有读到组尾并对清全部可见行的证据，用 `tail_reconciled: true` 及 `reconciliation_evidence`，至少读到一行。缺证保持部分覆盖。
+   核实母榜和成分页的组首来源，逐行查重。除下述做多直接成分页可提前停的情况，核实组尾并填 `tail_seen: true` 和 `tail_evidence`。可见行数与页头相符时照实填。若页头仍计入已移出而未显示的行，用 `removed_count` 及 `removed_evidence`（或 `reconciliation_evidence`）证明差额。若另有读到组尾并对清全部可见行的证据，用 `tail_reconciled: true` 及 `reconciliation_evidence`，至少读到一行。缺证保持部分覆盖。
 
    **BTC 页面树**。只对母榜实际市场为加密币的 BTC 大类使用。从母榜进入「金融资产 > 加密币 > BTC」，按 `crypto_tree.next` 操作。每次只进 `entered_via.row` 指定的行，返回时核对 `parent_breadcrumb` 后直接进入下一行。中断或换标签页按 `navigation` 从 BTC 页到待进项的父页，经过已采页面只导航。跳过「大类资产」和计数分区外的顶部自身行；计数分区中的 BTC 品种按普通标的判断。
 
@@ -118,9 +118,11 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    待进项逐项用 `checkpoint --scope-key BTC/<task_id>` 记录失败，使用命令返回的 `task_id`。某项封顶后继续命令给出的其他项，封顶缺口仍阻止 BTC 采完。以 `crypto_tree.complete` 和已提交的日类 JSON 确认完成。离线 `collection.py export-visual-evidence` 保留母榜及其他大类的原有输出，BTC 页面记录和视觉类不进入输出。BTC 成分取日类 JSON。
 
-   **面包屑上跳（其他大类）**。若入选母榜行打开的是单品种代表页，且完整金融资产母榜未单列其面包屑父级，点击父级进入目录。若母榜已单列该父级，例如商品期货，则黄金、原油等代表行只查自身合约。右上角显示「全部展开 ⌄」时先展开。
+   **面包屑上跳（其他大类）**。若入选母榜行打开的是单品种代表页，且完整金融资产母榜未单列其面包屑父级，点击父级进入目录。若母榜已单列该父级，例如商品期货，则黄金、原油等代表行只查自身合约。
 
-   展开后若各组直接列具体标的，提交 `subpool_directory: false`。使用 `member_count` 或已核实的 `non_instrument_count` 和 `non_instrument_evidence` 对清「关联品种」等导航行。填写 `section_groups` 时须逐行记录 `section_group`，并对清各组行数。有已核实父类方向时，逐一打开命中「温转热」或「凉转寒」的未移出标的详情，记录真实 `data_date` 和 `detail_source`。已到适用收盘门槛的页面允许非命中标的填 `data_date: null`。程序记录 `date_verified_by: "page_close_floor"`。连续加密市场须有已核实的行情日，门槛为台北次日 00:00。期权系列和需要继续下钻的行须保留逐行行情日。
+   做多大类直接列具体标的时，先折叠各组并截图，照图填 `section_index: {source, groups: [{name, count}]}`。`source` 填已登记的折叠截图引用，`groups` 照图抄全分组及总行数，包括大类自身行和「关联品种」。再展开各组，从每组成分的首行连续读，相邻两屏至少重叠一行。确认组内强度从高到低时，读到第一条低于 80 的行即可停并保留该行，遇到 80 继续读。若没读到低于 80 或无法确认降序，则读到组尾。任何一组成分未读到尾，填 `tail_seen: false`。目录、子池、期权系列、BTC 和做空均照旧逐组展开并读到尾。
+
+   各组直接列具体标的时，提交 `subpool_directory: false`。`section_groups: [{name, count}]` 填直属品种各组的总行数，排除大类自身行和「关联品种」。提交 `section_index` 时，必须同时提交 `section_groups` 和每行的 `section_group`。页面只有「成分」一组也必须填写，否则保持未完成。使用 `member_count` 或已核实的 `non_instrument_count` 和 `non_instrument_evidence` 对清「关联品种」等导航行。有已核实父类方向时，逐一打开命中「温转热」或「凉转寒」的未移出标的详情，记录真实 `data_date` 和 `detail_source`。已到适用收盘门槛的页面允许非命中标的填 `data_date: null`。程序记录 `date_verified_by: "page_close_floor"`。连续加密市场须有已核实的行情日，门槛为台北次日 00:00。期权系列和需要继续下钻的行须保留逐行行情日。
 
    大类首层是行业、ETF 分类、期货系列或加密币分组目录时，`page` 仍为 `"class_components"`，把目录逐行写入 `members` 数组。`rows` 仅用于母榜。子池目录提交 `subpool_directory: true`，目录的 `instrument_type` 取 `industry`、`etf_group`、`futures_series`、`crypto_group`（`SUBPOOL_TYPES`），每行有唯一 `name`、`market`、明确的 `removed` 布尔值和 `source`。每行查清标签，确认无标签才填 `signals: []`。未移出行还填 `temperature` 和 `strength`。`instrument_id` 无独立值时可省略，由程序用 `name`；港股、境内已映射市场、美股和加密币的结构目录允许省略逐行 `data_date`，仍须独立核验适用性。DCE 等未映射目录缺日期时保留部分覆盖。多组目录填完整 `section_groups: [{name, count}]`，每行填写对应的 `section_group`；未见页头总数时可由各组行数合计。页头包含的「榜」等导航行填 `non_instrument_count` 和 `non_instrument_evidence`，与可见成员、已证明的未显示移出行共同对清总数。明确核实的反向或杠杆分类可填写布尔值 `inverse_proxy` 或 `leveraged`。
 

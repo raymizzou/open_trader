@@ -402,6 +402,49 @@ def group_counts(groups):
     return counts
 
 
+def section_index_matches(proof, counts):
+    """Compare constituent totals, excluding the class row and related navigation."""
+    index = proof.get("section_index")
+    if not counts or not isinstance(index, dict) or not text(index.get("source")):
+        return False
+    listed = group_counts(index.get("groups"))
+    if listed is None:
+        return False
+    name = proof.get("group")
+    if text(name) and listed.get(name) == 1:
+        del listed[name]
+    listed.pop("关联品种", None)
+    return listed == counts
+
+
+def sections_read_to_threshold(proof, counts, rows):
+    """Verify the section coverage for a long class that stopped early."""
+    member_count = proof.get("member_count")
+    if (
+        proof.get("direction") != "long" or proof.get("subpool_directory") is not False
+        or not counts or type(member_count) is not int
+        or member_count != sum(counts.values())
+    ):
+        return False
+    if not section_index_matches(proof, counts):
+        return False
+
+    scores = {name: [] for name in counts}
+    for row in rows:
+        score = strength_score(row.get("strength"))
+        section = row.get("section_group")
+        if score is None or section not in scores:
+            return False
+        scores[section].append(score)
+    if all(len(scores[name]) == count for name, count in counts.items()):
+        return False  # A full read still needs tail evidence.
+    return all(
+        len(scores[name]) == count
+        or (0 < len(scores[name]) < count and min(scores[name]) < LONG_STRENGTH_MIN)
+        for name, count in counts.items()
+    )
+
+
 def row_has_leader_dead(row):
     valid, signals = parse_row_signals(row)
     return bool(valid and signals and LEADER_DEAD_SIGNAL in signals)
