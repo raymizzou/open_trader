@@ -101,6 +101,191 @@ def member_read(visual, state, args, name, rows, *, minute=32, archive=False, **
     return result
 
 
+@pytest.mark.parametrize(("case", "expected"), [
+    ("both-below", True),
+    ("full-with-index", True),
+    ("full-legacy", True),
+    ("short-group-full-above", True),
+    ("unreported-group", False),
+    ("full-unreported-group", False),
+    ("missing-section-groups", False),
+    ("empty-group", False),
+    ("wrong-count", False),
+    ("no-index", False),
+    ("stop-at-80", False),
+    ("stop-at-81", False),
+    ("strength-increases", False),
+    ("missing-strength", False),
+    ("full-without-tail", False),
+    ("short-direction", False),
+    ("option-series", False),
+])
+def test_direct_section_threshold_completion(visual, case, expected):
+    basis, name = "2026-12-14", "Synthetic class"
+    a = (91, 82, 79)
+    hk = (85, 77)
+    a_count, hk_count = 136, 14
+    tail = case in {
+        "full-with-index", "full-legacy", "full-unreported-group",
+        "missing-section-groups",
+    }
+    if case in {
+        "full-with-index", "full-legacy", "full-without-tail", "missing-section-groups",
+    }:
+        a_count, hk_count = len(a), len(hk)
+    elif case == "short-group-full-above":
+        hk = (85, 80)
+        hk_count = len(hk)
+    elif case in {"unreported-group", "full-unreported-group", "empty-group"}:
+        hk = ()
+        if case == "full-unreported-group":
+            a += (50,) * (a_count - len(a))
+    elif case == "stop-at-80":
+        a = (91, 82, 80)
+    elif case == "stop-at-81":
+        a = (91, 82, 81)
+    elif case == "strength-increases":
+        a = (82, 91, 79)
+    elif case == "missing-strength":
+        a = (91, None, 79)
+
+    sections = [{"name": "A股", "count": a_count}, {"name": "港股", "count": hk_count}]
+    rows = [
+        member(f"synthetic-{section}-{i}", data_date=basis, strength=score,
+               market=market, instrument_type="stock", section_group=section)
+        for section, market, scores in (("A股", "CN", a), ("港股", "HK", hk))
+        for i, score in enumerate(scores)
+    ]
+    if case == "option-series":
+        rows[0]["instrument_type"] = "option_series"
+    declared = (
+        sections[:1] if case in {"unreported-group", "full-unreported-group"}
+        else sections
+    )
+    proof = membership(
+        name, f"{basis}T17:32", rows, complete=tail, subpool_directory=False,
+        member_count=(
+            sum(section["count"] for section in declared) + (case == "wrong-count")
+        ),
+        section_groups=declared,
+        section_index={
+            "source": "fixture/index",
+            "groups": [{"name": name, "count": 1}, *sections],
+        },
+    )
+    if case in {"no-index", "full-legacy"}:
+        del proof["section_index"]
+    if case == "missing-section-groups":
+        del proof["section_groups"]
+
+    raw, complete = visual.extract_raw_members(
+        proof, basis, class_direction="short" if case == "short-direction" else "long",
+    )
+
+    assert len(raw) == len(rows)
+    assert complete is expected
+
+
+@pytest.mark.parametrize(
+    "tail_seen", [True, None], ids=["claimed-tail", "missing-tail-flag"],
+)
+def test_direct_section_threshold_requires_explicit_early_stop(visual, tail_seen):
+    basis, name = "2026-12-14", "Synthetic class"
+    sections = [{"name": "成分", "count": 7}]
+    rows = [
+        member(f"synthetic-{i}", data_date=basis, strength=score, section_group="成分")
+        for i, score in enumerate((98, 95, 91, 79, 78, 2))
+    ]
+    proof = membership(
+        name, f"{basis}T17:32", rows, complete=tail_seen is True,
+        subpool_directory=False, member_count=7, section_groups=sections,
+        section_index={"source": "fixture/index", "groups": sections},
+    )
+    if tail_seen is None:
+        del proof["tail_seen"]
+
+    raw, complete = visual.extract_raw_members(proof, basis, class_direction="long")
+
+    assert len(raw) == len(rows)
+    assert complete is False
+
+
+@pytest.mark.parametrize(
+    ("count", "tail", "related_count", "extra_sections", "expected"),
+    [
+        pytest.param(3, True, 1, [], True, id="full-read"),
+        pytest.param(7, False, 3, [], True, id="threshold-stop"),
+        pytest.param(
+            3, True, 1, [{"name": "合成分组", "count": 2}], False, id="missing-section",
+        ),
+    ],
+)
+def test_direct_section_index_ignores_related_navigation(
+    visual, count, tail, related_count, extra_sections, expected,
+):
+    basis, name = "2026-12-14", "Synthetic class"
+    sections = [{"name": "成分", "count": count}]
+    rows = [
+        member(f"synthetic-{i}", data_date=basis, strength=score, section_group="成分")
+        for i, score in enumerate((91, 85, 79))
+    ]
+    proof = membership(
+        name, f"{basis}T17:32", rows, complete=tail, subpool_directory=False,
+        member_count=count, section_groups=sections,
+        section_index={"source": "fixture/index", "groups": [
+            {"name": name, "count": 1}, *sections,
+            {"name": "关联品种", "count": related_count}, *extra_sections,
+        ]},
+    )
+
+    raw, complete = visual.extract_raw_members(proof, basis, class_direction="long")
+
+    assert len(raw) == len(rows)
+    assert complete is expected
+
+
+@pytest.mark.parametrize(
+    "full_first", [True, False], ids=["full-first", "threshold-first"],
+)
+def test_threshold_scan_infers_no_membership_changes(visual, tmp_path, full_first):
+    name = "Synthetic class"
+    sections = [{"name": "Synthetic section", "count": 3}]
+    index = {"source": "fixture/index", "groups": sections}
+    for basis, report_day, tail, first_score in (
+        ("2026-12-14", "2026-12-15", full_first, 91),
+        ("2026-12-15", "2026-12-16", not full_first, 90),
+    ):
+        state = {}
+        args = replay_args(tmp_path, "17", observed_day=basis, day=report_day)
+        parent = group(
+            name, market=None, data_date=basis, temperature="温", strength=85,
+        )
+        assert board_read(
+            visual, state, args, [parent],
+            applicability={"builtin": True}, archive=True,
+        )["candidates"] == [name]
+        rows = [
+            member(f"synthetic-{i}", data_date=basis, strength=score, market="CN",
+                   instrument_type="stock", section_group="Synthetic section")
+            for i, score in enumerate(
+                (first_score, 79, 70) if tail else (first_score, 79)
+            )
+        ]
+        result = member_read(
+            visual, state, args, name, rows, member_count=3, complete=tail,
+            section_groups=sections, section_index=index, subpool_directory=False,
+            archive=True,
+        )
+        assert result["complete"] is True
+        assert result["raw_complete"] is True
+
+    assert result["changes"] == [
+        {"instrument_id": "synthetic-0", "kind": "changed", "fields": ["strength"]},
+        {"instrument_id": "synthetic-1", "kind": "current"},
+        *([] if full_first else [{"instrument_id": "synthetic-2", "kind": "current"}]),
+    ]
+
+
 def test_ac1_old_qualified_new_disqualified_has_zero_drilldown_and_zero_broker_calls(
     visual, tmp_path, broker_calls,
 ):

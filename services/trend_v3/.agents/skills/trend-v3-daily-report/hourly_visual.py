@@ -94,6 +94,8 @@ from trend_v3.paper_evidence import (  # noqa: E402
     option_series_opening_eligible,
     parent_temperature_direction_ok,
     parse_row_signals,
+    section_index_matches,
+    sections_read_to_threshold,
     strength_meets_direction,
     strength_score,
 )
@@ -1893,9 +1895,9 @@ def extract_raw_members(
     expected_count = proof.get("member_count")
     if section_counts is not None and "member_count" not in proof:
         expected_count = sum(section_counts.values())
+    valid_rows = not conflicts and scanned_count == len(members)
     complete = (
-        not raw_conflicting and not alias_conflicting and scanned_count == len(members)
-        and not any(
+        valid_rows and not any(
             fact.get("withdrawn") is True and fact.get("data_date") is None
             for fact in facts.values()
         )
@@ -1910,6 +1912,12 @@ def extract_raw_members(
             for fact in facts.values()
         )
         complete = complete and actual == Counter(section_counts)
+    if page == CLASS_COMPONENTS:
+        if "section_index" in proof:
+            complete = complete and section_index_matches(proof, section_counts)
+        complete = complete or (
+            valid_rows and threshold_stop_verified(proof, class_direction, section_counts, facts)
+        )
     if check_expiry:
         actual = Counter(
             fact["expiry_group"]
@@ -1917,6 +1925,22 @@ def extract_raw_members(
         )
         complete = complete and actual == Counter(expiry_counts)
     return facts, complete
+
+
+def threshold_stop_verified(proof, direction, counts, facts):
+    if not sections_read_to_threshold(
+        proof | {"direction": direction}, counts, facts.values(),
+    ):
+        return False
+    previous = {}
+    for (_, kind, _), fact in facts.items():
+        if kind == "option_series" or fact.get("requires_series_drilldown") is True:
+            return False
+        section, score = fact["section_group"], strength_score(fact["strength"])
+        if section in previous and score > previous[section]:
+            return False
+        previous[section] = score
+    return True
 
 
 def project_member_applicability(
@@ -2266,7 +2290,10 @@ def layer1_prior_members(args, name, candidate, observed):
         class_direction=scan.get("direction"),
         legacy_unnamed_futures="subpool_directory" not in scan,
     )
-    return raw, {}, scan.get("raw_complete", scan["complete"]) and complete
+    return raw, {}, (
+        scan.get("raw_complete", scan["complete"]) and complete
+        and scan.get("tail_seen") is True
+    )
 
 
 def member_changes(
@@ -3224,7 +3251,8 @@ def members_observation(state, args, payload, observed):
             args, name, candidate, observed,
         )
         changes = member_changes(
-            facts, scan_complete, previous, previous_complete,
+            facts, scan_complete and payload.get("tail_seen") is True,
+            previous, previous_complete,
             previous_stale=previous_stale,
         )
     if page in (CLASS_COMPONENTS, SERIES_COMPONENTS) and board_text(
@@ -3484,7 +3512,7 @@ def apply_observation(
 COUNT_PROOF = (
     "tail_seen", "tail_evidence", "head_evidence", "page_evidence", "source",
     "removed_count", "removed_evidence", "tail_reconciled", "reconciliation_evidence",
-    "non_instrument_count", "non_instrument_evidence",
+    "non_instrument_count", "non_instrument_evidence", "section_index",
 )
 BOARD_PROOF = ("app", "page", "group", "header_count", "page_indicator", *COUNT_PROOF)
 BOARD_ROW = (
