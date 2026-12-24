@@ -422,6 +422,7 @@ def sections_read_to_threshold(proof, counts, rows):
     member_count = proof.get("member_count")
     if (
         proof.get("direction") != "long" or proof.get("subpool_directory") is not False
+        or proof.get("tail_seen") is not False
         or not counts or type(member_count) is not int
         or member_count != sum(counts.values())
     ):

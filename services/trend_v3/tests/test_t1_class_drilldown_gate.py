@@ -187,6 +187,30 @@ def test_direct_section_threshold_completion(visual, case, expected):
 
 
 @pytest.mark.parametrize(
+    "tail_seen", [True, None], ids=["claimed-tail", "missing-tail-flag"],
+)
+def test_direct_section_threshold_requires_explicit_early_stop(visual, tail_seen):
+    basis, name = "2026-12-14", "Synthetic class"
+    sections = [{"name": "成分", "count": 7}]
+    rows = [
+        member(f"synthetic-{i}", data_date=basis, strength=score, section_group="成分")
+        for i, score in enumerate((98, 95, 91, 79, 78, 2))
+    ]
+    proof = membership(
+        name, f"{basis}T17:32", rows, complete=tail_seen is True,
+        subpool_directory=False, member_count=7, section_groups=sections,
+        section_index={"source": "fixture/index", "groups": sections},
+    )
+    if tail_seen is None:
+        del proof["tail_seen"]
+
+    raw, complete = visual.extract_raw_members(proof, basis, class_direction="long")
+
+    assert len(raw) == len(rows)
+    assert complete is False
+
+
+@pytest.mark.parametrize(
     ("count", "tail", "related_count", "extra_sections", "expected"),
     [
         pytest.param(3, True, 1, [], True, id="full-read"),
