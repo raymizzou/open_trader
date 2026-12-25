@@ -241,7 +241,7 @@ def test_btc_page_uses_crypto_strength_not_page_rank(host):
 
 
 @pytest.mark.parametrize(
-    "defect", ["missing", "untyped", "crypto_spot", "foreign-id", "foreign-code"],
+    "defect", ["missing", "untyped", "foreign-id", "foreign-code"],
 )
 def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
     start(host)
@@ -250,8 +250,6 @@ def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
         self_row = None
     elif defect == "untyped":
         del self_row["row_type"]
-    elif defect == "crypto_spot":
-        self_row["instrument_type"] = "crypto_spot"
     elif defect == "foreign-id":
         self_row["instrument_id"] = "RSR"
     else:
@@ -270,24 +268,30 @@ def test_btc_root_requires_typed_self_row_and_can_be_resubmitted(host, defect):
 
 
 @pytest.mark.parametrize(
-    ("parent", "score", "temperature", "signal"),
+    ("parent", "score", "temperature", "signal", "kind"),
     [
-        pytest.param(btc_parent(), 9, "寒", "凉转寒", id="short"),
-        pytest.param(btc_parent(80, "温"), 91, "热", "温转热", id="long"),
+        pytest.param(btc_parent(), 9, "寒", "凉转寒", "crypto", id="short"),
+        pytest.param(btc_parent(80, "温"), 91, "热", "温转热", "crypto", id="long"),
+        pytest.param(
+            btc_parent(), 9, "寒", "凉转寒", "crypto_spot", id="underscored-top",
+        ),
     ],
 )
 def test_btc_self_row_supplies_hit_and_missing_code(
-    host, parent, score, temperature, signal,
+    host, parent, score, temperature, signal, kind,
 ):
     start(host, parent)
     listing = instrument("BTC", 50, hit=False, section="BTC", strength=100)
-    self_row = btc_self(score, signals=[signal], temperature=temperature)
+    self_row = btc_self(
+        score, signals=[signal], temperature=temperature, instrument_type=kind,
+    )
     result = submit(host, "BTC", [listing], self_row=self_row)
     assert result["complete"]
     assets = snapshot(host)["assets"]
     assert len(assets) == 1
     [saved] = assets
     assert (saved["instrument_id"], saved["code"]) == ("BTC", "BTC")
+    assert (saved["instrument_type"], saved["market"]) == ("crypto", "CRYPTO")
     assert (saved["strength"], saved["signals"], saved["data_date"]) == (
         score, [signal], BASIS,
     )
@@ -660,7 +664,8 @@ def test_reentering_collected_breadcrumb_is_rejected_without_new_record(host):
 
 def test_instruments_deduplicated_across_pages_with_all_paths(host):
     start(host)
-    root = submit(host, "BTC", [list_row(CAP), instrument("RSR", 20)])
+    root_row = instrument("RSR", 20, instrument_type="crypto_spot")
+    root = submit(host, "BTC", [list_row(CAP), root_row])
     assert enter(
         host,
         root,
@@ -674,6 +679,47 @@ def test_instruments_deduplicated_across_pages_with_all_paths(host):
     )["complete"]
     [item] = candidate_rows(snapshot(host))
     assert item["paths"] == [["BTC"], ["BTC", CAP]]
+
+
+@pytest.mark.parametrize("classification", [
+    pytest.param({"instrument_type": "crypto", "market": "CRYPTO"}, id="canonical"),
+    pytest.param({"instrument_type": "etf", "market": "US"}, id="etf"),
+    pytest.param({"instrument_type": "unknown", "market": "UNKNOWN"}, id="unknown"),
+    pytest.param(
+        {"instrument_type": "crypto_spot", "market": "CRYPTO"}, id="underscored",
+    ),
+    pytest.param({}, id="omitted"),
+])
+def test_btc_list_normalizes_soxl_to_the_same_class_candidate(host, classification):
+    start(host)
+    root = submit(host, "BTC", [list_row(CAP)])
+    row = instrument("SOXL", 20, clock="09:32")
+    del row["instrument_type"], row["market"]
+    result = enter(host, root, CAP, [row | classification], clock="09:32")
+    assert result["complete"]
+    saved = snapshot(host)
+    assert saved["status"] == "complete" and saved["observations"] == []
+    assert saved["assets"] == [{
+        "action": "open_short", "channel": "binance_demo", "code": "SOXL",
+        "currency": "USD", "data_date": BASIS, "direction": "short",
+        "instrument_id": "SOXL", "instrument_type": "crypto", "market": "CRYPTO",
+        "name": "SOXL", "observed_at": time("09:32:00"), "path": ["BTC", CAP],
+        "reason": "connected_crypto", "signals": ["凉转寒"], "strength": 20,
+        "temperature": "寒",
+    }]
+
+
+def test_btc_normalized_soxl_keeps_its_leverage_exclusion(host):
+    start(host)
+    row = instrument("SOXL", 20, market="US", instrument_type="etf", leveraged=True)
+    assert submit(host, "BTC", [row])["complete"]
+    saved = snapshot(host)
+    assert saved["assets"] == []
+    [observation] = saved["observations"]
+    assert (
+        observation["instrument_type"], observation["market"], observation["code"],
+        observation["channel"], observation["reason"],
+    ) == ("crypto", "CRYPTO", "SOXL", "read_only", "unsupported_channel_read_only")
 
 
 def test_btc_completes_only_after_all_enterable_pages(host):

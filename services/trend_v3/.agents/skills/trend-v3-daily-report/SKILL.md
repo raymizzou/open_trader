@@ -112,9 +112,9 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    **BTC 页面树**。只对母榜实际市场为加密币的 BTC 大类使用。从母榜进入「金融资产 > 加密币 > BTC」，按 `crypto_tree.next` 操作。每次只进 `entered_via.row` 指定的行，返回时核对 `parent_breadcrumb` 后直接进入下一行。中断或换标签页按 `navigation` 从 BTC 页到待进项的父页，经过已采页面只导航。跳过「大类资产」来源页。
 
-   仍用 `members` 提交，填写 `page: "crypto_components"`、`group: "BTC"`、实际面包屑数组 `breadcrumb`、命令给出的 `entered_via: {page_id, row}`，以及本轮登记的 `source`、实际 `page_timestamp`、`observed_at` 和适用的 `class_version`。逐分区读到尾，填 `sections: [{name, count, tail_seen, tail_evidence}]`。逐行将分区内的读数写入 `members`，保留 `name`、`section` 和 `row_type`。榜单用 `list`，不填强度、温度和标签；分组用 `group`，品种用 `instrument`，后二者均填 `crypto_strength`、`temperature` 和完整 `signals`。品种保留 `market`、`instrument_type`、`instrument_id`、`removed` 和可核实的 `code`、`currency`、`withdrawn`，币的 `instrument_type` 填 `crypto`，不写 `crypto_spot`。
+   仍用 `members` 提交，填写 `page: "crypto_components"`、`group: "BTC"`、实际面包屑数组 `breadcrumb`、命令给出的 `entered_via: {page_id, row}`，以及本轮登记的 `source`、实际 `page_timestamp`、`observed_at` 和适用的 `class_version`。逐分区读到尾，填 `sections: [{name, count, tail_seen, tail_evidence}]`。逐行将分区内的读数写入 `members`，保留 `name`、`section` 和 `row_type`。榜单用 `list`，不填强度、温度和标签；分组用 `group`，品种用 `instrument`，后二者均填 `crypto_strength`、`temperature` 和完整 `signals`。品种保留 `instrument_id`、`removed` 和可核实的 `code`、`currency`、`withdrawn`。系统按 BTC 大类统一填写品种的 `market` 和 `instrument_type`，提交 `members` 和 `self_row` 时可省略这两个字段。页面上出现 SOXL 等标的也按品种行照实抄录，按画面填写杠杆标记 `leveraged` 和反向标记 `inverse_proxy`。
 
-   从页面顶部单独抄写 `self_row`，不写入 `members`，也不计入分区行数。BTC 页必须填写，并明确 `row_type` 为 `instrument`、`group` 或 `list`。顶部为品种时，按品种行填写 `name`、名称下方的完整标签 `signals`、趋势相对强度 `crypto_strength`、温度 `temperature`、更新日期 `data_date`、`instrument_id`、`code`（可核实时）、`market`、`instrument_type`（币填 `crypto`）、`removed` 和顶部截图 `source`。该品种按顶部数据判断。分区里的同名行照实抄录并计数，列表里的 BTC 行没显示标签就填 `[]`。
+   从页面顶部单独抄写 `self_row`，不写入 `members`，也不计入分区行数。BTC 页必须填写，并明确 `row_type` 为 `instrument`、`group` 或 `list`。顶部为品种时，按品种行填写 `name`、名称下方的完整标签 `signals`、趋势相对强度 `crypto_strength`、温度 `temperature`、更新日期 `data_date`、`instrument_id`、`code`（可核实时）、`removed` 和顶部截图 `source`。该品种按顶部数据判断。分区里的同名行照实抄录并计数，列表里的 BTC 行没显示标签就填 `[]`。
 
    `strength_column` 填实际列名「页面内排名」或「加密币内排名」。页面内排名取每行小字「加密币内 N」填入 `crypto_strength`，加密币内排名取该列。榜单按顺序进入，分组按同向温度和强度门槛筛选，品种按加密币内强度和自身开仓标签筛选。列表中的品种命中时才补实际 `data_date`、本轮登记的 `detail_source` 和该详情的 `observed_at`。入选品种详情待核时保持页面未完成。
 

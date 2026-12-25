@@ -447,6 +447,11 @@ def with_crypto_member_codes(payload):
 
     def with_code(row):
         if isinstance(row, dict):
+            if (
+                payload.get("page") == CRYPTO_COMPONENTS
+                and row.get("row_type") == "instrument"
+            ):
+                row = row | {"market": "CRYPTO", "instrument_type": "crypto"}
             market = row.get("market")
             kind = row.get("instrument_type")
             instrument_id = row.get("instrument_id")

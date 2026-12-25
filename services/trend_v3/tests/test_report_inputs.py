@@ -1142,8 +1142,8 @@ def test_btc_upgraded_by_late_calendar(btc_capture_builder):
             "unsupported_channel_read_only", id="leveraged",
         ),
         pytest.param(
-            "SOXL", CRYPTO_BASIS, True, False, "crypto_tradfi", "read_only",
-            "unsupported_channel_read_only", id="crypto-tradfi",
+            "SOXL", CRYPTO_BASIS, True, False, "crypto_tradfi",
+            "binance_demo", "connected_crypto", id="crypto-tradfi",
         ),
     ],
 )
@@ -1199,6 +1199,30 @@ def test_btc_publication_resolves_only_current_calendar_observations(
     )
     assert (row["channel"], row["selected_new_position"]) == (item["channel"], openable)
     assert row["detail_source"] == f"class-snapshots.json#$.classes.BTC.{selected}[0]"
+
+
+def test_legacy_btc_crypto_tradfi_snapshot_stays_read_only(btc_capture_builder):
+    from test_crypto_page_tree import snapshot
+
+    from trend_v3.report_inputs import _apply_btc_publication_calendar
+
+    host, _ = btc_capture_builder
+    start(host, calendar=False)
+    assert submit(host, "BTC", [instrument("SOXL", 20)])["complete"]
+    saved = snapshot(host)
+    [row] = saved["observations"]
+    legacy_row = row | {"instrument_type": "crypto_tradfi"}
+    legacy = saved | {"observations": [legacy_row]}
+    calendar = btc_late_calendar()
+    board = {
+        "calendar_targets": calendar["targets"],
+        "calendar_proofs": calendar["target_evidence"],
+    }
+    result = _apply_btc_publication_calendar(legacy, board, CRYPTO_DAY)
+    assert result["assets"] == []
+    assert result["observations"] == [
+        legacy_row | {"channel": "read_only", "reason": "unsupported_channel_read_only"}
+    ]
 
 
 def test_other_classes_keep_visual_projection_and_late_calendar(btc_capture_builder):
