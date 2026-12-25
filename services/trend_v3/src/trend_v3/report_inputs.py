@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from . import daily_class_store
+from .candidate_channel import classify_candidate_channel
 from .class_versions import same_scan_version
 from .collection_recovery import (
     POOL_KINDS,
@@ -22,7 +23,9 @@ from .paper_authority import REVISION, require_private_dir
 from .paper_evidence import (
     BRIDGE_MARKETS,
     TEMPERATURES,
+    continuous_target,
     instant,
+    product_for,
     strength_meets_direction,
     strength_score,
     text,
@@ -122,6 +125,48 @@ def _btc_snapshot(captured, board, cutoff):
     ):
         return snapshot
     return None
+
+
+def _apply_btc_publication_calendar(snapshot, board, report_day):
+    if snapshot is None or not snapshot["observations"]:
+        return snapshot
+    target = continuous_target(
+        {
+            "targets": board.get("calendar_targets"),
+            "target_evidence": board.get("calendar_proofs"),
+        },
+        "CRYPTO",
+        valid_day(report_day),
+    )
+    if target is None:
+        return snapshot
+
+    assets, observations = list(snapshot["assets"]), []
+    for row in snapshot["observations"]:
+        if (
+            row["reason"] == "unverified_market_calendar_read_only"
+            and valid_day(row["data_date"]) == target
+        ):
+            if product_for(row["instrument_type"], "CRYPTO") != "crypto":
+                observations.append(row | {"reason": "unsupported_channel_read_only"})
+                continue
+            candidate = classify_candidate_channel(
+                row | {"removed": False}, group="BTC", direction=row["direction"],
+            )
+            if candidate is not None:
+                row = row | {"reason": candidate["reason"]}
+                if candidate["channel"] == "binance_demo" and candidate["code"]:
+                    assets.append(row | {
+                        "channel": candidate["channel"], "action": candidate["action"],
+                    })
+                    continue
+        observations.append(row)
+    updated = snapshot | {"assets": assets, "observations": observations}
+    daily_class_store.validate_class_snapshot({
+        key: value for key, value in updated.items()
+        if key not in {"class_revision", "evidence_binding"}
+    })
+    return updated
 
 
 def _btc_snapshot_scan(snapshot):
@@ -677,6 +722,7 @@ def build_report_inputs(
     }
     frame_hashes = {row["path"]: row["sha256"] for row in originals}
     btc_snapshot = _btc_snapshot(capture["daily_json"], visuals["board"], cutoff_at)
+    btc_snapshot = _apply_btc_publication_calendar(btc_snapshot, visuals["board"], day)
     projection, instruments = _reader_projection(
         visuals,
         capture["daily_json"],

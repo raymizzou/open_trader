@@ -2406,6 +2406,23 @@ def test_with_crypto_member_codes_preserves_other_rows(
         assert type(result["members"][0]["code"]) is type(code_fields["code"])
 
 
+def test_with_crypto_member_codes_preserves_navigation_and_request(visual):  # noqa: F811
+    group_row = {"row_type": "group", "name": "Money", "market": "US"}
+    list_row = {"row_type": "list", "name": "Leaders", "instrument_type": "etf"}
+    row = {"row_type": "instrument", "instrument_id": "SOXL"}
+    payload = {
+        "page": "crypto_components", "members": [group_row, list_row, row],
+        "self_row": group_row,
+    }
+    original = json.loads(json.dumps(payload))
+    result = visual.with_crypto_member_codes(payload)
+    assert payload == original
+    assert result == original | {"members": [
+        group_row, list_row,
+        row | {"market": "CRYPTO", "instrument_type": "crypto", "code": "SOXL"},
+    ]}
+
+
 def test_unsupported_crypto_quote_stays_read_only_after_code_fill(visual):  # noqa: F811
     row = member("BTC-EUR", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
                  strength=15, signals=["凉转寒"])
