@@ -247,7 +247,7 @@ Trend V3 package, lint and test commands.
 GitHub CI runs Trend V3 lint and unit tests on PRs targeting `main`, every
 GitHub `main` push and separately authorized main-only manual dispatch with
 no inputs. The exact `github.sha` is checked out and verified. The fixed
-`required` job depends only on a successful `trend_v3` job. Documentation-only
+`required` job needs successful `trend_v3` and `replay` jobs. Documentation-only
 changes run these checks as well. Feature pushes without a PR and tag pushes
 do not trigger this workflow. No concurrency group cancels earlier runs.
 Verify successful PR `CI / required` before merge. Disabling PR coverage

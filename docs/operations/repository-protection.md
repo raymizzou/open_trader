@@ -84,7 +84,7 @@ under the release process.
 final main push and separately authorized main-only manual dispatch. All paths
 receive the same coverage. The workflow checks out the exact event SHA and
 does not cancel earlier runs. Its fixed `required` job depends on the
-Trend V3 result.
+`trend_v3` and `replay` results.
 
 The aggregate API check-run name remains exactly **`required`**, emitted by
 **GitHub Actions**, app ID **15368**; the UI display `CI / required` is not the API

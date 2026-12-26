@@ -583,3 +583,212 @@ def test_n8_freeze_discovery_plan_pointer_scope_and_owned_cleanup(replay, tmp_pa
     before = ledger.stat().st_mode
     replay.cleanup(owned)
     assert not owned.exists() and ledger.stat().st_mode == before and frozen.exists()
+
+
+def test_fixture_export_round_trips_and_requires_all_originals(
+    replay, monkeypatch, tmp_path,
+):
+    from trend_v3 import daily_class_store
+
+    saved = tmp_path / "frozen"
+    evidence = saved / "reports/_evidence" / DAY
+    inbox = evidence / "inbox"
+    inbox.mkdir(parents=True)
+    ref = "frames/sample.png"
+    original = {"observed_at": AT, "group": "甲类", "source": ref, "rows": []}
+    monkeypatch.setattr(
+        daily_class_store, "load_committed_pool",
+        lambda *args: ({"board_observations": [original]}, {}),
+    )
+    submission = inbox / "sample.json"
+    submission.write_text(json.dumps(original))
+    frame = evidence / ref
+    frame.parent.mkdir()
+    frame.write_bytes(b"synthetic frame")
+    frame.with_name("sample.png.meta.json").write_text(json.dumps({"observed_at": AT}))
+
+    submissions, _ = replay.frozen_submissions(saved, DAY)
+    exported = replay.export_day(saved, DAY, tmp_path / "fixture")
+    assert json.loads(exported.read_text()) == {"day": DAY, "submissions": submissions}
+    assert len(submissions) == 1 and submissions[0]["frames"][ref]["observed_at"] == AT
+    with pytest.raises(FileExistsError):
+        replay.export_day(saved, DAY, exported.parent)
+
+    missing = tmp_path / "missing"
+    frame.unlink()
+    with pytest.raises(FileNotFoundError, match="frame"):
+        replay.export_day(saved, DAY, missing)
+    assert not (missing / f"{DAY}.json").exists()
+    submission.unlink()
+    with pytest.raises(ValueError, match="original"):
+        replay.export_day(saved, DAY, missing)
+    assert not (missing / f"{DAY}.json").exists()
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["missing-day", "empty-pool"])
+def test_fixture_export_rejects_days_without_submissions(replay, tmp_path, frozen):
+    saved = tmp_path / "days" / DAY
+    if frozen:
+        (saved / "reports/_evidence" / DAY / "pool").mkdir(mode=0o700, parents=True)
+    directory = tmp_path / "fixtures"
+    with pytest.raises(ValueError, match="no committed submissions"):
+        replay.export_day(saved, DAY, directory)
+    assert not (directory / f"{DAY}.json").exists()
+
+
+def test_export_reexecutes_old_python_only_once(replay, monkeypatch, tmp_path, capsys):
+    import sys
+
+    interpreter = "/synthetic/python3.12"
+    marker = "TREND_REPLAY_EXPORT_REEXEC"
+    calls, exported = [], []
+
+    def exec_python(executable, argv, env):
+        calls.append((executable, argv, env[marker]))
+        raise OSError("synthetic exec")
+
+    def export(saved, day, directory):
+        exported.append((saved, day, directory))
+        return directory / f"{day}.json"
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(sys, "argv", [str(ENTRY), "--export", DAY])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(replay.os, "umask", lambda _: 0o77)
+    monkeypatch.setattr(replay.os, "execvpe", exec_python)
+    monkeypatch.setattr(replay, "export_day", export)
+    monkeypatch.setenv("TREND_REPLAY_PYTHON", interpreter)
+    monkeypatch.delenv(marker, raising=False)
+
+    assert replay.main() == 2
+    assert calls == [(interpreter, [interpreter, str(ENTRY), "--export", DAY], "1")]
+    assert not exported
+
+    monkeypatch.setenv(marker, "1")
+    capsys.readouterr()
+    assert replay.main() == 2
+    assert "Python 3.12 or later" in capsys.readouterr().out
+    assert len(calls) == 1 and not exported
+
+    monkeypatch.setattr(sys, "version_info", (3, 12, 0))
+    assert replay.main() == 0
+    assert len(calls) == 1 and len(exported) == 1
+
+
+def test_fixture_placeholder_is_a_deterministic_valid_png(replay):
+    import struct
+    import zlib
+
+    raw = replay.placeholder_png("frame-one")
+    assert raw == replay.placeholder_png("frame-one")
+    assert raw != replay.placeholder_png("frame-two")
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    offset = 8
+    chunks = {}
+    while offset < len(raw):
+        size, tag = struct.unpack_from(">I4s", raw, offset)
+        data = raw[offset + 8 : offset + 8 + size]
+        crc, = struct.unpack_from(">I", raw, offset + 8 + size)
+        assert crc == zlib.crc32(tag + data)
+        chunks[tag] = data
+        offset += 12 + size
+    assert struct.unpack(">II", chunks[b"IHDR"][:8]) == (1, 1)
+    assert zlib.decompress(chunks[b"IDAT"]) == b"\0" * 4
+    assert chunks[b"IEND"] == b"" and offset == len(raw)
+
+
+def test_linux_fixture_launch_needs_no_mini_paths_or_sandbox(
+    replay, monkeypatch, tmp_path, capsys,
+):
+    import sys
+    import tempfile
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Linux fixture replay accessed Mini paths or macOS copy")
+
+    script = tmp_path / "repo/services/trend_v3/host/replay.py"
+    fixtures = script.parent / "replay_days"
+    fixtures.mkdir(parents=True)
+    case = report_case(candidates=[CODE])
+    (script.parent / "replay_cases.json").write_text(json.dumps({"cases": [case]}))
+    fixture = fixtures / f"{DAY}.json"
+    fixture.write_text(json.dumps({"day": DAY, "submissions": []}))
+
+    def git(repo, *args):
+        if args[0] == "status":
+            return ""
+        if args[0] == "rev-parse":
+            return "a" * 40
+        if args[0] == "worktree":
+            (args[-2] / "services/trend_v3/host").mkdir(parents=True)
+        return ""
+
+    returncode = 0
+
+    def popen(command, *, env, stderr, **kwargs):
+        assert command[0] == sys.executable and fixture in command
+        assert "sandbox-exec" not in " ".join(map(str, command))
+        assert set(env) == {"HOME", "TMPDIR", "TZ", "PATH", "PYTHONDONTWRITEBYTECODE"}
+        assert Path(env["HOME"]).is_dir() and Path(env["TMPDIR"]).is_dir()
+        checkpoint = point(
+            record_hours=["07T13"], candidates=[CODE],
+            submissions=[{"group": "甲类", "status": "complete", "accepted": True}],
+        )
+        rows = [{"schedule": [AT]}, checkpoint, {"complete": True}]
+        Path(command[-1]).write_text("\n".join(map(json.dumps, rows)))
+        print("synthetic replay diagnostic", file=stderr)
+        process = SimpleNamespace(poll=lambda: returncode, wait=lambda: returncode)
+        return nullcontext(process)
+
+    monkeypatch.setattr(replay, "__file__", str(script))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", forbidden)
+    monkeypatch.setattr(replay, "clone", forbidden)
+    monkeypatch.setattr(replay, "git", git)
+    monkeypatch.setattr(replay.subprocess, "Popen", popen)
+    monkeypatch.setattr(replay.os, "umask", lambda _: 0o77)
+    monkeypatch.setenv("CI_SECRET", "synthetic")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", [str(script), "--fixtures", "--case", "C1"])
+    assert replay.main() == 0
+    assert "synthetic replay diagnostic" not in capsys.readouterr().err
+    returncode = 1
+    assert replay.main() == 2
+    assert "synthetic replay diagnostic" in capsys.readouterr().err
+    for mode in ([], ["--add", DAY], ["--export", DAY], ["--compare"]):
+        monkeypatch.setattr(sys, "argv", [str(script), *mode])
+        assert replay.main() == 2
+
+
+def test_checked_in_fixtures_cover_cases_without_private_state(replay):
+    folder = ENTRY.parent / "replay_days"
+    cases = replay.load_cases(replay.read(ENTRY.with_name("replay_cases.json")))
+    days = {case["day"] for case in cases}
+    assert {path.stem for path in folder.glob("*.json")} == days
+
+    def fields(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield key
+                yield from fields(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from fields(item)
+        elif isinstance(value, str):
+            yield value
+
+    for day in days:
+        data = replay.read(folder / f"{day}.json")
+        assert data["day"] == day and data["submissions"]
+        for text in fields(data):
+            assert text not in {
+                "launch", "launch_receipt", "account", "account_id", "credentials",
+                "session", "ledger", "holdings", "positions", "home", "root",
+            }
+            assert not text.startswith(
+                ("/Users/", "/home/", "/private/var/", "~/", "file://")
+            )
