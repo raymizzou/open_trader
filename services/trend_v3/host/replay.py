@@ -118,9 +118,11 @@ def rejected(points):
     )
 
 
-def compare(left, right):
+def compare(left, right, *, complete=True):
     def differences(pair):
         old, new = pair
+        if old is None or new is None:
+            return []
         summary = [f"{k}: {old.get(k)!r} -> {new.get(k)!r}"
                    for k in ("completed", "candidates", "blocked")
                    if old.get(k) != new.get(k)]
@@ -128,14 +130,20 @@ def compare(left, right):
         return [*summary, *text]
 
     lines = []
-    for changes, runs in groupby(zip(left, right), differences):
+    base_points = {row["at"]: row for row in left}
+    head_points = {row["at"]: row for row in right}
+    times = sorted(base_points.keys() | head_points.keys())
+    aligned = ((base_points.get(at), head_points.get(at)) for at in times)
+    for changes, runs in groupby(aligned, differences):
         if changes:
             times = [old["at"] for old, _ in runs]
             lines.extend([" — ".join(dict.fromkeys((times[0], times[-1]))), *changes])
     base, head = rejected(left), rejected(right)
     if base == head:
         title = f"Rejected submissions in both: {dict(base)}"
-        return [title, *(lines or ["No differences"])]
+        if complete and not lines:
+            lines.append("No differences")
+        return [title, *lines]
     counts = {row: [base[row], head[row]] for row in sorted(base.keys() | head.keys())}
     return [*lines, f"Rejected submissions (base/head): {counts}"]
 
@@ -167,6 +175,25 @@ def incomplete(points, *, expected=(), other=None, returncode=0):
     if other is not None and [r["at"] for r in points] != [r["at"] for r in other]:
         errors.append("Checkpoint tables differ")
     return errors
+
+
+def read_checkpoints(rows):
+    points = [row for row in rows if "at" in row]
+    errors = []
+    schedule = rows[0].get("schedule") if rows else None
+    if not isinstance(schedule, list) or any(
+        not isinstance(at, str) for at in schedule
+    ):
+        errors.append("Missing or invalid checkpoint schedule")
+    elif (actual := [row["at"] for row in points]) != schedule:
+        missing = sorted(set(schedule) - set(actual))
+        unexpected = sorted(set(actual) - set(schedule))
+        errors.append(
+            f"Checkpoints differ from schedule: missing {missing}, extra {unexpected}"
+        )
+    if not rows or rows[-1].get("complete") is not True:
+        errors.append("Missing completion marker")
+    return points, errors
 
 
 def capture_gaps(day, points):
@@ -244,10 +271,18 @@ def check_case(case, points):
     return failures
 
 
+def broker_code(code):
+    match = re.fullmatch(r"(\d{6})\.(SH|SZ)", code)
+    if match is None:
+        raise ValueError(f"Expected an A-share case code, got {code!r}")
+    ticker, market = match.groups()
+    return f"{market}.{ticker}"
+
+
 def check_trade(trade, observed):
     codes, qty = sorted(trade["codes"]), trade["quantity"]
     plan = observed.get("plan", [])
-    symbols = {code: symbol for code, symbol, _, _ in plan}
+    symbols = {code: broker_code(code) for code in codes}
     orders = observed.get("orders", [])
     order_ids = {row[0]: row[4] for row in orders}
     count = len(codes)
@@ -255,14 +290,15 @@ def check_trade(trade, observed):
     receipt_rows = observed.get("ledger", [])
     display_rows = sorted(observed.get("display", []))
     steps = {
-        "plan": ([(code, qty, True) for code in codes],
-                 sorted((code, Decimal(str(n)), ready) for code, _, n, ready in plan)),
+        "plan": ([(code, symbols[code], qty, True) for code in codes],
+                 sorted((code, symbol, Decimal(str(n)), ready)
+                        for code, symbol, n, ready in plan)),
         "approval": ([["ok", False]] * count, observed.get("approvals")),
         "order": (buy_orders, sorted(tuple(row[:4]) for row in orders)),
         "duplicate": (([["ok", True]] * count, count, count),
                       (observed.get("duplicates"), observed.get("after_duplicate"),
                        observed.get("after_dispatch"))),
-        "fill": (([], [(code, "filled", qty, order_ids.get(symbols.get(code)), True)
+        "fill": (([], [(code, "filled", qty, order_ids.get(symbols[code]), True)
                        for code in codes]),
                  (observed.get("pending"), sorted(
                      (code, state, Decimal(str(n or 0)), order_id, bool(reconciled))
@@ -342,35 +378,43 @@ class FakeSDK:
         code, = code_list
         return 0, [{"code": self.stock(code), "market_state": "AFTERNOON"}]
 
-    def accinfo_query(self, **_):
+    @staticmethod
+    def require_account(*, acc_id=None, trd_env=None, **_):
+        if acc_id != 42 or trd_env != "SIMULATE":
+            raise ValueError("fake SDK requires the synthetic simulation account")
+
+    def accinfo_query(self, **params):
+        self.require_account(**params)
         return 0, [{"currency": "N/A", "net_cash_power": "N/A",
                     "total_assets": "1000000", "available_funds": "N/A",
                     "cash": "1000000", "frozen_cash": "0"}]
 
-    def order_list_query(self, *, code=None, **_):
+    def order_list_query(self, *, code=None, **params):
+        self.require_account(**params)
         return 0, [order for order in self.orders if not code or order["code"] == code]
 
-    def history_order_list_query(self, **_):
+    def history_order_list_query(self, **params):
+        self.require_account(**params)
         return 0, []
 
-    def position_list_query(self, *, code=None, **_):
+    def position_list_query(self, *, code=None, **params):
         return 0, [
             {"acc_id": 42, "code": order["code"], "currency": "CNH",
              "qty": order["qty"],
              "can_sell_qty": 0, "nominal_price": "10", "cost_price": "10",
              "cost_price_valid": True, "unrealized_pl": "0",
              "market_val": str(order["qty"] * 10), "position_side": "LONG"}
-            for order in self.order_list_query(code=code)[1]
+            for order in self.order_list_query(code=code, **params)[1]
         ]
 
-    def acctradinginfo_query(self, *, code, **_):
+    def acctradinginfo_query(self, *, code, **params):
+        self.require_account(**params)
         self.stock(code)
         return 0, [{"max_cash_buy": 100000}]
 
     def place_order(self, **order):
+        self.require_account(**order)
         self.stock(order["code"])
-        if order["trd_env"] != "SIMULATE" or order["acc_id"] != 42:
-            raise ValueError("fake SDK requires the synthetic simulation account")
         order.update(order_id=f"fake-{len(self.orders) + 1}", order_status="FILLED_ALL",
                      dealt_qty=order["qty"], dealt_avg_price="10", currency="CNH")
         self.orders.append(order)
@@ -457,9 +501,20 @@ def trade_day(config, signer, day, at, database):
         for path in database.parent.glob("state.sqlite3*"):
             path.unlink()
         broker = service()
-        report = broker.inspect_report(day)
+        try:
+            report = broker.inspect_report(day)
+        except Exception as error:
+            return {"incomplete": f"initial trade inspection failed: {error}"}
+        if report.get("wave_ready") is not True:
+            return {"incomplete": "initial trade wave_ready is not true"}
+        if not report.get("plan_id") and "display_synced" not in report:
+            return {"plan": []}
+        if report.get("display_synced") is not True:
+            return {"incomplete": "initial trade display_synced is not true"}
         plan = broker._current(day)
         lines = plan[0]["lines"] if plan else []
+        if not lines:
+            return {"plan": []}
         identity = {line["item"]: line["instrument_id"] for line in lines}
         items = {row.get("item_id"): row for row in report["items"]}
         actual["plan"] = [
@@ -633,6 +688,8 @@ def replay_worker(saved, pin, day, cases, output):
         pending = iter(records)
         record = next(pending, None)
         checkpoints = schedule(day, (row[0] for row in records))
+        times = [at.isoformat(timespec="minutes") for at in checkpoints]
+        print(json.dumps({"schedule": times}), file=stream, flush=True)
         first = next(iter(checkpoints), None)
         for at, plan_at in checkpoints.items():
             point = dict(at=at.isoformat(timespec="minutes"), submissions=[], errors=[],
@@ -697,6 +754,7 @@ def replay_worker(saved, pin, day, cases, output):
             html = reader.read_text() if reader.is_file() else ""
             point.update(reader_view(html, parse))
             print(json.dumps(point, ensure_ascii=False), file=stream, flush=True)
+        print(json.dumps({"complete": True}), file=stream, flush=True)
 
 
 def git(repo, *arguments):
@@ -779,10 +837,14 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
             with stem.with_suffix(".jsonl").open() as stream:
                 for line in stream:
                     try:
-                        points.append(json.loads(line))
+                        row = json.loads(line)
+                        if not isinstance(row, dict):
+                            raise ValueError("checkpoint row must be an object")
+                        points.append(row)
                     except ValueError:
                         code = 2
-        return points, code, monotonic() - start
+        points, problems = read_checkpoints(points)
+        return points, code, monotonic() - start, problems
     finally:
         cleanup(work)
 
@@ -804,19 +866,26 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
             return [], [], ["Interrupted"]
 
     report, failures, errors = [], [], []
-    for day in days:
-        points, code, _ = results[day, "head"]
-        if code and "base" in sides:
-            points, code, _ = results[day, "base"]
-        report.append(f"{day}: {capture_gaps(day, [] if code else points)}")
-    for (day, side), (points, code, seconds) in results.items():
-        report.append(f"{day} {side} {sides[side]}: {seconds:.1f}s")
+    problems_by_side = {}
+    for (day, side), (points, code, _, journal_errors) in results.items():
         other = results[day, "base"][0] if side == "head" and "base" in sides else None
-        problems = incomplete(points, expected=case_times(filtered[day]),
-                              other=other, returncode=code)
+        problems_by_side[day, side] = journal_errors + incomplete(
+            points, expected=case_times(filtered[day]), other=other, returncode=code,
+        )
+    for day in days:
+        points, code, _, journal_errors = results[day, "head"]
+        if (code or journal_errors) and "base" in sides:
+            points, code, _, journal_errors = results[day, "base"]
+        gaps = capture_gaps(day, [] if code or journal_errors else points)
+        report.append(f"{day}: {gaps}")
+    for (day, side), (points, _, seconds, _) in results.items():
+        report.append(f"{day} {side} {sides[side]}: {seconds:.1f}s")
+        problems = problems_by_side[day, side]
         errors.extend(f"{day} {side}: {problem}" for problem in problems)
-        if other is not None and "Checkpoint tables differ" not in problems:
-            report.extend([day, *compare(other, points)])
+        if side == "head" and "base" in sides:
+            complete = not problems and not problems_by_side[day, "base"]
+            base = results[day, "base"][0]
+            report.extend([day, *compare(base, points, complete=complete)])
         if "base" in sides:
             continue
         report.append(f"Rejected submissions: {dict(rejected(points))}")
@@ -827,8 +896,12 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
                 if row is not None:
                     actual = row.get("trades", {}).get(case["id"])
                     label = f"{case['id']} {trade['at']}"
-                    if actual is None:
-                        errors.append(f"{label}: missing trade result")
+                    reason = (
+                        "missing trade result" if actual is None
+                        else actual.get("incomplete")
+                    )
+                    if reason:
+                        errors.append(f"{label}: {reason}")
                         problems.append(label)
                     elif bad := check_trade(trade, actual):
                         step, want, got = bad

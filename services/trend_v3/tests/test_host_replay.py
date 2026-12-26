@@ -175,7 +175,7 @@ def test_n3_incomplete_takes_precedence(replay, monkeypatch):
         ok | dict(record_hours=["06T16", "06T19", "07T15"], frame_time_replacements=2),
         point(f"{DAY}T13:54+08:00", frame_time_replacements=1),
     ]
-    monkeypatch.setattr(replay, "isolated_run", lambda *args: (checkpoints, 0, 0.0))
+    monkeypatch.setattr(replay, "isolated_run", lambda *args: (checkpoints, 0, 0.0, []))
     report, _, _ = replay.run_batch(
         ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
         {"head": "head", "base": "base"}, [], None,
@@ -184,6 +184,64 @@ def test_n3_incomplete_takes_precedence(replay, monkeypatch):
         f"{DAY}: Hours without records: 06T17-06T18, 06T20-07T14; "
         "Frames with substituted time: 3"
     ]
+
+
+def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch):
+    times = [AT, f"{DAY}T14:36+08:00", f"{DAY}T14:58+08:00"]
+    checkpoints = [
+        point(at, record_hours=["07T13"], submissions=[
+            {"group": "甲类", "status": "complete", "accepted": True}
+        ])
+        for at in times
+    ]
+    start, end = {"schedule": times}, {"complete": True}
+    whole = [start, *checkpoints, end]
+    assert replay.read_checkpoints(whole) == (checkpoints, [])
+    def run_journal(journal):
+        points, errors = replay.read_checkpoints(journal)
+        return points, 0, 0.0, errors
+
+    for journal, missing in (
+        ([start, checkpoints[0], checkpoints[2], end], times[1]),
+        ([start, *checkpoints[:2], end], times[2]),
+        (whole[1:], "schedule"),
+        (whole[:-1], "completion"),
+    ):
+        result = run_journal(journal)
+        monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
+        report, failures, errors = replay.run_batch(
+            ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+            {"head": "head", "base": "base"}, [], None,
+        )
+        assert replay.exit_code(failures, errors) == 2
+        for side in ("head", "base"):
+            label = f"{DAY} {side}:"
+            assert any(label in error and missing in error for error in errors)
+        assert "No differences" not in report
+
+
+def test_n3_incomplete_comparison_keeps_known_differences(replay, monkeypatch):
+    base = point(record_hours=["07T13"])
+    head = base | {
+        "submissions": [{"group": "甲类", "status": "complete", "accepted": True}]
+    }
+    sides = {"head": [head], "base": [base]}
+    monkeypatch.setattr(
+        replay, "isolated_run", lambda *args: (sides[args[4]], 0, 0.0, [])
+    )
+    report, failures, errors = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert replay.exit_code(failures, errors) == 2
+    assert "No differences" not in report
+    head["text"] = ["changed reader text"]
+    sides["head"].insert(0, point(f"{DAY}T13:50+08:00", record_hours=["07T13"]))
+    report, _, _ = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert "+changed reader text" in report
 
 
 def test_n4_match_original_by_fields_then_write_order(replay):
@@ -309,6 +367,15 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
         "display_synced": True,
     }
     assert replay.check_trade(trade, good) is None
+    wrong_code = good | {
+        "plan": [[CODE, "SH.600002", 2000, True]],
+        "orders": [["SH.600002", 2000, "BUY", "SIMULATE", "fake-2"]],
+        "ledger": [[CODE, "filled", 2000, "fake-2", AT]],
+    }
+    failure = replay.check_trade(trade, wrong_code)
+    assert failure and failure[0] == "plan"
+    with pytest.raises(ValueError, match="A-share"):
+        replay.check_trade(trade | {"codes": ["600001.HK"]}, good)
     smaller = {
         "plan": [[CODE, BROKER_CODE, 1000, True]],
         "orders": [[BROKER_CODE, 1000, "BUY", "SIMULATE", "fake-1"]],
@@ -339,6 +406,71 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
         assert failure and failure[0] == step
 
 
+def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_path):
+    from trend_v3 import paper_approval
+
+    initial = {"plan_id": "plan", "revision": "v01", "wave_ready": True, "items": [
+        {"item_id": "one", "approve_token": "token", "issued_at": AT, "expires_at": AT}
+    ]}
+    reports = iter([
+        initial | {"display_synced": False},
+        initial | {"display_synced": True, "items": []},
+    ])
+    calls = []
+    database = tmp_path / "state.sqlite3"
+
+    class Approval:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def inspect_report(self, day):
+            calls.append(day)
+            return next(reports)
+
+        def _current(self, day):
+            return [{"lines": [{"item": "one", "instrument_id": CODE,
+                                "code": BROKER_CODE, "quantity": 2000}]}]
+
+        def decide(self, **kwargs):
+            return {"status": "ok"}
+
+        def dispatch_due_openings(self, day):
+            pass
+
+        def reconcile_active_orders(self, day):
+            with closing(sqlite3.connect(database)) as db:
+                db.execute(
+                    "CREATE TABLE attempts (item, state, filled, order_id, reconciled)"
+                )
+
+        def pending_receipt_days(self):
+            return []
+
+    monkeypatch.setattr(paper_approval, "ApprovalService", Approval)
+    actual = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+    assert "display_synced" in actual.get("incomplete", "")
+    assert calls == [DAY]
+
+    trade = {"at": AT, "codes": [CODE], "quantity": 2000}
+    checkpoint = point(record_hours=["07T13"], trades={"C1": actual}, submissions=[
+        {"group": "甲类", "status": "complete", "accepted": True}
+    ])
+    result = ([checkpoint], 0, 0.0, [])
+    monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
+    case = report_case(completed=["甲类"]) | {"trade": trade}
+    report, failures, errors = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY], {"head": "head"},
+        [case], None,
+    )
+    assert not failures and replay.exit_code(failures, errors) == 2
+    assert "C1: INCOMPLETE" in report
+    assert any("initial trade display_synced" in error for error in errors)
+
+    reports = iter([{"wave_ready": True, "plan_id": None}])
+    empty = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+    assert "incomplete" not in empty and replay.check_trade(trade, empty)[0] == "plan"
+
+
 def test_n7_fake_sdk_round_trips_through_real_futu_adapter(replay):
     from trend_v3.paper_futu import FutuPaperBroker
 
@@ -367,6 +499,15 @@ def test_n7_fake_sdk_round_trips_through_real_futu_adapter(replay):
     assert (order["state"], order["filled"]) == ("filled", 2000)
     assert broker.find_order(line, "test-token", order["id"], 2000) == order
     assert broker.snapshot()[account]["positions"]
+    assert broker.capacity(line | {"reference_price": "10"}) == 100000
+    methods = (
+        sdk.accinfo_query, sdk.position_list_query, sdk.order_list_query,
+        sdk.history_order_list_query, sdk.acctradinginfo_query, sdk.place_order,
+    )
+    for method in methods:
+        for account_id, env in ((43, "SIMULATE"), (42, "REAL")):
+            with pytest.raises(ValueError, match="simulation account"):
+                method(acc_id=account_id, trd_env=env, code=BROKER_CODE, qty=2000)
     rows = broker.planning_quote(
         "request_trading_days", code=BROKER_CODE, start="2026-01-06", end="2026-01-06"
     )
