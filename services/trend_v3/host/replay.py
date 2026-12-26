@@ -890,6 +890,7 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
             continue
         report.append(f"Rejected submissions: {dict(rejected(points))}")
         for case in filtered[day]:
+            case_incomplete = bool(problems)
             case_errors = check_case(case, points)
             if trade := case.get("trade"):
                 row = next((row for row in points if row["at"] == trade["at"]), None)
@@ -902,13 +903,15 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
                     )
                     if reason:
                         errors.append(f"{label}: {reason}")
-                        problems.append(label)
+                        case_incomplete = True
                     elif bad := check_trade(trade, actual):
                         step, want, got = bad
                         label += f" {step}"
                         case_errors.append(f"{label}: want {want!r}, got {got!r}")
             failures.extend(case_errors)
-            status = "FAIL" if case_errors else ("INCOMPLETE" if problems else "PASS")
+            status = "FAIL" if case_errors else (
+                "INCOMPLETE" if case_incomplete else "PASS"
+            )
             report.append(f"{case['id']}: {status}")
     return report, failures, errors
 

@@ -452,19 +452,31 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
     assert calls == [DAY]
 
     trade = {"at": AT, "codes": [CODE], "quantity": 2000}
-    checkpoint = point(record_hours=["07T13"], trades={"C1": actual}, submissions=[
-        {"group": "甲类", "status": "complete", "accepted": True}
-    ])
+    checkpoint = point(
+        record_hours=["07T13"],
+        trades={"C1": actual},
+        candidates=[CODE],
+        submissions=[{"group": "甲类", "status": "complete", "accepted": True}],
+    )
     result = ([checkpoint], 0, 0.0, [])
     monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
-    case = report_case(completed=["甲类"]) | {"trade": trade}
-    report, failures, errors = replay.run_batch(
+    cases = [
+        report_case(completed=["甲类"]) | {"trade": trade},
+        report_case(candidates=[CODE]) | {"id": "C4"},
+    ]
+    args = (
         ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY], {"head": "head"},
-        [case], None,
+        cases, None,
     )
+    report, failures, errors = replay.run_batch(*args)
     assert not failures and replay.exit_code(failures, errors) == 2
     assert "C1: INCOMPLETE" in report
+    assert "C4: PASS" in report
     assert any("initial trade display_synced" in error for error in errors)
+
+    checkpoint["errors"] = ["daily capture incomplete"]
+    report, _, _ = replay.run_batch(*args)
+    assert "C1: INCOMPLETE" in report and "C4: INCOMPLETE" in report
 
     for report in (
         {"wave_ready": True, "plan_id": None},
