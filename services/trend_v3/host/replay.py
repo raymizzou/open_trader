@@ -1031,6 +1031,12 @@ def main():
             if any(p.resolve() != p for p in (root, root / "days", root / "runs")):
                 raise ValueError("Replay paths must stay inside the replay directory")
         if args.export:
+            if sys.version_info < (3, 12):
+                if os.getenv("TREND_REPLAY_EXPORT_REEXEC"):
+                    raise ValueError("Replay export requires Python 3.12 or later")
+                python = os.getenv("TREND_REPLAY_PYTHON", PYTHON)
+                env = dict(os.environ, TREND_REPLAY_EXPORT_REEXEC="1")
+                os.execvpe(python, [python, str(script), *sys.argv[1:]], env)
             if date.fromisoformat(args.export).isoformat() != args.export:
                 raise ValueError("Expected an ISO report day")
             sys.path.insert(0, str(script.parents[1] / "src"))

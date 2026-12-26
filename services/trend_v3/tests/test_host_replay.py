@@ -636,6 +636,47 @@ def test_fixture_export_rejects_days_without_submissions(replay, tmp_path, froze
     assert not (directory / f"{DAY}.json").exists()
 
 
+def test_export_reexecutes_old_python_only_once(replay, monkeypatch, tmp_path, capsys):
+    import sys
+
+    interpreter = "/synthetic/python3.12"
+    marker = "TREND_REPLAY_EXPORT_REEXEC"
+    calls, exported = [], []
+
+    def exec_python(executable, argv, env):
+        calls.append((executable, argv, env[marker]))
+        raise OSError("synthetic exec")
+
+    def export(saved, day, directory):
+        exported.append((saved, day, directory))
+        return directory / f"{day}.json"
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(sys, "argv", [str(ENTRY), "--export", DAY])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(replay.os, "umask", lambda _: 0o77)
+    monkeypatch.setattr(replay.os, "execvpe", exec_python)
+    monkeypatch.setattr(replay, "export_day", export)
+    monkeypatch.setenv("TREND_REPLAY_PYTHON", interpreter)
+    monkeypatch.delenv(marker, raising=False)
+
+    assert replay.main() == 2
+    assert calls == [(interpreter, [interpreter, str(ENTRY), "--export", DAY], "1")]
+    assert not exported
+
+    monkeypatch.setenv(marker, "1")
+    capsys.readouterr()
+    assert replay.main() == 2
+    assert "Python 3.12 or later" in capsys.readouterr().out
+    assert len(calls) == 1 and not exported
+
+    monkeypatch.setattr(sys, "version_info", (3, 12, 0))
+    assert replay.main() == 0
+    assert len(calls) == 1 and len(exported) == 1
+
+
 def test_fixture_placeholder_is_a_deterministic_valid_png(replay):
     import struct
     import zlib
