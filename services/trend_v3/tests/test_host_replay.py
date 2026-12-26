@@ -1,0 +1,585 @@
+import importlib.util
+import json
+import sqlite3
+from contextlib import closing
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+DAY = "2026-01-07"
+AT = f"{DAY}T13:52+08:00"
+CODE = "600001.SH"
+BROKER_CODE = "SH.600001"
+SERVICE = Path(__file__).resolve().parents[1]
+ENTRY = SERVICE / "host/replay.py"
+
+
+def module_at(name, filename):
+    spec = importlib.util.spec_from_file_location(name, filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def parse():
+    return module_at("replay_html_dom", SERVICE / "report_entry/html_dom.py").Parser
+
+
+@pytest.fixture(scope="module")
+def replay():
+    if not ENTRY.is_file():
+        return None
+    return module_at("host_replay", ENTRY)
+
+
+@pytest.fixture(autouse=True)
+def no_subprocess(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("replay unit tests must not launch a subprocess")
+
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+
+
+def reader(*lines):
+    return (
+        '<section id="short"><details class="class-row">'
+        '<span class="class-name">甲类</span>'
+        '<div class="entry-positive"><h4 class="reader-name">'
+        '600001.SH <span>· 甲股</span></h4></div>'
+        "</details></section>"
+        '<section id="long"><details class="class-row">'
+        '<span class="class-name">乙类</span>'
+        "</details></section>" + "".join(f"<p>{line}</p>" for line in lines)
+    )
+
+
+def point(at=AT, **overrides):
+    return {
+        "at": at,
+        "publish": "published",
+        "completed": ["甲类"],
+        "submissions": [],
+        "text": ["甲类", "乙类"],
+        "plan": {"display_synced": True},
+    } | overrides
+
+
+def report_case(**fields):
+    return {
+        "id": "C1",
+        "title": "合成用例",
+        "issue": 754,
+        "day": DAY,
+        "checks": [{"at": AT, **fields}],
+    }
+
+
+def test_n1_compare_tracks_transient_and_ordered_changes(replay):
+    assert replay is not None, "offline replay comparison entry point is missing"
+    previous_day = "2026-01-06"
+    observed = [
+        f"{previous_day}T16:59:21+08:00",
+        f"{previous_day}T17:01:42+08:00",
+        f"{previous_day}T17:05:10+08:00",
+    ]
+    schedule = replay.schedule(DAY, map(datetime.fromisoformat, observed))
+    checkpoints = [at.isoformat(timespec="minutes") for at in schedule]
+    assert checkpoints == [
+        f"{previous_day}T{time}+08:00"
+        for time in ("17:00", "17:02", "17:06", "17:44", "17:46", "17:50")
+    ]
+    plan_times = {
+        at.isoformat(timespec="minutes"): check.isoformat(timespec="minutes")
+        for at, check in schedule.items()
+    }
+    assert plan_times[f"{previous_day}T17:02+08:00"] == f"{previous_day}T17:03+08:00"
+    assert plan_times[f"{previous_day}T17:50+08:00"] == f"{previous_day}T17:51+08:00"
+
+    times = [f"{DAY}T13:{minute}+08:00" for minute in ("50", "52", "54", "56", "58")]
+    left = [
+        point(at, text=["甲", "乙", "乙", "行情截至 2026-01-06"], candidates=[CODE])
+        for at in times
+    ]
+    right = deepcopy(left)
+    for row in right[1:3]:
+        row.update(
+            completed=["乙类"], text=["乙", "甲", "行情截至 2026-01-07"], candidates=[]
+        )
+    right[-1]["completed"] = []
+    summary = "\n".join(replay.compare(left, right))
+    assert times[0] not in summary and times[3] not in summary
+    assert all(at in summary for at in (times[1], times[2], times[-1]))
+    assert summary.count("candidates") == 1
+    assert "-乙" in summary and "+乙" in summary
+    assert "-行情截至 2026-01-06" in summary and "+行情截至 2026-01-07" in summary
+
+
+def test_n2_equal_report_ignores_only_edition_and_cutoff(replay, parse):
+    assert replay is not None, "offline replay report comparison is missing"
+    one = replay.reader_view(
+        reader(f"日报 {DAY} v04", f"截至 {AT}", "行情截至 2026-01-06"), parse
+    )
+    two = replay.reader_view(
+        reader(f"日报 {DAY} v05", f"截至 {DAY}T13:56+08:00", "行情截至 2026-01-06"),
+        parse,
+    )
+    assert one["text"] == two["text"]
+    assert "行情截至 2026-01-06" in one["text"]
+    left = [point(**one)]
+    right = [point(**two)]
+    assert "No differences" in "\n".join(replay.compare(left, right))
+
+
+def test_n3_incomplete_takes_precedence(replay, monkeypatch):
+    assert replay is not None, "offline replay completeness check is missing"
+    ok = point(submissions=[{"group": "甲类", "status": "complete", "accepted": True}])
+    for field, value, reason in [
+        ("errors", ["collection command exited 1"], "collection command"),
+        ("errors", ["missing original submission"], "missing original"),
+        ("errors", ["missing frame"], "missing frame"),
+        (
+            "submissions",
+            [{"group": "甲类", "status": "unverified", "accepted": False}],
+            "accepted",
+        ),
+        ("publish", "failed", "publication"),
+        ("plan", {"error": "inspection failed"}, "inspection failed"),
+        ("plan", {"wave_ready": True, "display_synced": False}, "display_synced"),
+        ("text", [], "report"),
+    ]:
+        errors = replay.incomplete([ok | {field: value}], expected=[AT])
+        assert any(reason in error for error in errors), (field, errors)
+        assert replay.exit_code(["case failed"], errors) == 2
+    assert replay.incomplete([ok], expected=[AT]) == []
+    assert (
+        replay.incomplete(
+            [point(f"{DAY}T13:50+08:00", publish="no_capture", text=[]), ok]
+        )
+        == []
+    )
+    assert replay.incomplete([ok, point(publish="no_capture", text=[])])
+    missing_at = f"{DAY}T13:54+08:00"
+    case = report_case(completed=["甲类"])
+    trade = {"at": missing_at, "codes": [CODE], "quantity": 2000}
+    for expected in ([missing_at], replay.case_times([case | {"trade": trade}])):
+        errors = replay.incomplete([ok], expected=expected)
+        assert missing_at in str(errors)
+        assert replay.exit_code([], errors) == 2
+    assert replay.exit_code([], replay.incomplete([ok], other=[point("lost")])) == 2
+    assert replay.exit_code([], replay.incomplete([ok], returncode=3)) == 2
+
+    checkpoints = [
+        ok | dict(record_hours=["06T16", "06T19", "07T15"], frame_time_replacements=2),
+        point(f"{DAY}T13:54+08:00", frame_time_replacements=1),
+    ]
+    monkeypatch.setattr(replay, "isolated_run", lambda *args: (checkpoints, 0, 0.0, []))
+    report, _, _ = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert [line for line in report if "Hours without records" in line] == [
+        f"{DAY}: Hours without records: 06T17-06T18, 06T20-07T14; "
+        "Frames with substituted time: 3"
+    ]
+
+
+def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch):
+    times = [AT, f"{DAY}T14:36+08:00", f"{DAY}T14:58+08:00"]
+    checkpoints = [
+        point(at, record_hours=["07T13"], submissions=[
+            {"group": "甲类", "status": "complete", "accepted": True}
+        ])
+        for at in times
+    ]
+    start, end = {"schedule": times}, {"complete": True}
+    whole = [start, *checkpoints, end]
+    assert replay.read_checkpoints(whole) == (checkpoints, [])
+    def run_journal(journal):
+        points, errors = replay.read_checkpoints(journal)
+        return points, 0, 0.0, errors
+
+    for journal, missing in (
+        ([start, checkpoints[0], checkpoints[2], end], times[1]),
+        ([start, *checkpoints[:2], end], times[2]),
+        (whole[1:], "schedule"),
+        (whole[:-1], "completion"),
+    ):
+        result = run_journal(journal)
+        monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
+        report, failures, errors = replay.run_batch(
+            ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+            {"head": "head", "base": "base"}, [], None,
+        )
+        assert replay.exit_code(failures, errors) == 2
+        for side in ("head", "base"):
+            label = f"{DAY} {side}:"
+            assert any(label in error and missing in error for error in errors)
+        assert "No differences" not in report
+
+
+def test_n3_incomplete_comparison_keeps_known_differences(replay, monkeypatch):
+    base = point(record_hours=["07T13"])
+    head = base | {
+        "submissions": [{"group": "甲类", "status": "complete", "accepted": True}]
+    }
+    sides = {"head": [head], "base": [base]}
+    monkeypatch.setattr(
+        replay, "isolated_run", lambda *args: (sides[args[4]], 0, 0.0, [])
+    )
+    report, failures, errors = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert replay.exit_code(failures, errors) == 2
+    assert "No differences" not in report
+    head["text"] = ["changed reader text"]
+    sides["head"].insert(0, point(f"{DAY}T13:50+08:00", record_hours=["07T13"]))
+    report, _, _ = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert "+changed reader text" in report
+
+
+def test_n4_match_original_by_fields_then_write_order(replay):
+    assert replay is not None, "offline replay submission matcher is missing"
+    record = {
+        "observed_at": AT,
+        "source": "test-board",
+        "rows": [2],
+        "page_timestamp": AT,
+        "target_evidence": {"甲类": {}},
+    }
+    weak = {k: v for k, v in record.items() if k != "target_evidence"} | {"rows": [1]}
+    strong = {k: v for k, v in record.items() if k != "target_evidence"}
+    last = strong | {"sample": "last"}
+    match = replay.match_submission
+    assert match("board_observations", record, [strong]) == strong
+    assert match("board_observations", record, [strong, weak]) == strong
+    assert match("board_observations", record, [strong, weak, last]) == last
+    for unexpected in (
+        strong | {"source": "other"},
+        strong | {"group": "乙类"},
+        strong | {"observed_at": f"{DAY}T13:51+08:00"},
+    ):
+        assert match("board_observations", record, [unexpected]) is None
+    assert replay.capture_options("board_observations", record) == [
+        "--builtin-calendars"
+    ]
+    assert replay.capture_options("member_observations", record) == []
+
+
+def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, parse):
+    assert replay is not None, "offline replay case evaluator is missing"
+    source = reader("行情截至 2026-01-06")
+    position = '<section id="simulation"><details class="class-row">'
+    position += (
+        '<span class="class-name">甲类</span><h4 class="reader-name">600001.SH</h4>'
+    )
+    position += '</details></section><section id="kelly">乙类 600001.SH</section>'
+    plan = {
+        "lines": [{"instrument_id": CODE}],
+        "skipped": [
+            {"instrument_id": "600002.SH", "reason": "broker_disconnected"},
+            {"instrument_id": "600003.SH", "reason": "paper_market_facts_unavailable"},
+            {"instrument_id": "600004.SH", "reason": "wave_not_ready"},
+            {"instrument_id": "600005.SH", "reason": "observation_unverified"},
+        ],
+    }
+    candidates, blocked = replay.plan_candidates(plan)
+    assert candidates == [CODE, "600002.SH", "600003.SH"]
+    assert blocked == [
+        ["600004.SH", "wave_not_ready"],
+        ["600005.SH", "observation_unverified"],
+    ]
+    fields = {
+        "completed": ["甲类"],
+        "completed_has": ["甲类"],
+        "seats": {"short": ["甲类"], "long": ["乙类"]},
+        "openable": {"甲类": [CODE]},
+        "candidates": candidates,
+    }
+    case = report_case(**fields)
+    checkpoint = point(
+        **replay.reader_view(source + position, parse), candidates=candidates
+    )
+    assert replay.load_cases({"cases": [case]}) == [case]
+    checked_in = json.loads((ENTRY.parent / "replay_cases.json").read_text())
+    assert {row["id"] for row in replay.load_cases(checked_in)} == {
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+    }
+    assert replay.check_case(case, [checkpoint]) == []
+    for key, variants in {
+        "completed": [[], ["甲类", "乙类"]],
+        "seats": [
+            {"short": [], "long": ["乙类"]},
+            {"short": ["甲类", "乙类"], "long": ["乙类"]},
+        ],
+        "openable": [{"甲类": []}, {"甲类": [CODE, "600002.SH"]}, {}],
+        "candidates": [candidates[1:], candidates + ["600004.SH"]],
+    }.items():
+        for variant in variants:
+            failures = replay.check_case(case, [checkpoint | {key: variant}])
+            assert failures and AT in str(failures)
+            assert replay.exit_code(failures, []) == 1
+    assert replay.exit_code([], []) == 0
+    only_target = report_case(completed_has=["甲类"])
+    assert (
+        replay.check_case(only_target, [checkpoint | {"completed": ["甲类", "乙类"]}])
+        == []
+    )
+    assert replay.check_case(only_target, [checkpoint | {"completed": ["乙类"]}])
+    for html in (
+        position,
+        "",
+        source.replace("entry-positive", "entry-watch") + position,
+    ):
+        assert replay.check_case(case, [checkpoint | replay.reader_view(html, parse)])
+    for invalid in (
+        [],
+        [report_case(unknown=[])],
+        [report_case()],
+        [case | {"checks": []}],
+    ):
+        with pytest.raises(ValueError):
+            replay.load_cases({"cases": invalid})
+
+
+def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay):
+    assert replay is not None, "offline replay trade evaluator is missing"
+    trade = {"at": AT, "codes": [CODE], "quantity": 2000}
+    good = {
+        "plan": [[CODE, BROKER_CODE, 2000, True]],
+        "approvals": [["ok", False]],
+        "orders": [[BROKER_CODE, 2000, "BUY", "SIMULATE", "fake-1"]],
+        "duplicates": [["ok", True]],
+        "after_duplicate": 1,
+        "after_dispatch": 1,
+        "pending": [],
+        "ledger": [[CODE, "filled", 2000, "fake-1", AT]],
+        "display": [[CODE, "全部成交"]],
+        "display_synced": True,
+    }
+    assert replay.check_trade(trade, good) is None
+    wrong_code = good | {
+        "plan": [[CODE, "SH.600002", 2000, True]],
+        "orders": [["SH.600002", 2000, "BUY", "SIMULATE", "fake-2"]],
+        "ledger": [[CODE, "filled", 2000, "fake-2", AT]],
+    }
+    failure = replay.check_trade(trade, wrong_code)
+    assert failure and failure[0] == "plan"
+    with pytest.raises(ValueError, match="A-share"):
+        replay.check_trade(trade | {"codes": ["600001.HK"]}, good)
+    smaller = {
+        "plan": [[CODE, BROKER_CODE, 1000, True]],
+        "orders": [[BROKER_CODE, 1000, "BUY", "SIMULATE", "fake-1"]],
+        "ledger": [[CODE, "filled", 1000, "fake-1", AT]],
+    }
+    for step, changes in [
+        ("order", {"orders": []}),
+        ("order", {"orders": good["orders"] * 2}),
+        ("plan", smaller),
+        ("fill", {"ledger": [[CODE, "active", 0, "fake-1", None]]}),
+        ("fill", {"ledger": [[CODE, "filled", 2000, "fake-1", None]]}),
+        ("fill", {"ledger": [[CODE, "filled", 2000, "other", AT]]}),
+        ("duplicate", {"duplicates": [["error: failed", False]]}),
+        ("duplicate", {"error": ["duplicate", "approve raised"]}),
+        (
+            "approval",
+            {
+                "approvals": [["failed", False]],
+                "error": ["duplicate", "approve raised"],
+            },
+        ),
+        ("duplicate", {"after_dispatch": 2}),
+        ("order", {"orders": [[BROKER_CODE, 2000, "BUY", "REAL", "fake-1"]]}),
+        ("approval", {"approvals": [["ok", True]]}),
+        ("report", {"display_synced": False}),
+    ]:
+        failure = replay.check_trade(trade, good | changes)
+        assert failure and failure[0] == step
+
+
+def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_path):
+    from trend_v3 import paper_approval
+
+    initial = {"plan_id": "plan", "revision": "v01", "wave_ready": True, "items": [
+        {"item_id": "one", "approve_token": "token", "issued_at": AT, "expires_at": AT}
+    ]}
+    reports = iter([
+        initial | {"display_synced": False},
+        initial | {"display_synced": True, "items": []},
+    ])
+    calls = []
+    database = tmp_path / "state.sqlite3"
+
+    class Approval:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def inspect_report(self, day):
+            calls.append(day)
+            return next(reports)
+
+        def _current(self, day):
+            return [{"lines": [{"item": "one", "instrument_id": CODE,
+                                "code": BROKER_CODE, "quantity": 2000}]}]
+
+        def decide(self, **kwargs):
+            return {"status": "ok"}
+
+        def dispatch_due_openings(self, day):
+            pass
+
+        def reconcile_active_orders(self, day):
+            with closing(sqlite3.connect(database)) as db:
+                db.execute(
+                    "CREATE TABLE attempts (item, state, filled, order_id, reconciled)"
+                )
+
+        def pending_receipt_days(self):
+            return []
+
+    monkeypatch.setattr(paper_approval, "ApprovalService", Approval)
+    actual = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+    assert "display_synced" in actual.get("incomplete", "")
+    assert calls == [DAY]
+
+    trade = {"at": AT, "codes": [CODE], "quantity": 2000}
+    checkpoint = point(
+        record_hours=["07T13"],
+        trades={"C1": actual},
+        candidates=[CODE],
+        submissions=[{"group": "甲类", "status": "complete", "accepted": True}],
+    )
+    result = ([checkpoint], 0, 0.0, [])
+    monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
+    cases = [
+        report_case(completed=["甲类"]) | {"trade": trade},
+        report_case(candidates=[CODE]) | {"id": "C4"},
+    ]
+    args = (
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY], {"head": "head"},
+        cases, None,
+    )
+    report, failures, errors = replay.run_batch(*args)
+    assert not failures and replay.exit_code(failures, errors) == 2
+    assert "C1: INCOMPLETE" in report
+    assert "C4: PASS" in report
+    assert any("initial trade display_synced" in error for error in errors)
+
+    checkpoint["errors"] = ["daily capture incomplete"]
+    report, _, _ = replay.run_batch(*args)
+    assert "C1: INCOMPLETE" in report and "C4: INCOMPLETE" in report
+
+    for report in (
+        {"wave_ready": True, "plan_id": None},
+        initial | {"wave_ready": False, "display_synced": False},
+    ):
+        reports = iter([report])
+        empty = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+        assert "incomplete" not in empty
+        assert replay.check_trade(trade, empty)[0] == "plan"
+
+
+def test_n7_fake_sdk_round_trips_through_real_futu_adapter(replay):
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    assert replay is not None, "offline replay fake SDK is missing"
+    clock = lambda: datetime.fromisoformat(AT)  # noqa: E731
+    sdk = replay.FakeSDK(clock)
+    broker = FutuPaperBroker(replay.FUTU_CONFIG, sdk=sdk, clock=clock)
+    assert len(replay.FUTU_CONFIG["accounts"]) == 1
+    (account,) = replay.FUTU_CONFIG["accounts"]
+    snapshot = broker.snapshot()[account]
+    assert snapshot["available"] == 1_000_000 and snapshot["positions"] == []
+    line = {
+        "account": account,
+        "account_identity": snapshot["identity"],
+        "market": "SH",
+        "product": "stock",
+        "currency": "CNY",
+        "direction": "long",
+        "multiplier": "1",
+        "order_type": "MARKET",
+        "code": BROKER_CODE,
+        "session_date": DAY,
+        "closes_at": AT,
+    }
+    order = broker.place_market(line, 2000, "test-token")
+    assert (order["state"], order["filled"]) == ("filled", 2000)
+    assert broker.find_order(line, "test-token", order["id"], 2000) == order
+    assert broker.snapshot()[account]["positions"]
+    assert broker.capacity(line | {"reference_price": "10"}) == 100000
+    methods = (
+        sdk.accinfo_query, sdk.position_list_query, sdk.order_list_query,
+        sdk.history_order_list_query, sdk.acctradinginfo_query, sdk.place_order,
+    )
+    for method in methods:
+        for account_id, env in ((43, "SIMULATE"), (42, "REAL")):
+            with pytest.raises(ValueError, match="simulation account"):
+                method(acc_id=account_id, trd_env=env, code=BROKER_CODE, qty=2000)
+    rows = broker.planning_quote(
+        "request_trading_days", code=BROKER_CODE, start="2026-01-06", end="2026-01-06"
+    )
+    assert rows == [{"time": "2026-01-06", "trade_date_type": "WHOLE"}]
+    with pytest.raises(ValueError, match="stock|market"):
+        broker.planning_quote("get_market_snapshot", code_list=["US.TEST"])
+
+
+def test_n8_freeze_discovery_plan_pointer_scope_and_owned_cleanup(replay, tmp_path):
+    assert replay is not None, "offline replay snapshot tools are missing"
+    older, newer = "2026-01-06", "2026-01-08"
+    config, source, root = (tmp_path / name for name in ("config", "source", "replay"))
+    state = config / "daily-state"
+    inbox = source / "reports/_evidence" / DAY / "inbox"
+    state.mkdir(parents=True)
+    inbox.mkdir(parents=True)
+    (state / f"{DAY}.launch.json").write_text(json.dumps({"launch": "synthetic"}))
+    now = datetime.fromisoformat(f"{DAY}T16:00+08:00")
+
+    def copy(source, destination):
+        from shutil import copytree
+
+        copytree(source, destination, dirs_exist_ok=True)
+
+    with pytest.raises(ValueError, match="original"):
+        replay.freeze_day(root, config, source, DAY, now, copy)
+    (inbox / "submit.json").write_text(json.dumps({"observed_at": AT, "rows": [{}]}))
+    with pytest.raises(ValueError, match="ended"):
+        replay.freeze_day(root, config, source, DAY, datetime.fromisoformat(AT), copy)
+    frozen = replay.freeze_day(root, config, source, DAY, now, copy)
+    assert replay.replay_days(root) == [DAY]
+    assert frozen.stat().st_mode & 0o777 == 0o700
+    assert (frozen / "reports/_evidence" / DAY / "inbox/submit.json").is_file()
+    with pytest.raises(FileExistsError):
+        replay.freeze_day(root, config, source, DAY, now, copy)
+
+    ledger = tmp_path / "plans.sqlite3"
+    with closing(sqlite3.connect(ledger)) as db, db:
+        db.execute("CREATE TABLE current_plan (report_day TEXT)")
+        db.executemany(
+            "INSERT INTO current_plan VALUES (?)", [(older,), (DAY,), (newer,)]
+        )
+        db.execute("CREATE TABLE plans (id TEXT)")
+        db.execute("INSERT INTO plans VALUES ('historical')")
+    replay.clear_current_plans(ledger, DAY)
+    with closing(sqlite3.connect(ledger)) as db:
+        assert db.execute("SELECT report_day FROM current_plan").fetchall() == [
+            (older,)
+        ]
+        assert db.execute("SELECT id FROM plans").fetchall() == [("historical",)]
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    link = owned / "alias"
+    link.hardlink_to(ledger)
+    owned.chmod(0o500)
+    before = ledger.stat().st_mode
+    replay.cleanup(owned)
+    assert not owned.exists() and ledger.stat().st_mode == before and frozen.exists()

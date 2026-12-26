@@ -1,0 +1,992 @@
+"""Replay frozen Trend V3 evidence on an isolated macOS host."""
+
+import argparse
+import hashlib
+import html as markup
+import json
+import os
+import re
+import runpy
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from difflib import unified_diff
+from io import StringIO
+from itertools import groupby
+from pathlib import Path
+from tempfile import mkdtemp
+from threading import Event
+from time import monotonic
+
+TAIPEI = timezone(timedelta(hours=8))
+MINUTE = timedelta(minutes=1)
+CONFIG = Path(".config/trend-animals")
+DATA = Path(".local/share/trend-animals")
+ROOT = Path(".local/share/trend-replay")
+PYTHON = "/opt/homebrew/opt/python@3.12/libexec/bin/python3"
+RELEASES = ("skill-releases", "private-entry-releases")
+LEDGER = Path(".paper-entry/state.sqlite3")
+CHECKS = {"completed", "completed_has", "seats", "openable", "candidates"}
+OFFLINE_REASONS = {"broker_disconnected", "paper_market_facts_unavailable"}
+
+
+def window(day):
+    end = datetime.combine(date.fromisoformat(day), datetime.min.time(), TAIPEI)
+    end += timedelta(hours=16)
+    return end - timedelta(days=1), end
+
+
+def schedule(day, observations):
+    start, end = window(day)
+    rounds = set()
+    for at in observations:
+        at = at.astimezone(TAIPEI)
+        cutoff = at.replace(minute=at.minute - at.minute % 2, second=0, microsecond=0)
+        if start <= at < end:
+            rounds.add(cutoff + 2 * MINUTE)
+    checkpoints = rounds | {at + 44 * MINUTE for at in rounds}
+    return {at: at + MINUTE for at in sorted(checkpoints) if at < end}
+
+
+def reader_view(html, parse):
+    document = parse(html).root
+    seats = {"short": [], "long": []}
+    openable = {}
+    for panel in document.all("section"):
+        direction = panel.attrs.get("id")
+        if direction not in seats:
+            continue
+        for group in panel.all("details", "class-row"):
+            name, = group.all(cls="class-name")
+            label = name.text().strip()
+            seats[direction].append(label)
+            for opening in group.all(cls="entry-positive"):
+                cards = openable.setdefault(label, [])
+                for title in opening.all("h4", "reader-name"):
+                    own = "".join(part for part in title.children if type(part) is str)
+                    cards.append(own.split()[0])
+    html = re.sub(r"(?is)<(style|script)\b.*?</\1>|<!--.*?-->", "", html)
+    text = re.sub(r"(日报 \d{4}-\d{2}-\d{2} )v\d+\b", r"\1v*", html)
+    text = re.sub(r"(?<!行情)截至 \d{4}-\d{2}-\d{2}T[\d:.+-]+Z?", "截至 *", text)
+    return {"seats": seats, "openable": openable,
+            "text": [" ".join(markup.unescape(part).split())
+                     for part in re.split(r"<[^>]+>", text) if part.strip()]}
+
+
+def match_submission(kind, record, originals):
+    field = "rows" if kind == "board_observations" else "members"
+    observed = datetime.fromisoformat(record["observed_at"])
+    candidates = (
+        (sum(record[key] == source[key] for key in record.keys() & source.keys()),
+         index, source)
+        for index, source in enumerate(originals)
+        if field in source and datetime.fromisoformat(source["observed_at"]) == observed
+        and all(source.get(key) == record.get(key) for key in ("group", "source"))
+    )
+    return max(candidates, default=(0, 0, None))[2]
+
+
+def capture_options(kind, record):
+    calendar = kind == "board_observations" and record.get("target_evidence")
+    return ["--builtin-calendars"] if calendar else []
+
+
+def plan_candidates(plan):
+    candidates = {row["instrument_id"] for row in plan.get("lines", [])}
+    blocked = set()
+    for row in plan.get("skipped", []) + (plan.get("observations") or []):
+        code, reason = row.get("instrument_id") or row.get("code"), row.get("reason")
+        if code and reason:
+            if reason in OFFLINE_REASONS:
+                candidates.add(code)
+            else:
+                blocked.add((code, reason))
+    return sorted(candidates), [list(row) for row in sorted(blocked)]
+
+
+def rejected(points):
+    return Counter(
+        (row["group"], row["status"], row.get("completed", False))
+        for point in points for row in point["submissions"] if not row["accepted"]
+    )
+
+
+def compare(left, right, *, complete=True):
+    def differences(pair):
+        old, new = pair
+        if old is None or new is None:
+            return []
+        summary = [f"{k}: {old.get(k)!r} -> {new.get(k)!r}"
+                   for k in ("completed", "candidates", "blocked")
+                   if old.get(k) != new.get(k)]
+        text = unified_diff(old["text"], new["text"], "base", "head", lineterm="")
+        return [*summary, *text]
+
+    lines = []
+    base_points = {row["at"]: row for row in left}
+    head_points = {row["at"]: row for row in right}
+    times = sorted(base_points.keys() | head_points.keys())
+    aligned = ((base_points.get(at), head_points.get(at)) for at in times)
+    for changes, runs in groupby(aligned, differences):
+        if changes:
+            times = [old["at"] for old, _ in runs]
+            lines.extend([" — ".join(dict.fromkeys((times[0], times[-1]))), *changes])
+    base, head = rejected(left), rejected(right)
+    if base == head:
+        title = f"Rejected submissions in both: {dict(base)}"
+        if complete and not lines:
+            lines.append("No differences")
+        return [title, *lines]
+    counts = {row: [base[row], head[row]] for row in sorted(base.keys() | head.keys())}
+    return [*lines, f"Rejected submissions (base/head): {counts}"]
+
+
+def incomplete(points, *, expected=(), other=None, returncode=0):
+    errors = [f"Replay process exited {returncode}"] if returncode else []
+    seen, published = set(), False
+    for point in points:
+        at, status, plan = point["at"], point["publish"], point["plan"]
+        errors.extend(f"{at}: {error}" for error in point.get("errors", []))
+        if at in seen:
+            errors.append(f"{at}: duplicate checkpoint")
+        seen.add(at)
+        if status not in ("published", "unchanged", "unchanged_facts") and not (
+            status == "no_capture" and not published
+        ):
+            errors.append(f"{at}: publication {status}")
+        if plan.get("error"):
+            errors.append(f"{at}: {plan['error']}")
+        elif plan.get("wave_ready") and plan.get("display_synced") is not True:
+            errors.append(f"{at}: display_synced is not true")
+        published |= bool(point["text"])
+    if not published:
+        errors.append("No daily report")
+    if not any(row["accepted"] for point in points for row in point["submissions"]):
+        errors.append("No collection submissions accepted")
+    if missing := sorted(set(expected) - seen):
+        errors.append(f"Missing checkpoints: {missing}")
+    if other is not None and [r["at"] for r in points] != [r["at"] for r in other]:
+        errors.append("Checkpoint tables differ")
+    return errors
+
+
+def read_checkpoints(rows):
+    points = [row for row in rows if "at" in row]
+    errors = []
+    schedule = rows[0].get("schedule") if rows else None
+    if not isinstance(schedule, list) or any(
+        not isinstance(at, str) for at in schedule
+    ):
+        errors.append("Missing or invalid checkpoint schedule")
+    elif (actual := [row["at"] for row in points]) != schedule:
+        missing = sorted(set(schedule) - set(actual))
+        unexpected = sorted(set(actual) - set(schedule))
+        errors.append(
+            f"Checkpoints differ from schedule: missing {missing}, extra {unexpected}"
+        )
+    if not rows or rows[-1].get("complete") is not True:
+        errors.append("Missing completion marker")
+    return points, errors
+
+
+def capture_gaps(day, points):
+    if not points:
+        return "Hours without records: unknown; Frames with substituted time: unknown"
+    start, _ = window(day)
+    hours = [(start + timedelta(hours=n)).strftime("%dT%H") for n in range(24)]
+    recorded = set(points[0]["record_hours"])
+    missing = [list(span) for seen, span in groupby(hours, recorded.__contains__)
+               if not seen]
+    ranges = [span[0] if len(span) == 1 else f"{span[0]}-{span[-1]}"
+              for span in missing]
+    count = sum(point.get("frame_time_replacements", 0) for point in points)
+    return f"Hours without records: {', '.join(ranges) or 'none'}; " + (
+        f"Frames with substituted time: {count}"
+    )
+
+
+def exit_code(failures, errors):
+    return 2 if errors else int(bool(failures))
+
+
+def load_cases(value):
+    cases = value["cases"]
+    if not cases:
+        raise ValueError("No replay cases")
+    case_fields = {"id", "title", "issue", "day", "checks", "trade"}
+    for case in cases:
+        if case.keys() - case_fields or not case["checks"]:
+            raise ValueError(f"Invalid case: {case!r}")
+        for check in case["checks"]:
+            fields = check.keys() - {"at"}
+            if not fields or fields - CHECKS:
+                raise ValueError(f"Invalid checkpoint: {check!r}")
+        if "trade" in case:
+            trade = case["trade"]
+            if trade.keys() != {"at", "codes", "quantity"}:
+                raise ValueError(f"Invalid trade: {trade!r}")
+        start, end = window(case["day"])
+        times = map(datetime.fromisoformat, case_times([case]))
+        if any(not start <= at < end for at in times):
+            raise ValueError(f"Checkpoint outside report day: {case['id']}")
+    return cases
+
+
+def case_times(cases):
+    times = {check["at"] for case in cases for check in case["checks"]}
+    return times | {case["trade"]["at"] for case in cases if "trade" in case}
+
+
+def check_case(case, points):
+    failures = []
+    by_time = {datetime.fromisoformat(point["at"]): point for point in points}
+    for check in case["checks"]:
+        at = check["at"]
+        if not (point := by_time.get(datetime.fromisoformat(at))):
+            continue  # Completeness reports absent checkpoints with exit code 2.
+        for key, want in check.items():
+            if key == "at":
+                continue
+            got = point.get(key)
+            if key == "completed_has":
+                got = point["completed"]
+                matches = set(want) <= set(got)
+            elif key == "openable":
+                got = {group: (got or {}).get(group) for group in want}
+                matches = all(value is not None and sorted(value) == sorted(want[group])
+                              for group, value in got.items())
+            elif key == "seats":
+                matches = got == want
+            else:
+                matches = got is not None and sorted(got) == sorted(want)
+            if not matches:
+                failures.append(f"{case['id']} {at} {key}: want {want!r}, got {got!r}")
+    return failures
+
+
+def broker_code(code):
+    match = re.fullmatch(r"(\d{6})\.(SH|SZ)", code)
+    if match is None:
+        raise ValueError(f"Expected an A-share case code, got {code!r}")
+    ticker, market = match.groups()
+    return f"{market}.{ticker}"
+
+
+def check_trade(trade, observed):
+    codes, qty = sorted(trade["codes"]), trade["quantity"]
+    plan = observed.get("plan", [])
+    symbols = {code: broker_code(code) for code in codes}
+    orders = observed.get("orders", [])
+    order_ids = {row[0]: row[4] for row in orders}
+    count = len(codes)
+    buy_orders = sorted((symbol, qty, "BUY", "SIMULATE") for symbol in symbols.values())
+    receipt_rows = observed.get("ledger", [])
+    display_rows = sorted(observed.get("display", []))
+    steps = {
+        "plan": ([(code, symbols[code], qty, True) for code in codes],
+                 sorted((code, symbol, Decimal(str(n)), ready)
+                        for code, symbol, n, ready in plan)),
+        "approval": ([["ok", False]] * count, observed.get("approvals")),
+        "order": (buy_orders, sorted(tuple(row[:4]) for row in orders)),
+        "duplicate": (([["ok", True]] * count, count, count),
+                      (observed.get("duplicates"), observed.get("after_duplicate"),
+                       observed.get("after_dispatch"))),
+        "fill": (([], [(code, "filled", qty, order_ids.get(symbols[code]), True)
+                       for code in codes]),
+                 (observed.get("pending"), sorted(
+                     (code, state, Decimal(str(n or 0)), order_id, bool(reconciled))
+                     for code, state, n, order_id, reconciled in receipt_rows
+                 ))),
+        "report": ((True, [[code, "全部成交"] for code in codes]),
+                   (observed.get("display_synced"), display_rows)),
+    }
+    for step, (expected, actual) in steps.items():
+        if observed.get("error", [None])[0] == step:
+            return step, expected, observed["error"][1]
+        if step == "order" and (
+            len(set(order_ids.values())) != count or not all(order_ids.values())
+        ):
+            return step, "one nonempty, unique order ID per code", orders
+        if actual != expected:
+            return step, expected, actual
+
+
+FUTU_CONFIG = {"port": 11111, "accounts": {
+    "paper-cn": {"id": 42, "category": "securities", "trade_market": "CN",
+                 "currency": "CNY"}
+}}
+
+
+class FakeSDK:
+    def __init__(self, clock):
+        self.clock = clock
+        self.orders = []
+
+    def OpenSecTradeContext(self, *, filter_trdmarket, **_):
+        if filter_trdmarket != "CN":
+            raise ValueError("fake SDK supports only the CN stock market")
+        return self
+
+    def OpenQuoteContext(self, **_):
+        return self
+
+    def close(self):
+        pass
+
+    @staticmethod
+    def stock(code, market=None, stock_type="STOCK"):
+        if (
+            not re.fullmatch(r"(SH|SZ)\.\d{6}", code)
+            or market not in (None, code[:2]) or stock_type != "STOCK"
+        ):
+            raise ValueError("fake SDK supports only A-share stock codes")
+        return code
+
+    def get_acc_list(self):
+        return 0, [{"acc_id": 42, "trd_env": "SIMULATE", "acc_status": "ACTIVE",
+                    "trdmarket_auth": ["CN"], "sim_acc_type": "STOCK",
+                    "acc_type": "CASH"}]
+
+    def request_trading_days(self, *, code, start, end):
+        self.stock(code)
+        today = self.clock().astimezone(TAIPEI).date()
+        if start != end or date.fromisoformat(start) > today:
+            raise ValueError("fake SDK requires one day on or before the replay date")
+        return 0, [{"time": start, "trade_date_type": "WHOLE"}]
+
+    def get_stock_basicinfo(self, *, market, stock_type, code_list):
+        code, = code_list
+        return 0, [{"code": self.stock(code, market, stock_type),
+                    "stock_type": "STOCK", "lot_size": 100,
+                    "suspension": False, "delisting": False}]
+
+    def get_market_snapshot(self, *, code_list):
+        code, = code_list
+        when = self.clock().strftime("%F %T")
+        return 0, [{"code": self.stock(code), "update_time": when,
+                    "last_price": "10", "lot_size": 100, "suspension": False,
+                    "sec_status": "NORMAL"}]
+
+    def get_market_state(self, *, code_list):
+        code, = code_list
+        return 0, [{"code": self.stock(code), "market_state": "AFTERNOON"}]
+
+    @staticmethod
+    def require_account(*, acc_id=None, trd_env=None, **_):
+        if acc_id != 42 or trd_env != "SIMULATE":
+            raise ValueError("fake SDK requires the synthetic simulation account")
+
+    def accinfo_query(self, **params):
+        self.require_account(**params)
+        return 0, [{"currency": "N/A", "net_cash_power": "N/A",
+                    "total_assets": "1000000", "available_funds": "N/A",
+                    "cash": "1000000", "frozen_cash": "0"}]
+
+    def order_list_query(self, *, code=None, **params):
+        self.require_account(**params)
+        return 0, [order for order in self.orders if not code or order["code"] == code]
+
+    def history_order_list_query(self, **params):
+        self.require_account(**params)
+        return 0, []
+
+    def position_list_query(self, *, code=None, **params):
+        return 0, [
+            {"acc_id": 42, "code": order["code"], "currency": "CNH",
+             "qty": order["qty"],
+             "can_sell_qty": 0, "nominal_price": "10", "cost_price": "10",
+             "cost_price_valid": True, "unrealized_pl": "0",
+             "market_val": str(order["qty"] * 10), "position_side": "LONG"}
+            for order in self.order_list_query(code=code, **params)[1]
+        ]
+
+    def acctradinginfo_query(self, *, code, **params):
+        self.require_account(**params)
+        self.stock(code)
+        return 0, [{"max_cash_buy": 100000}]
+
+    def place_order(self, **order):
+        self.require_account(**order)
+        self.stock(order["code"])
+        order.update(order_id=f"fake-{len(self.orders) + 1}", order_status="FILLED_ALL",
+                     dealt_qty=order["qty"], dealt_avg_price="10", currency="CNH")
+        self.orders.append(order)
+        return 0, [order]
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False))
+
+
+def clone(source, destination):
+    subprocess.run(["/bin/cp", "-cRp", source, destination], check=True)
+
+
+def cleanup(path):
+    for directory, _, _ in os.walk(path):
+        owned = Path(directory)
+        if not owned.stat().st_mode & 0o200:
+            owned.chmod(owned.stat().st_mode | 0o200)
+    shutil.rmtree(path)
+
+
+def originals(inbox):
+    files = sorted(inbox.glob("*.json"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+    for path in files:
+        data = read(path)
+        if isinstance(data, dict) and data.get("observed_at") and (
+            {"rows", "members"} & data.keys()
+        ):
+            yield data
+
+
+def freeze_day(root, config, source, day, now, copy=clone):
+    if now < window(day)[1]:
+        raise ValueError(f"{day} has not ended")
+    target = root / "days" / day
+    target.mkdir(mode=0o700, parents=True)
+    try:
+        if not any(originals(source / "reports/_evidence" / day / "inbox")):
+            raise ValueError(f"{day} has no original submissions")
+        for name in ("reports", ".claims", "manual-paper", "kelly-paper"):
+            if (source / name).exists():
+                copy(source / name, target / name)
+        launch = config / "daily-state" / f"{day}.launch.json"
+        output = target / "launch.json"
+        write(output, read(launch))
+        output.chmod(0o600)
+    except BaseException:
+        cleanup(target)
+        raise
+    return target
+
+
+def replay_days(root):
+    days = (root / "days").glob("????-??-??")
+    return sorted(day.name for day in days if day.is_dir())
+
+
+def clear_current_plans(database, day):
+    if database.exists():
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM current_plan WHERE report_day >= ?", (day,))
+
+
+def trade_day(config, signer, day, at, database):
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_broker import CompositePaperBroker, futu_route
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    sdk = FakeSDK(lambda: at)
+
+    def service():
+        def factory():
+            adapter = FutuPaperBroker(FUTU_CONFIG, sdk=sdk, clock=lambda: at)
+            return CompositePaperBroker([futu_route(adapter)])
+        return ApprovalService(config, signer, broker_factory=factory, clock=lambda: at)
+
+    actual, step = {}, "plan"
+    try:
+        for path in database.parent.glob("state.sqlite3*"):
+            path.unlink()
+        broker = service()
+        try:
+            report = broker.inspect_report(day)
+        except Exception as error:
+            return {"incomplete": f"initial trade inspection failed: {error}"}
+        if report.get("wave_ready") is not True or (
+            not report.get("plan_id") and "display_synced" not in report
+        ):
+            return {"plan": []}
+        if report.get("display_synced") is not True:
+            return {"incomplete": "initial trade display_synced is not true"}
+        plan = broker._current(day)
+        lines = plan[0]["lines"] if plan else []
+        if not lines:
+            return {"plan": []}
+        identity = {line["item"]: line["instrument_id"] for line in lines}
+        items = {row.get("item_id"): row for row in report["items"]}
+        actual["plan"] = [
+            [identity[line["item"]], line["code"], str(line["quantity"]),
+             bool(items.get(line["item"], {}).get("approve_token"))] for line in lines
+        ]
+        requests = [
+            dict(report_date=day, revision=report["revision"], action="approve",
+                 plan_id=report["plan_id"], item_id=row["item_id"],
+                 signature=row["approve_token"],
+                 issued_at=row["issued_at"], expires_at=row["expires_at"])
+            for item in identity if (row := items.get(item, {})).get("approve_token")
+        ]
+        for step, key in (("approval", "approvals"), ("duplicate", "duplicates")):
+            if step == "duplicate":
+                broker = service()
+            actual[key] = []
+            for request in requests:
+                at += timedelta(seconds=1)
+                answer = broker.decide(**request)
+                actual[key].append([answer["status"], answer.get("idempotent", False)])
+            if step == "approval":
+                fields = ("code", "qty", "trd_side", "trd_env", "order_id")
+                actual["orders"] = [[row[key] for key in fields] for row in sdk.orders]
+        actual["after_duplicate"] = len(sdk.orders)
+        broker.dispatch_due_openings(day)
+        actual["after_dispatch"] = len(sdk.orders)
+        step = "fill"
+        broker.reconcile_active_orders(day)
+        actual["pending"] = list(broker.pending_receipt_days())
+        with closing(sqlite3.connect(database)) as db:
+            sql = "SELECT item, state, filled, order_id, reconciled FROM attempts"
+            rows = db.execute(sql)
+            actual["ledger"] = [[identity.get(item, ""), *rest] for item, *rest in rows]
+        step = "report"
+        report = broker.inspect_report(day)
+        actual["display"] = [[identity[row["item_id"]], row["state_text"]]
+                             for row in report["items"]
+                             if row.get("item_id") in identity]
+        actual["display_synced"] = report.get("display_synced")
+    except Exception as error:
+        actual["error"] = [step, f"{type(error).__name__}: {error}"]
+    return actual
+
+
+def replay_submission(
+    saved, inbox, payload, observed, slot, command, action, options, point,
+):
+    from trend_v3.daily_class_store import _capture_frame_references
+
+    versions = sorted(saved.glob("v[0-9]*"))
+    records, names, replacements = [], {}, 0
+    refs = set(_capture_frame_references(payload))
+    for ref in sorted(refs):
+        if not ref.startswith(("frames/", "capture-frames/")):
+            continue
+        paths = (path / ref for path in [saved, *versions])
+        source = next((path for path in paths if path.is_file()), None)
+        if not source:
+            raise FileNotFoundError(f"missing frame: {ref}")
+        raw = source.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        sidecar = source.with_name(source.name + ".meta.json")
+        proofs = (item for version in versions
+                  if (manifest := version / "visual-originals.json").is_file()
+                  for item in read(manifest)["records"] if item["sha256"] == digest)
+        proof = read(sidecar) if sidecar.is_file() else next(proofs, {})
+        seen = proof.get("observed_at")
+        when = datetime.fromisoformat(seen) if seen else observed
+        replaced = not seen or not slot <= when <= observed
+        if replaced:
+            when = observed
+        name = digest[:24] + source.suffix.lower()
+        (inbox / name).write_bytes(raw)
+        if name not in names.values():
+            replacements += replaced
+            records.append(dict(path=name, sha256=digest, observed_at=when.isoformat()))
+        names[ref] = name
+    if not records:
+        raise ValueError("missing frame references in original submission")
+    mapping = command("capture-frames", {"records": records})["mapping"]
+    point["frame_time_replacements"] += replacements
+    body = json.dumps(payload, ensure_ascii=False)
+    for ref, name in sorted(names.items(), key=lambda pair: -len(pair[0])):
+        body = body.replace(ref, mapping[name])
+    return command(action, json.loads(body), options)["status"]
+
+
+def launch_receipt(home, day, launch):
+    start, _ = window(day)
+    launch.update(home=str(home), root=str(home / DATA),
+                  created_ms=int(start.timestamp() * 1000), _from=start.isoformat())
+    write(home / CONFIG / "daily-state" / f"{day}.launch.json", launch)
+    return launch
+
+
+def replay_worker(saved, pin, day, cases, output):
+    saved, cases, output = Path(saved), json.loads(cases), Path(output)
+    home = Path.home()
+    config = home / CONFIG
+    service = config / "skill-releases" / pin / "services/trend_v3"
+    tools = Path(__file__).resolve().parents[1]
+    parse = runpy.run_path(str(tools / "report_entry/html_dom.py"))["Parser"]
+    skill = service / ".agents/skills/trend-v3-daily-report"
+    imports = (config, service / "src", service / "report_entry", skill)
+    sys.path[:0] = list(map(str, imports))
+    import hourly_visual
+    from daily_publisher import publish_day
+
+    from trend_v3.daily_class_store import (
+        DailyJsonMissingError,
+        load_committed_pool,
+        read_capture_watermark,
+    )
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_cli import OfflineBroker
+
+    if getattr(hourly_visual, "collector_release_identity", lambda: pin)() != pin:
+        raise ValueError("Wrong collector release")
+    reports = home / DATA / "reports"
+    evidence, saved_day = reports / "_evidence", saved / "reports/_evidence" / day
+    for path in (evidence / day, reports / day, reports / f"{day}.html",
+                 evidence / f".daily-json/{day}.commit-meta.json",
+                 evidence / f".daily-json/{day}.lock",
+                 evidence / ".daily-json/bindings" / day,
+                 evidence / ".hourly-visual.json"):
+        if path.is_dir() and not path.is_symlink():
+            cleanup(path)
+        else:
+            path.unlink(missing_ok=True)
+    clear_current_plans(evidence / LEDGER, day)
+    pool, _ = load_committed_pool(saved_day / "pool", day)
+    originals_list = list(originals(saved_day / "inbox"))
+    records = sorted(
+        (datetime.fromisoformat(row["observed_at"]).astimezone(TAIPEI),
+         kind, index, row)
+        for kind, rows in pool.items() if isinstance(rows, list)
+        for index, row in enumerate(rows)
+    )
+    launch = launch_receipt(home, day, read(saved / "launch.json"))
+    owner = {key: launch[key] for key in ("launch", "created_ms")}
+    inbox = evidence / day / "inbox"
+    inbox.mkdir(parents=True)
+    signer = ActionSigner(b"0" * 32)
+    offline = ApprovalService(ApprovalConfig(home=home, release_pin=pin), signer,
+                              broker_factory=OfflineBroker, clock=lambda: plan_at)
+    request = inbox / "replay-input.json"
+    reader = reports / f"{day}.html"
+
+    def completed():
+        try:
+            watermark = read_capture_watermark(reports, evidence, day)
+        except DailyJsonMissingError:
+            return []
+        return sorted(row if isinstance(row, str) else row["name"]
+                      for row in watermark["completed_classes"])
+
+    def command(action, payload, options=()):
+        write(request, payload)
+        state = str(evidence / ".hourly-visual.json")
+        sys.argv = ["hourly_visual.py", "--state", state,
+                    "--slot", slot.isoformat(timespec="minutes"), "--day", day,
+                    "--launch", launch["launch"], *options, action, str(request)]
+        hourly_visual.current_time = lambda: observed + timedelta(seconds=1)
+        with redirect_stdout(StringIO()) as response:
+            if code := hourly_visual.main():
+                raise ValueError(f"collection command {action} exited {code}")
+        return json.loads(response.getvalue())
+
+    with output.open("x") as stream:
+        pending = iter(records)
+        record = next(pending, None)
+        checkpoints = schedule(day, (row[0] for row in records))
+        times = [at.isoformat(timespec="minutes") for at in checkpoints]
+        print(json.dumps({"schedule": times}), file=stream, flush=True)
+        first = next(iter(checkpoints), None)
+        for at, plan_at in checkpoints.items():
+            point = dict(at=at.isoformat(timespec="minutes"), submissions=[], errors=[],
+                         frame_time_replacements=0)
+            if at == first:
+                point["record_hours"] = sorted(
+                    {row[0].strftime("%dT%H") for row in records}
+                )
+            while record and record[0] < at:
+                observed, kind, _, row = record
+                slot = observed.replace(minute=0, second=0, microsecond=0)
+                write(config / "daily-state/scheduled-slot.json",
+                      dict(day=day, launch=launch["launch"], mode="normal",
+                           slot=slot.isoformat(timespec="minutes")))
+                group = row.get("group") or "board"
+                action = "board" if kind == "board_observations" else "members"
+                try:
+                    original = match_submission(kind, row, originals_list)
+                    if original is None:
+                        raise ValueError("missing original submission")
+                    options = capture_options(kind, row)
+                    status = replay_submission(
+                        saved_day, inbox, original, observed, slot, command, action,
+                        options, point,
+                    )
+                    accepted = status in {
+                        "baseline", "current", "partial", "complete",
+                        "series_pending", "subpools_pending",
+                    }
+                    point["submissions"].append(dict(group=group, status=status,
+                                                     completed=group in completed(),
+                                                     accepted=accepted))
+                except (OSError, ValueError, KeyError) as error:
+                    point["errors"].append(f"{observed.isoformat()} {group}: {error}")
+                record = next(pending, None)
+            point["publish"] = publish_day(home, day, at, pin=pin, service=service,
+                                           owner=owner)["status"]
+            point["completed"] = completed()
+            for index, case in enumerate(cases):
+                trade = case.get("trade")
+                if not trade or datetime.fromisoformat(trade["at"]) != at:
+                    continue
+                copy = home.parent / f"trade-{index}"
+                clone(home, copy)
+                launch_receipt(copy, day, dict(launch))
+                point.setdefault("trades", {})[case["id"]] = trade_day(
+                    ApprovalConfig(home=copy, release_pin=pin), signer, day, plan_at,
+                    copy / DATA / "reports/_evidence" / LEDGER,
+                )
+                cleanup(copy)
+            point["plan"], plan = {}, {}
+            if reader.is_file():
+                try:
+                    inspection = offline.inspect_report(day)
+                    point["plan"] = {key: inspection.get(key)
+                                     for key in ("wave_ready", "display_synced")}
+                    if inspection.get("plan_id"):
+                        plan = offline._current(day)[0]
+                except Exception as error:
+                    point["plan"]["error"] = f"plan inspection failed: {error}"
+            point["candidates"], point["blocked"] = plan_candidates(plan)
+            html = reader.read_text() if reader.is_file() else ""
+            point.update(reader_view(html, parse))
+            print(json.dumps(point, ensure_ascii=False), file=stream, flush=True)
+        print(json.dumps({"complete": True}), file=stream, flush=True)
+
+
+def git(repo, *arguments):
+    env = os.environ | {
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    return subprocess.check_output(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-C", repo, *arguments],
+        env=env, text=True,
+    ).strip()
+
+
+def sandbox_profile(work):
+    return ('(version 1)(allow default)(deny network*)'
+            f'(deny file-write* (require-not (subpath {json.dumps(str(work))})))'
+            '(deny process-exec (literal "/bin/launchctl")'
+            ' (literal "/usr/bin/launchctl"))')
+
+
+def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, stop):
+    start = monotonic()
+    work = Path(mkdtemp(prefix=f".{side}-{day}-", dir=run))
+    home, tmp, output = work / "home", work / "tmp", work / "points.jsonl"
+    stem = run / f"{side}-{day}"
+    try:
+        with stem.with_suffix(".stderr.log").open("x") as stderr:
+            try:
+                config = home / CONFIG
+                (config / "daily-state").mkdir(parents=True)
+                (home / DATA).parent.mkdir(parents=True)
+                tmp.mkdir()
+                clone(saved, home / DATA)
+                for name in RELEASES:
+                    if (source / name).is_dir():
+                        clone(source / name, config / name)
+                release = config / "skill-releases" / pin
+                if not release.is_dir():
+                    release.parent.mkdir(exist_ok=True)
+                    if release.parent.resolve() != release.parent:
+                        raise ValueError("Release parent points outside replay HOME")
+                    checkout = work / "repo"
+                    git(repo, "clone", "--no-hardlinks", "--no-checkout", ".", checkout)
+                    git(checkout, "worktree", "add", "--detach", release, pin)
+                service = release / "services/trend_v3"
+                if service.resolve(strict=True) != service:
+                    raise ValueError("Release points outside replay HOME")
+                for path in (service / "host").glob("daily_*.py"):
+                    shutil.copyfile(path, config / path.name)
+                (config / "daily_release.py").write_text(
+                    f"from pathlib import Path\nPIN = {pin!r}\n"
+                    f"PRIVATE_ENTRY_PIN = {private_pin!r}\nSPACE_ID = 'sp0'\n"
+                    f"SERVICE_ROOT = Path({str(service)!r})\n"
+                )
+                env = {"HOME": str(home), "TMPDIR": str(tmp), "TZ": "Asia/Taipei",
+                       "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+                       "PYTHONDONTWRITEBYTECODE": "1"}
+                boot = ("import runpy, sys; "
+                        "runpy.run_path(sys.argv[1])['replay_worker'](*sys.argv[2:])")
+                command = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(work),
+                           os.getenv("TREND_REPLAY_PYTHON", PYTHON), "-I", "-B", "-c",
+                           boot, Path(__file__).resolve(), saved, pin, day,
+                           json.dumps(cases), output]
+                if stop.is_set():
+                    raise ValueError("Interrupted")
+                with subprocess.Popen(command, env=env, start_new_session=True,
+                                      stderr=stderr, stdout=stderr,
+                                      stdin=subprocess.DEVNULL) as process:
+                    while not stop.wait(0.2) and process.poll() is None:
+                        pass
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    code = process.wait()
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{type(error).__name__}: {error}", file=stderr)
+                code = 2
+        points = []
+        if output.is_file() and not output.is_symlink():
+            output.rename(stem.with_suffix(".jsonl"))
+            with stem.with_suffix(".jsonl").open() as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if not isinstance(row, dict):
+                            raise ValueError("checkpoint row must be an object")
+                        points.append(row)
+                    except ValueError:
+                        code = 2
+        points, problems = read_checkpoints(points)
+        return points, code, monotonic() - start, problems
+    finally:
+        cleanup(work)
+
+
+def run_batch(repo, root, run, source, days, sides, cases, private_pin):
+    stop = Event()
+    filtered = {day: [case for case in cases if case["day"] == day] for day in days}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {(day, side): pool.submit(
+            isolated_run, repo, run, source, root / "days" / day, side, pin, day,
+            filtered[day], private_pin, stop,
+        ) for day in days for side, pin in sides.items()}
+        try:
+            results = {key: job.result() for key, job in jobs.items()}
+        except KeyboardInterrupt:
+            stop.set()
+            for job in jobs.values():
+                job.cancel()
+            return [], [], ["Interrupted"]
+
+    report, failures, errors = [], [], []
+    problems_by_side = {}
+    for (day, side), (points, code, _, journal_errors) in results.items():
+        other = results[day, "base"][0] if side == "head" and "base" in sides else None
+        problems_by_side[day, side] = journal_errors + incomplete(
+            points, expected=case_times(filtered[day]), other=other, returncode=code,
+        )
+    for day in days:
+        points, code, _, journal_errors = results[day, "head"]
+        if (code or journal_errors) and "base" in sides:
+            points, code, _, journal_errors = results[day, "base"]
+        gaps = capture_gaps(day, [] if code or journal_errors else points)
+        report.append(f"{day}: {gaps}")
+    for (day, side), (points, _, seconds, _) in results.items():
+        report.append(f"{day} {side} {sides[side]}: {seconds:.1f}s")
+        problems = problems_by_side[day, side]
+        errors.extend(f"{day} {side}: {problem}" for problem in problems)
+        if side == "head" and "base" in sides:
+            complete = not problems and not problems_by_side[day, "base"]
+            base = results[day, "base"][0]
+            report.extend([day, *compare(base, points, complete=complete)])
+        if "base" in sides:
+            continue
+        report.append(f"Rejected submissions: {dict(rejected(points))}")
+        for case in filtered[day]:
+            case_incomplete = bool(problems)
+            case_errors = check_case(case, points)
+            if trade := case.get("trade"):
+                row = next((row for row in points if row["at"] == trade["at"]), None)
+                if row is not None:
+                    actual = row.get("trades", {}).get(case["id"])
+                    label = f"{case['id']} {trade['at']}"
+                    reason = (
+                        "missing trade result" if actual is None
+                        else actual.get("incomplete")
+                    )
+                    if reason:
+                        errors.append(f"{label}: {reason}")
+                        case_incomplete = True
+                    elif bad := check_trade(trade, actual):
+                        step, want, got = bad
+                        label += f" {step}"
+                        case_errors.append(f"{label}: want {want!r}, got {got!r}")
+            failures.extend(case_errors)
+            status = "FAIL" if case_errors else (
+                "INCOMPLETE" if case_incomplete else "PASS"
+            )
+            report.append(f"{case['id']}: {status}")
+    return report, failures, errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--add", metavar="DAY")
+    modes.add_argument("--compare", nargs="?", const="", metavar="SHA")
+    parser.add_argument("--head", default="HEAD", metavar="SHA")
+    parser.add_argument("--case", metavar="ID")
+    parser.add_argument("--day", metavar="DAY")
+    parser.add_argument("--private-entry", metavar="SHA")
+    args = parser.parse_args()
+    os.umask(0o077)
+    home, script = Path.home().resolve(), Path(__file__).resolve()
+    root, repo, source = home / ROOT, script.parents[3], home / CONFIG
+    start = monotonic()
+    run, report, failures, errors = None, [], [], []
+    try:
+        if any(p.resolve() != p for p in (root, root / "days", root / "runs")):
+            raise ValueError("Replay paths must stay inside the local replay directory")
+        if git(repo, "status", "--porcelain"):
+            raise ValueError("Commit working-tree changes before running replay")
+        if args.add:
+            print(freeze_day(root, source, home / DATA, args.add, datetime.now(TAIPEI)))
+            return 0
+        resolve = ("rev-parse", "--verify", "--end-of-options")
+        sides = {"head": git(repo, *resolve, args.head + "^{commit}")}
+        cases = []
+        if args.compare is not None:
+            if args.case:
+                raise ValueError("--case is only for case mode")
+            sides["base"] = (
+                git(repo, *resolve, args.compare + "^{commit}")
+                if args.compare else git(repo, "merge-base", "origin/main", "HEAD")
+            )
+            days = [args.day] if args.day else replay_days(root)
+        else:
+            if args.day:
+                raise ValueError("--day requires --compare")
+            cases = load_cases(read(script.with_name("replay_cases.json")))
+            cases = [case for case in cases if not args.case or case["id"] == args.case]
+            days = sorted({case["day"] for case in cases})
+        if not days or any(date.fromisoformat(day).isoformat() != day for day in days):
+            raise ValueError("No matching replay days or cases")
+        if args.private_entry and not re.fullmatch(r"[0-9a-f]{40}", args.private_entry):
+            raise ValueError("--private-entry requires a full SHA")
+        (root / "runs").mkdir(mode=0o700, parents=True, exist_ok=True)
+        run = Path(mkdtemp(prefix=datetime.now(TAIPEI).strftime("%Y%m%d-%H%M%S-"),
+                           dir=root / "runs"))
+        report, failures, errors = run_batch(
+            repo, root, run, source, days, sides, cases, args.private_entry,
+        )
+    except KeyboardInterrupt:
+        errors.append("Interrupted")
+    except (OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError) as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    report.extend(f"FAIL {failure}" for failure in failures)
+    report.extend(f"INCOMPLETE {error}" for error in errors)
+    report.extend([
+        f"Total: {monotonic() - start:.1f}s",
+        "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
+        "and quantities.",
+        "Excludes live screen reading, board probes, intraday release changes, "
+        "Feishu, the Web UI, the real broker and orders beyond intraday A-share opens.",
+    ])
+    result = "\n".join(report)
+    print(result)
+    if run:
+        (run / "report.txt").write_text(result + "\n")
+        print(run / "report.txt")
+    return exit_code(failures, errors)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
