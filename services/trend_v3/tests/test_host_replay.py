@@ -625,6 +625,17 @@ def test_fixture_export_round_trips_and_requires_all_originals(
     assert not (missing / f"{DAY}.json").exists()
 
 
+@pytest.mark.parametrize("frozen", [False, True], ids=["missing-day", "empty-pool"])
+def test_fixture_export_rejects_days_without_submissions(replay, tmp_path, frozen):
+    saved = tmp_path / "days" / DAY
+    if frozen:
+        (saved / "reports/_evidence" / DAY / "pool").mkdir(mode=0o700, parents=True)
+    directory = tmp_path / "fixtures"
+    with pytest.raises(ValueError, match="no committed submissions"):
+        replay.export_day(saved, DAY, directory)
+    assert not (directory / f"{DAY}.json").exists()
+
+
 def test_fixture_placeholder_is_a_deterministic_valid_png(replay):
     import struct
     import zlib

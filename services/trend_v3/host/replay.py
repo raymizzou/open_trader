@@ -629,6 +629,8 @@ def export_day(saved, day, directory):
     if os.path.lexists(path):
         raise FileExistsError(path)
     submissions, _ = frozen_submissions(saved, day)
+    if not submissions:
+        raise ValueError(f"{day} has no committed submissions to export")
     data = dict(day=day, submissions=submissions)
     text = json.dumps(data, ensure_ascii=False, indent=1)
     directory.mkdir(parents=True, exist_ok=True)
