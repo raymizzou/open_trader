@@ -466,9 +466,14 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
     assert "C1: INCOMPLETE" in report
     assert any("initial trade display_synced" in error for error in errors)
 
-    reports = iter([{"wave_ready": True, "plan_id": None}])
-    empty = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
-    assert "incomplete" not in empty and replay.check_trade(trade, empty)[0] == "plan"
+    for report in (
+        {"wave_ready": True, "plan_id": None},
+        initial | {"wave_ready": False, "display_synced": False},
+    ):
+        reports = iter([report])
+        empty = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+        assert "incomplete" not in empty
+        assert replay.check_trade(trade, empty)[0] == "plan"
 
 
 def test_n7_fake_sdk_round_trips_through_real_futu_adapter(replay):

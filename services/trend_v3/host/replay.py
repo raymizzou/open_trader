@@ -505,9 +505,9 @@ def trade_day(config, signer, day, at, database):
             report = broker.inspect_report(day)
         except Exception as error:
             return {"incomplete": f"initial trade inspection failed: {error}"}
-        if report.get("wave_ready") is not True:
-            return {"incomplete": "initial trade wave_ready is not true"}
-        if not report.get("plan_id") and "display_synced" not in report:
+        if report.get("wave_ready") is not True or (
+            not report.get("plan_id") and "display_synced" not in report
+        ):
             return {"plan": []}
         if report.get("display_synced") is not True:
             return {"incomplete": "initial trade display_synced is not true"}
