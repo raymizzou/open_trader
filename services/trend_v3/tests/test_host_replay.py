@@ -133,7 +133,7 @@ def test_n2_equal_report_ignores_only_edition_and_cutoff(replay, parse):
     assert "No differences" in "\n".join(replay.compare(left, right))
 
 
-def test_n3_incomplete_takes_precedence(replay):
+def test_n3_incomplete_takes_precedence(replay, monkeypatch):
     assert replay is not None, "offline replay completeness check is missing"
     ok = point(submissions=[{"group": "甲类", "status": "complete", "accepted": True}])
     for field, value, reason in [
@@ -170,6 +170,20 @@ def test_n3_incomplete_takes_precedence(replay):
         assert replay.exit_code([], errors) == 2
     assert replay.exit_code([], replay.incomplete([ok], other=[point("lost")])) == 2
     assert replay.exit_code([], replay.incomplete([ok], returncode=3)) == 2
+
+    checkpoints = [
+        ok | dict(record_hours=["06T16", "06T19", "07T15"], frame_time_replacements=2),
+        point(f"{DAY}T13:54+08:00", frame_time_replacements=1),
+    ]
+    monkeypatch.setattr(replay, "isolated_run", lambda *args: (checkpoints, 0, 0.0))
+    report, _, _ = replay.run_batch(
+        ENTRY, ENTRY.parent, ENTRY.parent, ENTRY.parent, [DAY],
+        {"head": "head", "base": "base"}, [], None,
+    )
+    assert [line for line in report if "Hours without records" in line] == [
+        f"{DAY}: Hours without records: 06T17-06T18, 06T20-07T14; "
+        "Frames with substituted time: 3"
+    ]
 
 
 def test_n4_match_original_by_fields_then_write_order(replay):

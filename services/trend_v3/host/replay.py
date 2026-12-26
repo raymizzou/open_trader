@@ -169,6 +169,22 @@ def incomplete(points, *, expected=(), other=None, returncode=0):
     return errors
 
 
+def capture_gaps(day, points):
+    if not points:
+        return "Hours without records: unknown; Frames with substituted time: unknown"
+    start, _ = window(day)
+    hours = [(start + timedelta(hours=n)).strftime("%dT%H") for n in range(24)]
+    recorded = set(points[0]["record_hours"])
+    missing = [list(span) for seen, span in groupby(hours, recorded.__contains__)
+               if not seen]
+    ranges = [span[0] if len(span) == 1 else f"{span[0]}-{span[-1]}"
+              for span in missing]
+    count = sum(point.get("frame_time_replacements", 0) for point in points)
+    return f"Hours without records: {', '.join(ranges) or 'none'}; " + (
+        f"Frames with substituted time: {count}"
+    )
+
+
 def exit_code(failures, errors):
     return 2 if errors else int(bool(failures))
 
@@ -489,11 +505,13 @@ def trade_day(config, signer, day, at, database):
     return actual
 
 
-def replay_submission(saved, inbox, payload, observed, slot, command, action, options):
+def replay_submission(
+    saved, inbox, payload, observed, slot, command, action, options, point,
+):
     from trend_v3.daily_class_store import _capture_frame_references
 
     versions = sorted(saved.glob("v[0-9]*"))
-    records, names = [], {}
+    records, names, replacements = [], {}, 0
     refs = set(_capture_frame_references(payload))
     for ref in sorted(refs):
         if not ref.startswith(("frames/", "capture-frames/")):
@@ -511,16 +529,19 @@ def replay_submission(saved, inbox, payload, observed, slot, command, action, op
         proof = read(sidecar) if sidecar.is_file() else next(proofs, {})
         seen = proof.get("observed_at")
         when = datetime.fromisoformat(seen) if seen else observed
-        if not slot <= when <= observed:
+        replaced = not seen or not slot <= when <= observed
+        if replaced:
             when = observed
         name = digest[:24] + source.suffix.lower()
         (inbox / name).write_bytes(raw)
         if name not in names.values():
+            replacements += replaced
             records.append(dict(path=name, sha256=digest, observed_at=when.isoformat()))
         names[ref] = name
     if not records:
         raise ValueError("missing frame references in original submission")
     mapping = command("capture-frames", {"records": records})["mapping"]
+    point["frame_time_replacements"] += replacements
     body = json.dumps(payload, ensure_ascii=False)
     for ref, name in sorted(names.items(), key=lambda pair: -len(pair[0])):
         body = body.replace(ref, mapping[name])
@@ -611,8 +632,15 @@ def replay_worker(saved, pin, day, cases, output):
     with output.open("x") as stream:
         pending = iter(records)
         record = next(pending, None)
-        for at, plan_at in schedule(day, (row[0] for row in records)).items():
-            point = dict(at=at.isoformat(timespec="minutes"), submissions=[], errors=[])
+        checkpoints = schedule(day, (row[0] for row in records))
+        first = next(iter(checkpoints), None)
+        for at, plan_at in checkpoints.items():
+            point = dict(at=at.isoformat(timespec="minutes"), submissions=[], errors=[],
+                         frame_time_replacements=0)
+            if at == first:
+                point["record_hours"] = sorted(
+                    {row[0].strftime("%dT%H") for row in records}
+                )
             while record and record[0] < at:
                 observed, kind, _, row = record
                 slot = observed.replace(minute=0, second=0, microsecond=0)
@@ -628,7 +656,7 @@ def replay_worker(saved, pin, day, cases, output):
                     options = capture_options(kind, row)
                     status = replay_submission(
                         saved_day, inbox, original, observed, slot, command, action,
-                        options,
+                        options, point,
                     )
                     accepted = status in {
                         "baseline", "current", "partial", "complete",
@@ -776,6 +804,11 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
             return [], [], ["Interrupted"]
 
     report, failures, errors = [], [], []
+    for day in days:
+        points, code, _ = results[day, "head"]
+        if code and "base" in sides:
+            points, code, _ = results[day, "base"]
+        report.append(f"{day}: {capture_gaps(day, [] if code else points)}")
     for (day, side), (points, code, seconds) in results.items():
         report.append(f"{day} {side} {sides[side]}: {seconds:.1f}s")
         other = results[day, "base"][0] if side == "head" and "base" in sides else None
