@@ -358,7 +358,7 @@ control-file reviews use the exact diff against the backed-up source files as
 the Section 1 candidate.
 
 The following files are verbatim copies from Agent Harness commit
-`4838283957b2830b468e244cbfd18ca7242ffb0e`:
+`41892a4c259c608cb19017a07d7f57559df39c94`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
@@ -366,7 +366,7 @@ The following files are verbatim copies from Agent Harness commit
 | `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `39c28899142f45278673335621335d68db815665e63b720de156664efcb675d5` |
 | `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `a527e6eb00c92ace903b4840f9c7f75dcd26bbcd05078ddbb8d830666f38d493` |
 | `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `d5694fbdf65338d18d0cfb5f82623398da36a763638ee14c321ce41ce9c8f54c` |
-| `docs/test-design.md` | [`docs/operations/test-design.md`](test-design.md) | `40786de13072e928aa388f556cc370304723722cfd1612c6dda6c8c7a7e606cb` |
+| `docs/test-design.md` | [`docs/operations/test-design.md`](test-design.md) | `cdb1a740804b078075e7efe15029b136abda666f2732c28e69c77fca124d54e0` |
 | `docs/test-design-cases.md` | [`docs/operations/test-design-cases.md`](test-design-cases.md) | `855d8eb54a354e98c3bf94fd4c7d6c2a2b62f4101b81d840d55992c013ddcf58` |
 
 Before dispatching plan review, independent acceptance, or code review, run
