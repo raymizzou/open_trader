@@ -23,10 +23,14 @@ its development dependencies in a virtual environment, runs Ruff on source and
 tests, then runs pytest for the service. The checkout action is commit-pinned,
 the token has `contents: read`, and checkout does not persist credentials.
 
-The fixed `required` job depends only on `trend_v3`. It evaluates a failed,
-cancelled, skipped or missing dependency result as failure whenever the gate
-runs. A run cancelled by GitHub also provides no successful evidence. Off-main
-manual dispatch skips both jobs. Main records PR head and base, the checked-out
+`replay` checks out the same candidate on `ubuntu-24.04` and runs C1–C4 with
+Python 3.12 or later and the repository fixtures. It runs in parallel with
+`trend_v3` and has a 10-minute timeout.
+
+The fixed `required` job requires both `trend_v3` and `replay` to succeed.
+A failed, cancelled, skipped or missing dependency result fails the gate
+whenever it runs. A run cancelled by GitHub provides no successful evidence.
+Off-main manual dispatch skips all three jobs. Main records PR head and base, the checked-out
 candidate, and the actual run and attempt for the final main SHA after merge.
 CI evidence applies only to the candidate that ran.
 

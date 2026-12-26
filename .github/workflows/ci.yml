@@ -32,14 +32,33 @@ jobs:
       - name: Test Trend V3
         run: .venv/bin/python -m pytest tests
 
+  replay:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/trend_v3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate and replay fixtures
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))'
+          python3 host/replay.py --fixtures
+
   required:
     name: required
     if: always() && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
-    needs: [trend_v3]
+    needs: [trend_v3, replay]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     steps:
-      - name: Require successful Trend V3 checks
+      - name: Require successful Trend V3 and replay checks
         env:
           TREND_V3_RESULT: ${{ needs.trend_v3.result }}
-        run: test "$TREND_V3_RESULT" = success
+          REPLAY_RESULT: ${{ needs.replay.result }}
+        run: test "$TREND_V3_RESULT" = success && test "$REPLAY_RESULT" = success

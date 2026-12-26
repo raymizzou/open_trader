@@ -10,14 +10,17 @@ import runpy
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
+import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from difflib import unified_diff
+from functools import cache
 from io import StringIO
 from itertools import groupby
 from pathlib import Path
@@ -430,7 +433,10 @@ def write(path, value):
 
 
 def clone(source, destination):
-    subprocess.run(["/bin/cp", "-cRp", source, destination], check=True)
+    if sys.platform == "darwin":
+        subprocess.run(["/bin/cp", "-cRp", source, destination], check=True)
+    else:
+        shutil.copytree(source, destination, symlinks=True)
 
 
 def cleanup(path):
@@ -560,34 +566,105 @@ def trade_day(config, signer, day, at, database):
     return actual
 
 
-def replay_submission(
-    saved, inbox, payload, observed, slot, command, action, options, point,
-):
-    from trend_v3.daily_class_store import _capture_frame_references
+def frozen_submissions(saved, day, *, strict=True):
+    from trend_v3.daily_class_store import (
+        _capture_frame_references,
+        load_committed_pool,
+    )
 
-    versions = sorted(saved.glob("v[0-9]*"))
-    records, names, replacements = [], {}, 0
-    refs = set(_capture_frame_references(payload))
-    for ref in sorted(refs):
-        if not ref.startswith(("frames/", "capture-frames/")):
-            continue
-        paths = (path / ref for path in [saved, *versions])
-        source = next((path for path in paths if path.is_file()), None)
-        if not source:
+    evidence = saved / "reports/_evidence" / day
+    pool, _ = load_committed_pool(evidence / "pool", day)
+    inbox = list(originals(evidence / "inbox"))
+    versions = sorted(evidence.glob("v[0-9]*"))
+    paths = {}
+
+    @cache
+    def frame_metadata(ref):
+        candidates = (path / ref for path in [evidence, *versions])
+        path = next((path for path in candidates if path.is_file()), None)
+        if path is None:
             raise FileNotFoundError(f"missing frame: {ref}")
-        raw = source.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        sidecar = source.with_name(source.name + ".meta.json")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sidecar = path.with_name(path.name + ".meta.json")
         proofs = (item for version in versions
                   if (manifest := version / "visual-originals.json").is_file()
                   for item in read(manifest)["records"] if item["sha256"] == digest)
         proof = read(sidecar) if sidecar.is_file() else next(proofs, {})
-        seen = proof.get("observed_at")
+        paths[ref] = path
+        return dict(id=digest[:24], suffix=path.suffix.lower(),
+                    observed_at=proof.get("observed_at"))
+
+    records = sorted(
+        (datetime.fromisoformat(row["observed_at"]).astimezone(TAIPEI),
+         kind, index, row)
+        for kind, rows in pool.items() if isinstance(rows, list)
+        for index, row in enumerate(rows)
+    )
+    submissions = []
+    for observed, kind, _, row in records:
+        entry = dict(observed_at=observed.isoformat(), kind=kind,
+                     group=row.get("group"), options=capture_options(kind, row))
+        try:
+            payload = match_submission(kind, row, inbox)
+            if payload is None:
+                raise ValueError(f"missing original submission at {observed}")
+            refs = sorted(set(_capture_frame_references(payload)))
+            frames = {ref: frame_metadata(ref) for ref in refs
+                      if ref.startswith(("frames/", "capture-frames/"))}
+            if not frames:
+                raise ValueError("missing frame references in original submission")
+            entry.update(frames=frames, payload=payload)
+        except (OSError, ValueError, KeyError) as error:
+            if strict:
+                raise
+            entry["error"] = str(error)
+        submissions.append(entry)
+    return submissions, paths
+
+
+def export_day(saved, day, directory):
+    if date.fromisoformat(day).isoformat() != day:
+        raise ValueError("Expected an ISO report day")
+    path = directory / f"{day}.json"
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    submissions, _ = frozen_submissions(saved, day)
+    data = dict(day=day, submissions=submissions)
+    text = json.dumps(data, ensure_ascii=False, indent=1)
+    directory.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as output:
+        output.write(text)
+    return path
+
+
+def placeholder_png(identifier):
+    def chunk(tag, data):
+        return (struct.pack(">I4s", len(data), tag) + data
+                + struct.pack(">I", zlib.crc32(tag + data)))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + b"".join((
+        chunk(b"IHDR", header), chunk(b"tEXt", b"id\0" + identifier.encode("ascii")),
+        chunk(b"IDAT", zlib.compress(b"\0" * 4)), chunk(b"IEND", b""),
+    ))
+
+
+def replay_submission(entry, paths, inbox, observed, slot, command, point):
+    if "error" in entry:
+        raise ValueError(entry["error"])
+    records, names, replacements = [], {}, 0
+    for ref, frame in entry["frames"].items():
+        if paths is None:
+            raw, suffix = placeholder_png(frame["id"]), ".png"
+        else:
+            raw, suffix = paths[ref].read_bytes(), frame["suffix"]
+        digest = hashlib.sha256(raw).hexdigest()
+        seen = frame["observed_at"]
         when = datetime.fromisoformat(seen) if seen else observed
         replaced = not seen or not slot <= when <= observed
         if replaced:
             when = observed
-        name = digest[:24] + source.suffix.lower()
+        name = digest[:24] + suffix
         (inbox / name).write_bytes(raw)
         if name not in names.values():
             replacements += replaced
@@ -597,10 +674,11 @@ def replay_submission(
         raise ValueError("missing frame references in original submission")
     mapping = command("capture-frames", {"records": records})["mapping"]
     point["frame_time_replacements"] += replacements
-    body = json.dumps(payload, ensure_ascii=False)
+    body = json.dumps(entry["payload"], ensure_ascii=False)
     for ref, name in sorted(names.items(), key=lambda pair: -len(pair[0])):
         body = body.replace(ref, mapping[name])
-    return command(action, json.loads(body), options)["status"]
+    action = "board" if entry["kind"] == "board_observations" else "members"
+    return command(action, json.loads(body), entry["options"])["status"]
 
 
 def launch_receipt(home, day, launch):
@@ -624,37 +702,41 @@ def replay_worker(saved, pin, day, cases, output):
     import hourly_visual
     from daily_publisher import publish_day
 
-    from trend_v3.daily_class_store import (
-        DailyJsonMissingError,
-        load_committed_pool,
-        read_capture_watermark,
-    )
+    from trend_v3.daily_class_store import DailyJsonMissingError, read_capture_watermark
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
     from trend_v3.paper_cli import OfflineBroker
 
     if getattr(hourly_visual, "collector_release_identity", lambda: pin)() != pin:
         raise ValueError("Wrong collector release")
     reports = home / DATA / "reports"
-    evidence, saved_day = reports / "_evidence", saved / "reports/_evidence" / day
-    for path in (evidence / day, reports / day, reports / f"{day}.html",
-                 evidence / f".daily-json/{day}.commit-meta.json",
-                 evidence / f".daily-json/{day}.lock",
-                 evidence / ".daily-json/bindings" / day,
-                 evidence / ".hourly-visual.json"):
-        if path.is_dir() and not path.is_symlink():
-            cleanup(path)
-        else:
-            path.unlink(missing_ok=True)
-    clear_current_plans(evidence / LEDGER, day)
-    pool, _ = load_committed_pool(saved_day / "pool", day)
-    originals_list = list(originals(saved_day / "inbox"))
-    records = sorted(
-        (datetime.fromisoformat(row["observed_at"]).astimezone(TAIPEI),
-         kind, index, row)
-        for kind, rows in pool.items() if isinstance(rows, list)
-        for index, row in enumerate(rows)
-    )
-    launch = launch_receipt(home, day, read(saved / "launch.json"))
+    evidence = reports / "_evidence"
+    if saved.suffix == ".json":
+        stream = read(saved)
+        if stream["day"] != day:
+            raise ValueError("Fixture day does not match the replay day")
+        submissions, paths = stream["submissions"], None
+        launch_data = dict(
+            launch="0" * 31 + "1", day=day, name=f"trend507-{day}", session="replay",
+            tab="replay", space="sp0", terminal="t1", argv=["replay"],
+            cloud_identity=None, prior_launches=[],
+        )
+        (evidence / LEDGER).parent.mkdir(parents=True)
+    else:
+        for path in (evidence / day, reports / day, reports / f"{day}.html",
+                     evidence / f".daily-json/{day}.commit-meta.json",
+                     evidence / f".daily-json/{day}.lock",
+                     evidence / ".daily-json/bindings" / day,
+                     evidence / ".hourly-visual.json"):
+            if path.is_dir() and not path.is_symlink():
+                cleanup(path)
+            else:
+                path.unlink(missing_ok=True)
+        clear_current_plans(evidence / LEDGER, day)
+        submissions, paths = frozen_submissions(saved, day, strict=False)
+        launch_data = read(saved / "launch.json")
+    records = [(datetime.fromisoformat(entry["observed_at"]), entry)
+               for entry in submissions]
+    launch = launch_receipt(home, day, launch_data)
     owner = {key: launch[key] for key in ("launch", "created_ms")}
     inbox = evidence / day / "inbox"
     inbox.mkdir(parents=True)
@@ -699,21 +781,15 @@ def replay_worker(saved, pin, day, cases, output):
                     {row[0].strftime("%dT%H") for row in records}
                 )
             while record and record[0] < at:
-                observed, kind, _, row = record
+                observed, entry = record
                 slot = observed.replace(minute=0, second=0, microsecond=0)
                 write(config / "daily-state/scheduled-slot.json",
                       dict(day=day, launch=launch["launch"], mode="normal",
                            slot=slot.isoformat(timespec="minutes")))
-                group = row.get("group") or "board"
-                action = "board" if kind == "board_observations" else "members"
+                group = entry["group"] or "board"
                 try:
-                    original = match_submission(kind, row, originals_list)
-                    if original is None:
-                        raise ValueError("missing original submission")
-                    options = capture_options(kind, row)
                     status = replay_submission(
-                        saved_day, inbox, original, observed, slot, command, action,
-                        options, point,
+                        entry, paths, inbox, observed, slot, command, point,
                     )
                     accepted = status in {
                         "baseline", "current", "partial", "complete",
@@ -758,8 +834,9 @@ def replay_worker(saved, pin, day, cases, output):
 
 
 def git(repo, *arguments):
-    env = os.environ | {
-        "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_GLOBAL": os.devnull,
+    env = {
+        "PATH": "/usr/bin:/bin", "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
     }
     return subprocess.check_output(
@@ -785,12 +862,13 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
             try:
                 config = home / CONFIG
                 (config / "daily-state").mkdir(parents=True)
-                (home / DATA).parent.mkdir(parents=True)
                 tmp.mkdir()
-                clone(saved, home / DATA)
-                for name in RELEASES:
-                    if (source / name).is_dir():
-                        clone(source / name, config / name)
+                if source is not None:
+                    (home / DATA).parent.mkdir(parents=True)
+                    clone(saved, home / DATA)
+                    for name in RELEASES:
+                        if (source / name).is_dir():
+                            clone(source / name, config / name)
                 release = config / "skill-releases" / pin
                 if not release.is_dir():
                     release.parent.mkdir(exist_ok=True)
@@ -814,9 +892,12 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
                        "PYTHONDONTWRITEBYTECODE": "1"}
                 boot = ("import runpy, sys; "
                         "runpy.run_path(sys.argv[1])['replay_worker'](*sys.argv[2:])")
-                command = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(work),
-                           os.getenv("TREND_REPLAY_PYTHON", PYTHON), "-I", "-B", "-c",
-                           boot, Path(__file__).resolve(), saved, pin, day,
+                prefix, python = [], sys.executable
+                if sys.platform == "darwin":
+                    prefix = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(work)]
+                    python = os.getenv("TREND_REPLAY_PYTHON", PYTHON)
+                command = [*prefix, python, "-I", "-B", "-c", boot,
+                           Path(__file__).resolve(), saved, pin, day,
                            json.dumps(cases), output]
                 if stop.is_set():
                     raise ValueError("Interrupted")
@@ -852,9 +933,11 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
 def run_batch(repo, root, run, source, days, sides, cases, private_pin):
     stop = Event()
     filtered = {day: [case for case in cases if case["day"] == day] for day in days}
+    inputs = {day: root / f"{day}.json" if source is None else root / "days" / day
+              for day in days}
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {(day, side): pool.submit(
-            isolated_run, repo, run, source, root / "days" / day, side, pin, day,
+            isolated_run, repo, run, source, inputs[day], side, pin, day,
             filtered[day], private_pin, stop,
         ) for day in days for side, pin in sides.items()}
         try:
@@ -920,6 +1003,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--add", metavar="DAY")
+    modes.add_argument("--export", metavar="DAY")
+    modes.add_argument("--fixtures", action="store_true")
     modes.add_argument("--compare", nargs="?", const="", metavar="SHA")
     parser.add_argument("--head", default="HEAD", metavar="SHA")
     parser.add_argument("--case", metavar="ID")
@@ -927,13 +1012,29 @@ def main():
     parser.add_argument("--private-entry", metavar="SHA")
     args = parser.parse_args()
     os.umask(0o077)
-    home, script = Path.home().resolve(), Path(__file__).resolve()
-    root, repo, source = home / ROOT, script.parents[3], home / CONFIG
+    script = Path(__file__).resolve()
+    repo, fixture_directory = script.parents[3], script.with_name("replay_days")
     start = monotonic()
     run, report, failures, errors = None, [], [], []
     try:
-        if any(p.resolve() != p for p in (root, root / "days", root / "runs")):
-            raise ValueError("Replay paths must stay inside the local replay directory")
+        if sys.platform != "darwin" and not args.fixtures:
+            raise ValueError("On non-macOS platforms, replay requires --fixtures")
+        if args.fixtures:
+            root, source = fixture_directory, None
+            if args.private_entry:
+                raise ValueError("--private-entry requires a frozen Mini replay")
+        else:
+            home = Path.home().resolve()
+            root, source = home / ROOT, home / CONFIG
+            if any(p.resolve() != p for p in (root, root / "days", root / "runs")):
+                raise ValueError("Replay paths must stay inside the replay directory")
+        if args.export:
+            if date.fromisoformat(args.export).isoformat() != args.export:
+                raise ValueError("Expected an ISO report day")
+            sys.path.insert(0, str(script.parents[1] / "src"))
+            saved = root / "days" / args.export
+            print(export_day(saved, args.export, fixture_directory))
+            return 0
         if git(repo, "status", "--porcelain"):
             raise ValueError("Commit working-tree changes before running replay")
         if args.add:
@@ -960,9 +1061,12 @@ def main():
             raise ValueError("No matching replay days or cases")
         if args.private_entry and not re.fullmatch(r"[0-9a-f]{40}", args.private_entry):
             raise ValueError("--private-entry requires a full SHA")
-        (root / "runs").mkdir(mode=0o700, parents=True, exist_ok=True)
-        run = Path(mkdtemp(prefix=datetime.now(TAIPEI).strftime("%Y%m%d-%H%M%S-"),
-                           dir=root / "runs"))
+        if args.fixtures:
+            run = Path(mkdtemp(prefix="trend-replay-")).resolve()
+        else:
+            (root / "runs").mkdir(mode=0o700, parents=True, exist_ok=True)
+            run = Path(mkdtemp(prefix=datetime.now(TAIPEI).strftime("%Y%m%d-%H%M%S-"),
+                               dir=root / "runs"))
         report, failures, errors = run_batch(
             repo, root, run, source, days, sides, cases, args.private_entry,
         )
@@ -982,7 +1086,16 @@ def main():
     ])
     result = "\n".join(report)
     print(result)
-    if run:
+    if run and args.fixtures:
+        try:
+            if failures or errors:
+                for log in sorted(run.glob("*.stderr.log")):
+                    tail = log.read_text(errors="replace").splitlines()[-30:]
+                    if tail:
+                        print(f"{log.name} (tail)", *tail, sep="\n", file=sys.stderr)
+        finally:
+            cleanup(run)
+    elif run:
         (run / "report.txt").write_text(result + "\n")
         print(run / "report.txt")
     return exit_code(failures, errors)

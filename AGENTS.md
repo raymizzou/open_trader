@@ -177,10 +177,10 @@ backend run unless they affect a testable contract. Report missing dependencies
 or blocked focused checks rather than claiming success.
 
 GitHub CI runs the isolated [Trend V3 service](services/trend_v3/AGENTS.md)
-lint and unit tests on every PR targeting `main`, every final GitHub `main`
+lint, unit tests and replay cases on every PR targeting `main`, every final GitHub `main`
 push, and separately authorized main-only `workflow_dispatch`. Manual dispatch
 accepts no inputs. The jobs use the exact `github.sha` candidate. `CI / required`
-passes only when `trend_v3` succeeds. Documentation-only changes run the same
+requires both `trend_v3` and `replay` to succeed. Documentation-only changes run the same
 checks. Feature pushes without a PR and tag pushes do not trigger this workflow.
 No workflow concurrency group cancels another run. Verify successful PR
 `CI / required` before merge. Disabling PR coverage requires Ray's explicit
