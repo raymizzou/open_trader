@@ -220,6 +220,33 @@ eligible snapshots. Release links in either interactive skill root protect
 their target snapshots. Unreadable state, an unsafe skill root, or an
 unresolved opening report leaves the command list empty.
 
+## Offline replay on Mini
+
+Run from a clean checkout. The checked-in `host/replay_cases.json` supplies
+case expectations for every tested revision. Frozen records and diagnostics
+stay on Mini in `~/.local/share/trend-replay/days/` and `runs/`.
+
+```sh
+python3 services/trend_v3/host/replay.py
+python3 services/trend_v3/host/replay.py --head <SHA> --case C2
+python3 services/trend_v3/host/replay.py --compare
+python3 services/trend_v3/host/replay.py --compare <BASE_SHA> --day YYYY-MM-DD
+python3 services/trend_v3/host/replay.py --add YYYY-MM-DD
+```
+
+`--compare` alone uses the merge base of `origin/main` and `HEAD`. Compare mode
+uses all frozen days by default. Use `--private-entry <SHA>` for releases older
+than #742. Use `TREND_REPLAY_PYTHON` to select a different Python 3.12 interpreter.
+
+Exit code 0 means the cases passed or comparison completed. Code 1 means a
+case failed. Code 2 means the result is incomplete and takes precedence.
+See each run's `report.txt`, checkpoint JSONL, and stderr logs.
+
+Replay starts at archived collection submissions and exercises intraday A-share
+openings through a simulated broker. It does not cover live screen reading,
+board probes, intraday release changes, Feishu, the Web UI, the live broker, or
+orders outside those openings. Offline plan candidates omit broker-side checks.
+
 ## Hourly original-tab schedule
 
 On the host, run the installed `~/.config/trend-animals/run-daily.py --replace-tab`
