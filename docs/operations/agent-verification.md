@@ -358,14 +358,14 @@ control-file reviews use the exact diff against the backed-up source files as
 the Section 1 candidate.
 
 The following files are verbatim copies from Agent Harness commit
-`41892a4c259c608cb19017a07d7f57559df39c94`:
+`0bc994bd8547f20d38c9be9514474f9d8f12ff5c`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
 | `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `20863bca47c633e95212de9ac5e23d2e91e0c13137e0d32b41fa2a9c6aa999a3` |
 | `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `39c28899142f45278673335621335d68db815665e63b720de156664efcb675d5` |
-| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `a527e6eb00c92ace903b4840f9c7f75dcd26bbcd05078ddbb8d830666f38d493` |
-| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `d5694fbdf65338d18d0cfb5f82623398da36a763638ee14c321ce41ce9c8f54c` |
+| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `3f7ad01d7fbe61d770479b4fe3793b9e64772397ea20a96ec13fed5bd995a5b6` |
+| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `ab85efbbb1c04b4a4bfb9aec40f877b4617d14d284fb094d6f1afb7e2ddd5244` |
 | `docs/test-design.md` | [`docs/operations/test-design.md`](test-design.md) | `cdb1a740804b078075e7efe15029b136abda666f2732c28e69c77fca124d54e0` |
 | `docs/test-design-cases.md` | [`docs/operations/test-design-cases.md`](test-design-cases.md) | `855d8eb54a354e98c3bf94fd4c7d6c2a2b62f4101b81d840d55992c013ddcf58` |
 
@@ -481,10 +481,12 @@ for the current PR candidate.
    effective model, effort or mode, and read-only enforcement. A reviewer verdict
    alone cannot satisfy this condition.
 2. Every confirmed blocker has a published fix with focused verification and
-   refreshed current-candidate review, or Ray's explicit disposition. This
-   includes confirmed P0/P1 findings, real in-scope bugs, and regressions the
-   diff introduces to existing contracts or protections, including financial,
-   identity, `UNKNOWN`, no-replay, and negative assertions.
+   refreshed current-candidate review, or Ray's explicit disposition. The
+   blocking threshold in Section 3 of
+   [review-disposition.md](review-disposition.md) decides which findings are
+   blockers, regardless of severity label. Regressions the diff introduces to
+   existing contracts or protections, including financial, identity, `UNKNOWN`,
+   no-replay, and negative assertions, are always blockers.
 3. All material verification and proof gaps on the current candidate are closed.
    Record a reason and owner for each nonblocking advisory or declined
    out-of-scope item. Advisory P2/P3 items can remain with that disposition.
