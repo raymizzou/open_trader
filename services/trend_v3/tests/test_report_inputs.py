@@ -20,7 +20,12 @@ from test_crypto_page_tree import (
 from test_crypto_page_tree import (
     DAY as CRYPTO_DAY,
 )
-from test_daily_class_json import SERVICE, hourly_command, submit_boards
+from test_daily_class_json import (
+    SERVICE,
+    crypto_held_row,
+    hourly_command,
+    submit_boards,
+)
 from test_daily_tab_schedule import (
     group,
     make_scheduled_host,
@@ -365,6 +370,35 @@ def _stock(code="600999.SH"):
         signals=["温转热"],
         detail_source=f"fixture/{code}/detail",
     ) | {"code": code}
+
+
+def test_committed_crypto_held_maps_detail_and_real_frame_time(capture_builder):
+    _, _, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    frame_at = f"{DAY}T08:05:00+08:00"
+    submitted = f"{DAY}T08:06:00+08:00"
+    row = crypto_held_row("SOL", frame_at) | {"observed_at": submitted}
+    run("held", {"observed_at": submitted, "observations": [row]},
+        hour="08", slot_day=DAY, frame_at=frame_at)
+    earlier = build("before-crypto-hold", cutoff=f"{DAY}T08:04:00+08:00")
+    assert not (earlier / "held-exit-observations.json").exists()
+    edition = build("after-crypto-hold", cutoff=f"{DAY}T08:08:00+08:00")
+    manifest = json.loads((edition / "held-exit-observations.json").read_bytes())
+    [entry] = manifest["records"]
+    raw = (edition / entry["path"]).read_bytes()
+    proof = json.loads(raw)
+    assert manifest["schema"] == "trend-v3-held-exit-observations/v1"
+    assert sha256(raw).hexdigest() == entry["sha256"]
+    assert proof == {
+        "code": "CC.SOLUSDT", "market": "CRYPTO", "instrument_id": "SOL",
+        "instrument_type": "crypto", "data_date": BASIS, "surface": "official-detail",
+        "updated_at": frame_at, "observed_at": frame_at, "labels": [],
+        "temperature": "平",
+        "frame": proof["frame"],
+    }
+    frame = edition / proof["frame"]["path"]
+    assert frame.read_bytes() == b"fixture/held-crypto"
+    assert proof["frame"]["sha256"] == sha256(frame.read_bytes()).hexdigest()
 
 
 def _read_directory(edition):

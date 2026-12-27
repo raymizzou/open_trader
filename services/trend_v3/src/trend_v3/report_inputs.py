@@ -31,6 +31,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_evidence import day as valid_day
+from .paper_exit import OBSERVATION_SCHEMA, OBSERVATIONS
 from .paper_visual_revision import FRAME_FIELDS, SOURCES
 
 
@@ -69,20 +70,24 @@ def _rewrite_frames(value, aliases):
     return value
 
 
+def _read_frame(ref, proof, reports_root, evidence_root, day, cutoff):
+    if proof is None or instant(proof["observed_at"]) > cutoff:
+        raise ValueError("publication frame is outside the verified capture")
+    if ref.startswith("capture-frames/"):
+        source = evidence_root / day / ref
+    else:
+        source, _ = staged_frame_paths(reports_root.parent, day, ref)
+    raw = capture_bytes(source)
+    if sha256(raw).hexdigest() != proof["sha256"]:
+        raise ValueError("publication frame digest changed")
+    return raw
+
+
 def _retain_frames(pool, proofs, reports_root, evidence_root, day, revision, cutoff):
     blobs, aliases, originals = {}, {}, {}
     for ref in sorted(set(_frame_sources(pool))):
         proof = proofs.get(ref)
-        if proof is None or instant(proof["observed_at"]) > cutoff:
-            raise ValueError("publication frame is outside the verified capture")
-        if ref.startswith("capture-frames/"):
-            source = evidence_root / day / ref
-        else:
-            source, _ = staged_frame_paths(reports_root.parent, day, ref)
-        raw = capture_bytes(source)
-        digest = sha256(raw).hexdigest()
-        if digest != proof["sha256"]:
-            raise ValueError("publication frame digest changed")
+        raw = _read_frame(ref, proof, reports_root, evidence_root, day, cutoff)
         receipt = sha256(
             json_bytes(
                 [
@@ -92,12 +97,54 @@ def _retain_frames(pool, proofs, reports_root, evidence_root, day, revision, cut
                 ]
             )
         ).hexdigest()[:16]
-        name = f"frames/{revision}-{digest}-{receipt}{source.suffix.lower()}"
+        suffix = Path(ref).suffix.lower()
+        name = f"frames/{revision}-{proof['sha256']}-{receipt}{suffix}"
         blobs[name] = raw
         aliases[ref] = name
         originals[name] = proof | {"path": name}
     records = [originals[key] for key in sorted(originals)]
     return blobs, records, aliases
+
+
+def _held_exit_files(capture, reports, evidence, day, cutoff, revision, source_release):
+    latest = {}
+    for row in capture["pool"].get("held_observations", ()):
+        if (
+            row["market"] in {"CRYPTO", "CC"}
+            and row.get("surface") == "official-detail"
+            and instant(row["observed_at"]) <= cutoff
+        ):
+            code = row["code"]
+            timing = (instant(row["updated_at"]), instant(row["observed_at"]))
+            if code not in latest or timing > latest[code][0]:
+                latest[code] = timing, row
+
+    files, records = {}, []
+    for _, row in (latest[code] for code in sorted(latest)):
+        ref = row["source"].partition("#")[0]
+        proof = capture["verified_frames"].get(ref)
+        stem = f"held-exit-{len(records) + 1}"
+        image = stem + Path(ref).suffix.lower()
+        files[image] = _read_frame(ref, proof, reports, evidence, day, cutoff)
+        name = stem + ".json"
+        files[name] = json_bytes({
+            field: row[field] for field in (
+                "code", "market", "instrument_id", "instrument_type", "data_date",
+                "surface", "updated_at", "temperature",
+            )
+        } | {
+            "observed_at": proof["observed_at"],
+            "labels": row["signals"],
+            "frame": {"path": image, "sha256": proof["sha256"]},
+        })
+        records.append({"path": name, "sha256": sha256(files[name]).hexdigest()})
+    if records:
+        files[OBSERVATIONS] = json_bytes({
+            "schema": OBSERVATION_SCHEMA, "report_date": day, "revision": revision,
+            "cutoff": cutoff.isoformat(), "source_release": source_release,
+            "records": records,
+        })
+    return files
 
 
 def _capture_status(captured, name, cutoff):
@@ -771,6 +818,9 @@ def build_report_inputs(
             "field_records": {},
         }
     )
+    files.update(_held_exit_files(
+        capture, reports_root, evidence_root, day, cutoff_at, revision, source_release,
+    ))
     require_private_dir(output.parent)
     with TemporaryDirectory(dir=output.parent, prefix=".report-inputs-") as temporary:
         root = Path(temporary) / "capture"

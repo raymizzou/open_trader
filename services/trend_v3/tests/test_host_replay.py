@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -625,6 +626,80 @@ def test_fixture_export_round_trips_and_requires_all_originals(
     assert not (missing / f"{DAY}.json").exists()
 
 
+def test_fixture_export_round_trips_one_held_batch_and_requires_each_frame(
+    replay, monkeypatch, tmp_path,
+):
+    from trend_v3 import daily_class_store
+
+    saved = tmp_path / "frozen"
+    evidence = saved / "reports/_evidence" / DAY
+    inbox = evidence / "inbox"
+    inbox.mkdir(parents=True)
+    frame_dir = evidence / "capture-frames"
+    frame_dir.mkdir()
+    for name in ("board", "sol", "eth"):
+        (frame_dir / f"{name}.png").write_bytes(name.encode())
+    board = {"observed_at": AT, "source": "capture-frames/board.png", "rows": []}
+    held = [
+        {"market": "CRYPTO", "instrument_type": "crypto", "instrument_id": name.upper(),
+         "platform_id": name.upper(), "code": f"CC.{name.upper()}USDT",
+         "data_date": "2026-01-06", "updated_at": AT, "surface": "official-detail",
+         "observed_at": f"{AT[:16]}:0{offset}+08:00",
+         "signals": ["反抽警报"], "temperature": "凉",
+         "source": f"capture-frames/{name}.png#detail",
+         "frame_sha256": sha256(name.encode()).hexdigest()}
+        for offset, name in enumerate(("sol", "eth"), 1)
+    ]
+    for row in held:
+        ref = row["source"].partition("#")[0]
+        replay.write(evidence / f"{ref}.meta.json", {"observed_at": AT})
+    submitted = f"{AT[:16]}:05+08:00"
+    replay.write(inbox / "board.json", board)
+    replay.write(inbox / "held.json", {"observed_at": submitted, "observations": held})
+    monkeypatch.setattr(daily_class_store, "load_committed_pool", lambda *args: (
+        {"board_observations": [board], "held_observations": held}, {},
+    ))
+    exported = replay.export_day(saved, DAY, tmp_path / "fixture")
+    _, batch = replay.read(exported)["submissions"]
+    assert batch["observed_at"] == submitted
+    registered = {}
+
+    def command(action, payload, options=()):
+        if action == "capture-frames":
+            mapping = {row["path"]: f"capture-frames/{row['path']}"
+                       for row in payload["records"]}
+            for row in payload["records"]:
+                filename = row["path"]
+                registered[mapping[filename]] = (
+                    sha256((inbox / filename).read_bytes()).hexdigest(),
+                    row["observed_at"],
+                )
+            return {"mapping": mapping}
+        assert action == "held"
+        observations = payload["observations"]
+        assert [row["instrument_id"] for row in observations] == ["SOL", "ETH"]
+        for original, row in zip(held, observations, strict=True):
+            digest, observed = registered[row["source"].partition("#")[0]]
+            assert row["frame_sha256"] == digest != original["frame_sha256"]
+            assert row["source"] != original["source"]
+            assert row["source"].endswith("#detail")
+            assert datetime.fromisoformat(observed) == datetime.fromisoformat(AT)
+            assert row["signals"] == original["signals"]
+        return {"status": "updated"}
+
+    at = datetime.fromisoformat(submitted)
+    slot = at.replace(minute=0, second=0)
+    assert replay.replay_submission(
+        batch, None, inbox, at, slot, command, {"frame_time_replacements": 0},
+    ) == "updated"
+    (frame_dir / "eth.png").unlink()
+    with pytest.raises(FileNotFoundError, match="eth.png"):
+        replay.export_day(saved, DAY, tmp_path / "missing-held-frame")
+    (inbox / "held.json").unlink()
+    with pytest.raises(ValueError, match="original submission"):
+        replay.export_day(saved, DAY, tmp_path / "missing-held-submission")
+
+
 @pytest.mark.parametrize("frozen", [False, True], ids=["missing-day", "empty-pool"])
 def test_fixture_export_rejects_days_without_submissions(replay, tmp_path, frozen):
     saved = tmp_path / "days" / DAY
@@ -792,3 +867,51 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
             assert not text.startswith(
                 ("/Users/", "/home/", "/private/var/", "~/", "file://")
             )
+
+
+@pytest.mark.parametrize("missing", ["day", "checkpoint", "complete"])
+def test_held_replay_missing_required_evidence_is_incomplete(replay, missing):
+    rows = [
+        {"day": "2026-12-24", "checkpoint": "opened"},
+        {"day": "2026-12-25", "checkpoint": "clear"},
+        {"day": "2026-12-26", "checkpoint": "pending"},
+        {"day": "2026-12-26", "checkpoint": "new-edition"},
+        {"day": "2026-12-26", "checkpoint": "close-card"},
+        {"day": "2026-12-26", "checkpoint": "closed"},
+        {"day": "2026-12-26", "checkpoint": "settled"},
+        {"day": "2026-12-26", "checkpoint": "no-replay"},
+        {"complete": True},
+    ]
+    assert replay.held_replay_problems(rows, 0) == []
+    removed = {"day": 1, "checkpoint": 5, "complete": 8}[missing]
+    errors = replay.held_replay_problems(rows[:removed] + rows[removed + 1:], 0)
+    assert errors and replay.exit_code([], errors) == 2
+    assert replay.exit_code([], replay.held_replay_problems(rows, 1)) == 2
+
+
+def test_held_replay_inputs_are_public_capture_text(replay):
+    fixture = replay.read(ENTRY.with_name("replay_held.json"))
+    assert [day["day"] for day in fixture["days"]] == [
+        "2026-12-24", "2026-12-25", "2026-12-26",
+    ]
+
+    def examine(value):
+        if isinstance(value, dict):
+            assert not value.keys() & {
+                "launch", "launch_receipt", "account", "account_id", "credentials",
+                "session", "ledger", "holdings", "positions", "home", "root",
+                "order_id",
+            }
+            for nested in value.values():
+                examine(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                examine(nested)
+        elif isinstance(value, str):
+            assert not value.startswith(("/Users/", "/home/", "/private/", "~/", "file://"))
+
+    for day in fixture["days"]:
+        kinds = [row["kind"] for row in day["submissions"]]
+        assert kinds.count("board_observations") == 1
+        assert "crypto_page_observations" in kinds
+    examine(fixture)

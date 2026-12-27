@@ -340,6 +340,10 @@ def hourly_prompt(
         "返回 unchanged 跳过其余母榜翻页。仅无基线或返回 scan_required: true 时，"
         "滚完整榜交 board 和本轮画面 JSON，遇暂停或无效状态立即停手。"
         "只下钻返回的 candidates，逐一提交 members 和同轮现场 JSON。"
+        "本轮主采集后在小时命令后加 `held-watch`，"
+        "母榜无变化、没有候选或 BTC 未采完也执行。"
+        "返回 skip 时记录原因。否则按搜索词打开官方详情页，从页面实读代码、数据日、"
+        "更新时间、温度和标签；用 capture-frames 登记画面，再用 held 提交。"
         "只用本轮已授权视觉来源，零 API、零核价，不修改收藏。"
     )
 

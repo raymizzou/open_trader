@@ -26,6 +26,7 @@ from trend_v3.paper_authority import (
 )
 from trend_v3.paper_evidence import TAIPEI, instant
 from trend_v3.paper_evidence import day as valid_day
+from trend_v3.paper_exit import OBSERVATIONS, observation_refs
 from trend_v3.paper_report import atomic_private
 
 PUBLISH_TIMEOUT = 20
@@ -183,7 +184,7 @@ def _collection_facts(edition, watermark):
     collection = projection["collection"]
     groups = collection["parent_board"]["groups"]
     pending = collection["pending_classes"]
-    return {
+    facts = {
         "board": [
             [group["name"], group.get("row_date")]
             for group in sorted(groups, key=lambda row: row["name"])
@@ -197,6 +198,13 @@ def _collection_facts(edition, watermark):
         ),
         "targets": collection["targets"],
     }
+    if (manifest := edition / OBSERVATIONS).exists():
+        facts["crypto_held"] = sorted(
+            [row[field] for field in ("code", "data_date", "temperature", "labels")]
+            for path in observation_refs(read_json(manifest))
+            for row in (read_json(edition / path),)
+        )
+    return facts
 
 
 def _publish(entry, service, root, edition, pin, source_pin, timeout, corrects):

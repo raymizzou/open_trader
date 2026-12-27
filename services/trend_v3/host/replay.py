@@ -38,6 +38,12 @@ RELEASES = ("skill-releases", "private-entry-releases")
 LEDGER = Path(".paper-entry/state.sqlite3")
 CHECKS = {"completed", "completed_has", "seats", "openable", "candidates"}
 OFFLINE_REASONS = {"broker_disconnected", "paper_market_facts_unavailable"}
+HELD_CHECKPOINTS = (
+    ("2026-12-24", "opened"), ("2026-12-25", "clear"),
+    *(("2026-12-26", checkpoint) for checkpoint in (
+        "pending", "new-edition", "close-card", "closed", "settled", "no-replay",
+    )),
+)
 
 
 def window(day):
@@ -84,6 +90,20 @@ def reader_view(html, parse):
 
 
 def match_submission(kind, record, originals):
+    if kind == "held_observations":
+        from trend_v3.paper_evidence import instant
+
+        fields = ("market", "instrument_type", "instrument_id", "platform_id", "code",
+                  "data_date", "temperature", "temperature_unreadable", "strength",
+                  "source", "frame_sha256")
+        return next((
+            source for source in originals
+            if isinstance(source.get("observations"), list)
+            for row in source["observations"] if isinstance(row, dict)
+            and all(row.get(key) == record.get(key) for key in fields)
+            and all(instant(row.get(key)) == instant(record.get(key))
+                    for key in ("observed_at", "updated_at"))
+        ), None)
     field = "rows" if kind == "board_observations" else "members"
     observed = datetime.fromisoformat(record["observed_at"])
     candidates = (
@@ -452,7 +472,7 @@ def originals(inbox):
     for path in files:
         data = read(path)
         if isinstance(data, dict) and data.get("observed_at") and (
-            {"rows", "members"} & data.keys()
+            {"rows", "members", "observations"} & data.keys()
         ):
             yield data
 
@@ -601,6 +621,7 @@ def frozen_submissions(saved, day, *, strict=True):
         for index, row in enumerate(rows)
     )
     submissions = []
+    held_batches = set()
     for observed, kind, _, row in records:
         entry = dict(observed_at=observed.isoformat(), kind=kind,
                      group=row.get("group"), options=capture_options(kind, row))
@@ -608,6 +629,13 @@ def frozen_submissions(saved, day, *, strict=True):
             payload = match_submission(kind, row, inbox)
             if payload is None:
                 raise ValueError(f"missing original submission at {observed}")
+            if kind == "held_observations":
+                if id(payload) in held_batches:
+                    continue
+                entry["observed_at"] = datetime.fromisoformat(
+                    payload["observed_at"],
+                ).astimezone(TAIPEI).isoformat()
+                held_batches.add(id(payload))
             refs = sorted(set(_capture_frame_references(payload)))
             frames = {ref: frame_metadata(ref) for ref in refs
                       if ref.startswith(("frames/", "capture-frames/"))}
@@ -619,6 +647,7 @@ def frozen_submissions(saved, day, *, strict=True):
                 raise
             entry["error"] = str(error)
         submissions.append(entry)
+    submissions.sort(key=lambda entry: datetime.fromisoformat(entry["observed_at"]))
     return submissions, paths
 
 
@@ -654,6 +683,7 @@ def placeholder_png(identifier):
 def replay_submission(entry, paths, inbox, observed, slot, command, point):
     if "error" in entry:
         raise ValueError(entry["error"])
+    held = entry["kind"] == "held_observations"
     records, names, replacements = [], {}, 0
     for ref, frame in entry["frames"].items():
         if paths is None:
@@ -679,8 +709,14 @@ def replay_submission(entry, paths, inbox, observed, slot, command, point):
     body = json.dumps(entry["payload"], ensure_ascii=False)
     for ref, name in sorted(names.items(), key=lambda pair: -len(pair[0])):
         body = body.replace(ref, mapping[name])
+    payload = json.loads(body)
+    if held:
+        digests = {mapping[row["path"]]: row["sha256"] for row in records}
+        for row in payload["observations"]:
+            row["frame_sha256"] = digests[row["source"].partition("#")[0]]
+        return command("held", payload, entry["options"])["status"]
     action = "board" if entry["kind"] == "board_observations" else "members"
-    return command(action, json.loads(body), entry["options"])["status"]
+    return command(action, payload, entry["options"])["status"]
 
 
 def launch_receipt(home, day, launch):
@@ -788,18 +824,20 @@ def replay_worker(saved, pin, day, cases, output):
                 write(config / "daily-state/scheduled-slot.json",
                       dict(day=day, launch=launch["launch"], mode="normal",
                            slot=slot.isoformat(timespec="minutes")))
-                group = entry["group"] or "board"
+                held = entry["kind"] == "held_observations"
+                group = "held" if held else entry["group"] or "board"
                 try:
                     status = replay_submission(
                         entry, paths, inbox, observed, slot, command, point,
                     )
-                    accepted = status in {
+                    accepted_statuses = {"updated", "unchanged"} if held else {
                         "baseline", "current", "partial", "complete",
                         "series_pending", "subpools_pending",
                     }
-                    point["submissions"].append(dict(group=group, status=status,
-                                                     completed=group in completed(),
-                                                     accepted=accepted))
+                    point["submissions"].append(dict(
+                        group=group, status=status, completed=group in completed(),
+                        accepted=status in accepted_statuses,
+                    ))
                 except (OSError, ValueError, KeyError) as error:
                     point["errors"].append(f"{observed.isoformat()} {group}: {error}")
                 record = next(pending, None)
@@ -854,7 +892,25 @@ def sandbox_profile(work):
             ' (literal "/usr/bin/launchctl"))')
 
 
-def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, stop):
+def held_replay_problems(points, code):
+    expected = [
+        {"day": day, "checkpoint": checkpoint} for day, checkpoint in HELD_CHECKPOINTS
+    ] + [{"complete": True}]
+    if code or points != expected:
+        observed = [row.get("checkpoint", "complete") for row in points]
+        return [f"held replay incomplete (exit {code}, checkpoints {observed})"]
+    return []
+
+
+def held_replay_worker(saved, pin, _day, _cases, output):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from replay_held import play
+
+    play(Path(saved), pin, Path(output))
+
+
+def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, stop,
+                 *, held=False):
     start = monotonic()
     work = Path(mkdtemp(prefix=f".{side}-{day}-", dir=run))
     home, tmp, output = work / "home", work / "tmp", work / "points.jsonl"
@@ -892,8 +948,9 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
                 env = {"HOME": str(home), "TMPDIR": str(tmp), "TZ": "Asia/Taipei",
                        "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
                        "PYTHONDONTWRITEBYTECODE": "1"}
+                worker = "held_replay_worker" if held else "replay_worker"
                 boot = ("import runpy, sys; "
-                        "runpy.run_path(sys.argv[1])['replay_worker'](*sys.argv[2:])")
+                        f"runpy.run_path(sys.argv[1])[{worker!r}](*sys.argv[2:])")
                 prefix, python = [], sys.executable
                 if sys.platform == "darwin":
                     prefix = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(work)]
@@ -926,13 +983,17 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
                         points.append(row)
                     except ValueError:
                         code = 2
-        points, problems = read_checkpoints(points)
+        if held:
+            problems = held_replay_problems(points, code)
+        else:
+            points, problems = read_checkpoints(points)
         return points, code, monotonic() - start, problems
     finally:
         cleanup(work)
 
 
-def run_batch(repo, root, run, source, days, sides, cases, private_pin):
+def run_batch(repo, root, run, source, days, sides, cases, private_pin,
+              *, held_input=None):
     stop = Event()
     filtered = {day: [case for case in cases if case["day"] == day] for day in days}
     inputs = {day: root / f"{day}.json" if source is None else root / "days" / day
@@ -942,8 +1003,13 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
             isolated_run, repo, run, source, inputs[day], side, pin, day,
             filtered[day], private_pin, stop,
         ) for day in days for side, pin in sides.items()}
+        held_job = None if held_input is None else pool.submit(
+            isolated_run, repo, run, None, held_input, "head", sides["head"],
+            "held", [], None, stop, held=True,
+        )
         try:
             results = {key: job.result() for key, job in jobs.items()}
+            held_result = held_job.result() if held_job is not None else None
         except KeyboardInterrupt:
             stop.set()
             for job in jobs.values():
@@ -951,6 +1017,12 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin):
             return [], [], ["Interrupted"]
 
     report, failures, errors = [], [], []
+    if held_result is not None:
+        points, _, seconds, problems = held_result
+        errors.extend(problems)
+        report.append(f"Held crypto replay: {seconds:.1f}s")
+        report.extend(f"{row['day']} {row['checkpoint']}" for row in points
+                      if "day" in row and "checkpoint" in row)
     problems_by_side = {}
     for (day, side), (points, code, _, journal_errors) in results.items():
         other = results[day, "base"][0] if side == "head" and "base" in sides else None
@@ -1077,6 +1149,8 @@ def main():
                                dir=root / "runs"))
         report, failures, errors = run_batch(
             repo, root, run, source, days, sides, cases, args.private_entry,
+            held_input=script.with_name("replay_held.json")
+            if args.fixtures and not args.case else None,
         )
     except KeyboardInterrupt:
         errors.append("Interrupted")
@@ -1089,8 +1163,9 @@ def main():
         f"Total: {monotonic() - start:.1f}s",
         "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
         "and quantities.",
-        "Excludes live screen reading, board probes, intraday release changes, "
-        "Feishu, the Web UI, the real broker and orders beyond intraday A-share opens.",
+        "The crypto held fixture exercises offline Feishu and Binance Demo. "
+        "Live screen reading, board probes, intraday release changes, the Web UI "
+        "and live broker requests are outside replay coverage.",
     ])
     result = "\n".join(report)
     print(result)

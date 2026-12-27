@@ -425,6 +425,15 @@ def test_scheduled_prompt_mentions_probe_light_check_and_keeps_guards(launch_pro
         assert removed not in prompt
 
 
+def test_scheduled_prompt_runs_held_watch_independently_of_board(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+    watch = prompt.split("逐一提交 members", 1)[1].split("`held-watch`", 1)
+    assert len(watch) == 2
+    for condition in ("母榜无变化", "没有候选", "BTC 未采完"):
+        assert condition in watch[1]
+    assert "官方详情页" in watch[1]
+
+
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     prompt = launch_prompt(smoke=True)
 
@@ -435,6 +444,16 @@ def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     assert "WeChat" not in prompt
     assert "大类资产 → 金融资产" not in prompt
     assert "collection.py closeout" not in prompt
+
+
+def test_scheduled_skill_documents_crypto_held_identity_and_availability():
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/trend-v3-daily-report"
+    text = skill.joinpath("SKILL.md").read_text()
+    step = text.split("7. 主采集后", 1)[1].split("## 主机发布", 1)[0]
+    assert "`platform_id`、`instrument_id` 都填页面实读的裸代码" in step
+    assert "`code` 填 `CC.<裸代码>USDT`" in step
+    assert "`SOL`、`SOL`、`CC.SOLUSDT`" in step
+    assert "定时采集只恢复加密持仓取证，股票类仍暂停" in text
 
 
 def test_scheduled_skill_limits_linked_visual_workflow():

@@ -516,6 +516,7 @@ def collect_binance(
     proxy_url: str | None = None,
     transport=None,
     now: datetime | None = None,
+    broker_config=None,
 ):
     """Write a private, importable package for the frozen report's official orders."""
     output_dir = output_dir.absolute()
@@ -523,9 +524,11 @@ def collect_binance(
     if S_IMODE(output_dir.stat().st_mode) != 0o700:
         raise PermissionError("Binance receipt output requires mode 0700")
     report = frozen_report(root, date, revision, release)
-    config = {"environment": "SIMULATE", "proxy_url": proxy_url}
-    if credentials_path is not None or credentials is None:
-        config["credentials_path"] = credentials_path or DEFAULT_CREDENTIALS_PATH
+    config = broker_config
+    if config is None:
+        config = {"environment": "SIMULATE", "proxy_url": proxy_url}
+        if credentials_path is not None or credentials is None:
+            config["credentials_path"] = credentials_path or DEFAULT_CREDENTIALS_PATH
     broker = BinanceDemoBroker(config, credentials=credentials, transport=transport)
     try:
         account = broker.account_identity()
