@@ -314,6 +314,7 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         "C2",
         "C3",
         "C4",
+        "C5",
     }
     assert replay.check_case(case, [checkpoint]) == []
     for key, variants in {
@@ -357,6 +358,11 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
     trade = {"at": AT, "codes": [CODE], "quantity": 2000}
     good = {
         "plan": [[CODE, BROKER_CODE, 2000, True]],
+        "reader": {"openable": [CODE], "items": [BROKER_CODE]},
+        "card": [
+            [BROKER_CODE, "approve", "【同意】"], [BROKER_CODE, "deny", "【拒绝】"],
+        ],
+        "before_clicks": 0,
         "approvals": [["ok", False]],
         "orders": [[BROKER_CODE, 2000, "BUY", "SIMULATE", "fake-1"]],
         "duplicates": [["ok", True]],
@@ -366,6 +372,8 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
         "ledger": [[CODE, "filled", 2000, "fake-1", AT]],
         "display": [[CODE, "全部成交"]],
         "display_synced": True,
+        "denied": [],
+        "holdings": ["600001"],
     }
     assert replay.check_trade(trade, good) is None
     wrong_code = good | {
@@ -383,6 +391,10 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
         "ledger": [[CODE, "filled", 1000, "fake-1", AT]],
     }
     for step, changes in [
+        ("reader", {"reader": good["reader"] | {"openable": []}}),
+        ("reader", {"reader": good["reader"] | {"items": []}}),
+        ("card", {"card": good["card"][:1]}),
+        ("card", {"before_clicks": 1}),
         ("order", {"orders": []}),
         ("order", {"orders": good["orders"] * 2}),
         ("plan", smaller),
@@ -402,9 +414,46 @@ def test_n6_trade_grading_uses_independent_quantity_and_durable_receipts(replay)
         ("order", {"orders": [[BROKER_CODE, 2000, "BUY", "REAL", "fake-1"]]}),
         ("approval", {"approvals": [["ok", True]]}),
         ("report", {"display_synced": False}),
+        ("report", {"holdings": []}),
     ]:
         failure = replay.check_trade(trade, good | changes)
         assert failure and failure[0] == step
+
+
+def test_trade_grading_requires_a_durable_denial_without_order_or_holding(replay):
+    trade = {"at": AT, "codes": [CODE], "quantity": 2000, "deny": [CODE]}
+    actual = {
+        "plan": [[CODE, BROKER_CODE, 2000, True]],
+        "reader": {"openable": [CODE], "items": [BROKER_CODE]},
+        "card": [
+            [BROKER_CODE, "approve", "【同意】"], [BROKER_CODE, "deny", "【拒绝】"],
+        ],
+        "before_clicks": 0,
+        "approvals": [["ok", False]], "duplicates": [],
+        "after_duplicate": 0, "after_dispatch": 0,
+        "pending": [], "ledger": [], "display": [], "display_synced": True,
+        "denied": [CODE], "holdings": [],
+    }
+    assert replay.check_trade(trade, actual) is None
+    for step, changes in [
+        ("order", {"orders": [[BROKER_CODE, 2000, "BUY", "SIMULATE", "fake-1"]]}),
+        ("fill", {"ledger": [[CODE, "filled", 2000, "fake-1", AT]]}),
+        ("report", {"denied": []}),
+        ("report", {"holdings": ["600001"]}),
+    ]:
+        assert replay.check_trade(trade, actual | changes)[0] == step
+
+
+@pytest.mark.parametrize("deny", [[CODE], [], ["600002.SH"], CODE, None])
+def test_trade_case_accepts_only_a_deny_list_of_planned_codes(replay, deny):
+    case = report_case(completed=["甲类"]) | {
+        "trade": {"at": AT, "codes": [CODE], "quantity": 2000, "deny": deny},
+    }
+    if deny in ([CODE], []):
+        assert replay.load_cases({"cases": [case]}) == [case]
+    else:
+        with pytest.raises(ValueError, match="Invalid trade"):
+            replay.load_cases({"cases": [case]})
 
 
 def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_path):
@@ -448,11 +497,13 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
             return []
 
     monkeypatch.setattr(paper_approval, "ApprovalService", Approval)
-    actual = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+    trade = {"at": AT, "codes": [CODE], "quantity": 2000}
+    actual = replay.trade_day(
+        None, None, DAY, datetime.fromisoformat(AT), database, trade, None,
+    )
     assert "display_synced" in actual.get("incomplete", "")
     assert calls == [DAY]
 
-    trade = {"at": AT, "codes": [CODE], "quantity": 2000}
     checkpoint = point(
         record_hours=["07T13"],
         trades={"C1": actual},
@@ -484,7 +535,9 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
         initial | {"wave_ready": False, "display_synced": False},
     ):
         reports = iter([report])
-        empty = replay.trade_day(None, None, DAY, datetime.fromisoformat(AT), database)
+        empty = replay.trade_day(
+            None, None, DAY, datetime.fromisoformat(AT), database, trade, None,
+        )
         assert "incomplete" not in empty
         assert replay.check_trade(trade, empty)[0] == "plan"
 

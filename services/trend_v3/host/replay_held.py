@@ -188,6 +188,27 @@ class FeishuHTTP:
         ]
 
 
+def configure_feishu(config):
+    notification = config.feishu_alert_config_path
+    notification.parent.mkdir(parents=True, exist_ok=True)
+    env_file = notification.with_name("replay.env")
+    env_file.write_text("FEISHU_APP_ID=replay\nFEISHU_APP_SECRET=replay\n")
+    write(notification, {"type": "feishu_app", "receive_id_type": "chat_id",
+                         "receive_id": "replay-chat", "env_file": str(env_file),
+                         "base_url": "https://feishu.example.invalid/open-apis"})
+
+
+def click_feishu_button(handler, message, value):
+    from trend_v3.feishu_ws import Frame
+
+    payload = {"open_id": OPERATOR, "open_message_id": message,
+               "action": {"value": value}}
+    frame = Frame(1, 1, 1, 1, headers=[("type", "card")],
+                  payload=json.dumps(payload).encode())
+    handler.handle(frame, lambda _ack: None)
+    assert handler.wait_idle(), "approval callback did not finish"
+
+
 class TickComplete(Exception):
     pass
 
@@ -217,7 +238,7 @@ def play(saved, pin, output):
 
     from trend_v3 import kelly_binance_receipts, kelly_paper, kelly_paper_receipts
     from trend_v3.daily_class_store import read_capture_watermark
-    from trend_v3.feishu_ws import FeishuCardActionHandler, Frame
+    from trend_v3.feishu_ws import FeishuCardActionHandler
     from trend_v3.interactive_notify import FeishuReportNotifier
     from trend_v3.interactive_web import Supervisor
     from trend_v3.kelly_paper_source import frozen_report
@@ -259,12 +280,7 @@ def play(saved, pin, output):
     write(credentials, {"environment": "SIMULATE", "api_key": "replay-key",
                         "api_secret": "replay-secret"})
     write(settings, {"environment": "SIMULATE", "binance": {"environment": "SIMULATE"}})
-    notification = service_config.feishu_alert_config_path
-    env_file = notification.with_name("replay.env")
-    env_file.write_text("FEISHU_APP_ID=replay\nFEISHU_APP_SECRET=replay\n")
-    write(notification, {"type": "feishu_app", "receive_id_type": "chat_id",
-                         "receive_id": "replay-chat", "env_file": str(env_file),
-                         "base_url": "https://feishu.example.invalid/open-apis"})
+    configure_feishu(service_config)
 
     def new_service():
         def broker():
@@ -296,14 +312,10 @@ def play(saved, pin, output):
             assert not worker.is_alive(), "Kelly sync did not finish"
 
     def callback(message, value):
-        handler = FeishuCardActionHandler(supervisor.service, supervisor.notifier)
-        payload = {"open_id": OPERATOR, "open_message_id": message,
-                   "action": {"value": value}}
-        frame = Frame(1, 1, 1, 1, headers=[("type", "card")],
-                      payload=json.dumps(payload).encode())
-        with handler:
-            handler.handle(frame, lambda _ack: None)
-            assert handler.wait_idle(), "approval callback did not finish"
+        with FeishuCardActionHandler(
+            supervisor.service, supervisor.notifier,
+        ) as handler:
+            click_feishu_button(handler, message, value)
 
     def day_setup(day):
         owner = launch_receipt(home, day, {

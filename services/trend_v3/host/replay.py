@@ -253,7 +253,14 @@ def load_cases(value):
                 raise ValueError(f"Invalid checkpoint: {check!r}")
         if "trade" in case:
             trade = case["trade"]
-            if trade.keys() != {"at", "codes", "quantity"}:
+            required = {"at", "codes", "quantity"}
+            deny = trade.get("deny", [])
+            if (
+                not required <= trade.keys() <= required | {"deny"}
+                or not isinstance(deny, list)
+                or any(not isinstance(code, str) or code not in trade["codes"]
+                       for code in deny)
+            ):
                 raise ValueError(f"Invalid trade: {trade!r}")
         start, end = window(case["day"])
         times = map(datetime.fromisoformat, case_times([case]))
@@ -304,31 +311,47 @@ def broker_code(code):
 
 def check_trade(trade, observed):
     codes, qty = sorted(trade["codes"]), trade["quantity"]
+    denied = sorted(set(trade.get("deny", [])))
+    approved = [code for code in codes if code not in denied]
     plan = observed.get("plan", [])
     symbols = {code: broker_code(code) for code in codes}
     orders = observed.get("orders", [])
     order_ids = {row[0]: row[4] for row in orders}
-    count = len(codes)
-    buy_orders = sorted((symbol, qty, "BUY", "SIMULATE") for symbol in symbols.values())
+    count = len(approved)
+    buy_orders = sorted((symbols[code], qty, "BUY", "SIMULATE") for code in approved)
     receipt_rows = observed.get("ledger", [])
     display_rows = sorted(observed.get("display", []))
+    reader = observed.get("reader", {})
+    card = sorted(observed.get("card", []))
+    buttons = sorted(
+        [symbol, action, label] for symbol in symbols.values()
+        for action, label in (("approve", "【同意】"), ("deny", "【拒绝】"))
+    )
     steps = {
         "plan": ([(code, symbols[code], qty, True) for code in codes],
                  sorted((code, symbol, Decimal(str(n)), ready)
                         for code, symbol, n, ready in plan)),
-        "approval": ([["ok", False]] * count, observed.get("approvals")),
+        "reader": ((codes, sorted(symbols.values())),
+                   (sorted(set(reader.get("openable", [])) & set(codes)),
+                    sorted(reader.get("items", [])))),
+        "card": ((buttons, 0), (card, observed.get("before_clicks"))),
+        "approval": ([["ok", False]] * len(codes), observed.get("approvals")),
         "order": (buy_orders, sorted(tuple(row[:4]) for row in orders)),
         "duplicate": (([["ok", True]] * count, count, count),
                       (observed.get("duplicates"), observed.get("after_duplicate"),
                        observed.get("after_dispatch"))),
         "fill": (([], [(code, "filled", qty, order_ids.get(symbols[code]), True)
-                       for code in codes]),
+                       for code in approved]),
                  (observed.get("pending"), sorted(
                      (code, state, Decimal(str(n or 0)), order_id, bool(reconciled))
                      for code, state, n, order_id, reconciled in receipt_rows
                  ))),
-        "report": ((True, [[code, "全部成交"] for code in codes]),
-                   (observed.get("display_synced"), display_rows)),
+        "report": (
+            (True, [[code, "全部成交"] for code in approved], denied,
+             sorted(code.split(".")[0] for code in approved)),
+            (observed.get("display_synced"), display_rows,
+             sorted(observed.get("denied", [])), sorted(observed.get("holdings", []))),
+        ),
     }
     for step, (expected, actual) in steps.items():
         if observed.get("error", [None])[0] == step:
@@ -509,18 +532,28 @@ def clear_current_plans(database, day):
             db.execute("DELETE FROM current_plan WHERE report_day >= ?", (day,))
 
 
-def trade_day(config, signer, day, at, database):
+def trade_day(config, signer, day, at, database, trade, parse):
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_notify import FeishuReportNotifier
     from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_broker import CompositePaperBroker, futu_route
     from trend_v3.paper_futu import FutuPaperBroker
 
     sdk = FakeSDK(lambda: at)
+    decisions = []
+
+    class RecordedApprovalService(ApprovalService):
+        def decide(self, **request):
+            answer = super().decide(**request)
+            decisions.append([answer["status"], answer.get("idempotent", False)])
+            return answer
 
     def service():
         def factory():
             adapter = FutuPaperBroker(FUTU_CONFIG, sdk=sdk, clock=lambda: at)
             return CompositePaperBroker([futu_route(adapter)])
-        return ApprovalService(config, signer, broker_factory=factory, clock=lambda: at)
+        return RecordedApprovalService(config, signer, broker_factory=factory,
+                                       clock=lambda: at)
 
     actual, step = {}, "plan"
     try:
@@ -547,21 +580,62 @@ def trade_day(config, signer, day, at, database):
             [identity[line["item"]], line["code"], str(line["quantity"]),
              bool(items.get(line["item"], {}).get("approve_token"))] for line in lines
         ]
-        requests = [
-            dict(report_date=day, revision=report["revision"], action="approve",
-                 plan_id=report["plan_id"], item_id=row["item_id"],
-                 signature=row["approve_token"],
-                 issued_at=row["issued_at"], expires_at=row["expires_at"])
-            for item in identity if (row := items.get(item, {})).get("approve_token")
-        ]
+        step = "reader"
+        reader = config.data_root / "reports" / f"{day}.html"
+        view = reader_view(reader.read_text(), parse)
+        actual["reader"] = {
+            "openable": [code for group in view["openable"].values() for code in group],
+            "items": [row["code"] for item, row in items.items() if item in identity],
+        }
+
+        step = "card"
+        from replay_held import FeishuHTTP, click_feishu_button, configure_feishu
+
+        configure_feishu(config)
+        feishu = FeishuHTTP()
+
+        def notifier(service):
+            return FeishuReportNotifier(
+                config, signer, request_json=feishu.request,
+                inspect_report=service.inspect_report, clock=lambda: at,
+            )
+
+        notifications = notifier(broker)
+        notifications.notify_if_needed(report, now=at)
+        actual["before_clicks"] = len(sdk.orders)
+        actual["card"] = []
+        requests = []
+        deny = set(trade.get("deny", []))
+        for message, card in feishu.sent:
+            elements = card["elements"]
+            for index, element in enumerate(elements):
+                for button in element.get("actions", []):
+                    value = button.get("value", {})
+                    item, action = value.get("item_id"), value.get("action")
+                    if (button.get("tag") != "button"
+                            or action not in ("approve", "deny")):
+                        continue
+                    code = items.get(item, {}).get("code", "")
+                    preceding = elements[index - 1].get("content", "") if index else ""
+                    visible = code and re.search(rf"\b{re.escape(code)}\b", preceding)
+                    actual["card"].append([code if visible else "", action,
+                                           button.get("text", {}).get("content", "")])
+                    if item in identity and action == ("deny" if identity[item] in deny
+                                                        else "approve"):
+                        requests.append((message, value))
+
         for step, key in (("approval", "approvals"), ("duplicate", "duplicates")):
             if step == "duplicate":
                 broker = service()
-            actual[key] = []
-            for request in requests:
-                at += timedelta(seconds=1)
-                answer = broker.decide(**request)
-                actual[key].append([answer["status"], answer.get("idempotent", False)])
+                notifications = notifier(broker)
+            decisions.clear()
+            with FeishuCardActionHandler(broker, notifications) as handler:
+                for message, value in requests:
+                    if step == "duplicate" and value["action"] != "approve":
+                        continue
+                    at += timedelta(seconds=1)
+                    click_feishu_button(handler, message, value)
+            actual[key] = decisions.copy()
             if step == "approval":
                 fields = ("code", "qty", "trd_side", "trd_env", "order_id")
                 actual["orders"] = [[row[key] for key in fields] for row in sdk.orders]
@@ -577,10 +651,22 @@ def trade_day(config, signer, day, at, database):
             actual["ledger"] = [[identity.get(item, ""), *rest] for item, *rest in rows]
         step = "report"
         report = broker.inspect_report(day)
-        actual["display"] = [[identity[row["item_id"]], row["state_text"]]
-                             for row in report["items"]
-                             if row.get("item_id") in identity]
+        recorded = {identity[row["item_id"]]: row for row in report["items"]
+                    if row.get("item_id") in identity}
+        actual["display"] = [[code, row["state_text"]]
+                             for code, row in recorded.items() if code not in deny]
+        actual["denied"] = [
+            code for code, row in recorded.items() if row["state"] == "denied"
+        ]
         actual["display_synced"] = report.get("display_synced")
+        actual["holdings"] = [
+            cells[0].text().strip().split()[0]
+            for panel in parse(reader.read_text()).root.all("section")
+            if panel.attrs.get("id") == "simulation"
+            for holdings in panel.all("div", "holdings")
+            if any(title.text() == "A股" for title in holdings.all("h3"))
+            for row in holdings.all("tr") if (cells := row.all("td"))
+        ]
     except Exception as error:
         actual["error"] = [step, f"{type(error).__name__}: {error}"]
     return actual
@@ -735,10 +821,11 @@ def replay_worker(saved, pin, day, cases, output):
     tools = Path(__file__).resolve().parents[1]
     parse = runpy.run_path(str(tools / "report_entry/html_dom.py"))["Parser"]
     skill = service / ".agents/skills/trend-v3-daily-report"
-    imports = (config, service / "src", service / "report_entry", skill)
+    imports = (config, service / "src", service / "report_entry", skill, tools / "host")
     sys.path[:0] = list(map(str, imports))
     import hourly_visual
     from daily_publisher import publish_day
+    from replay_held import OPERATOR
 
     from trend_v3.daily_class_store import DailyJsonMissingError, read_capture_watermark
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
@@ -852,8 +939,11 @@ def replay_worker(saved, pin, day, cases, output):
                 clone(home, copy)
                 launch_receipt(copy, day, dict(launch))
                 point.setdefault("trades", {})[case["id"]] = trade_day(
-                    ApprovalConfig(home=copy, release_pin=pin), signer, day, plan_at,
-                    copy / DATA / "reports/_evidence" / LEDGER,
+                    ApprovalConfig(home=copy, release_pin=pin,
+                                   external_base_url="https://reports.example.invalid",
+                                   allowed_feishu_open_ids=(OPERATOR,)),
+                    signer, day, plan_at, copy / DATA / "reports/_evidence" / LEDGER,
+                    trade, parse,
                 )
                 cleanup(copy)
             point["plan"], plan = {}, {}
@@ -1163,6 +1253,7 @@ def main():
         f"Total: {monotonic() - start:.1f}s",
         "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
         "and quantities.",
+        "C1 and C5 exercise offline Feishu opening cards and Futu simulation. "
         "The crypto held fixture exercises offline Feishu and Binance Demo. "
         "Live screen reading, board probes, intraday release changes, the Web UI "
         "and live broker requests are outside replay coverage.",

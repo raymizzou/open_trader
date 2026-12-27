@@ -226,7 +226,7 @@ Run from a clean checkout. The checked-in `host/replay_cases.json` supplies
 case expectations for every tested revision. Frozen records and diagnostics
 for Mini replays live in `~/.local/share/trend-replay/days/` and `runs/`.
 
-The GitHub CI `replay` job runs C1–C4 from `host/replay_days/` with Python
+The GitHub CI `replay` job runs C1–C5 from `host/replay_days/` with Python
 3.12 or later. `--fixtures` uses the checked-in submissions, placeholder PNGs
 and a temporary HOME. It also accepts `--head` and `--case`. Use Mini replay
 for older releases that require a private entry snapshot.
@@ -251,10 +251,12 @@ Mini preserves `report.txt`, checkpoint JSONL and stderr. Fixture runs print
 the stderr tail on failure. On Mini, `--export` writes a new fixture from a
 frozen day and refuses to overwrite an existing file.
 
-Replay starts at archived collection submissions and exercises intraday A-share
-openings through a simulated broker. It does not cover live screen reading,
-board probes, intraday release changes, Feishu, the Web UI, the live broker, or
-orders outside those openings. Offline plan candidates omit broker-side checks.
+Replay starts at archived collection submissions. C1 and C5 use offline Feishu
+cards and callbacks to exercise intraday A-share openings through Futu simulation.
+C5 also checks that a rejected opening produces no order or holding. The crypto
+held fixture uses offline Feishu and Binance Demo. Live screen reading, board
+probes, intraday release changes, the Web UI and live broker requests are outside
+replay coverage. Offline plan candidates omit broker-side checks.
 
 ## Hourly original-tab schedule
 

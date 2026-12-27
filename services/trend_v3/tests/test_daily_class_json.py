@@ -2380,6 +2380,29 @@ def test_late_unbound_retry_leaves_active_checkpoint_unchanged(tmp_path):
     assert not (reports / DAY / f"{DAY}.json").exists()
 
 
+def test_members_registration_normalizes_matching_cn_stock_code(tmp_path):
+    _, run = hourly_command(tmp_path)
+    cases = [
+        ("匹配组", "CN.603233", "603233.SH"),
+        ("不匹配组", "CN.600000", "CN.600000"),
+    ]
+    submit_boards(run, *(
+        group(name, market="CN", data_date=TRADE, temperature="热", version="v2")
+        for name, _, _ in cases
+    ))
+    row = member("603233.SH", market="CN", instrument_type="stock", data_date=TRADE,
+                 signals=["温转热"], detail_source="frames/603233-detail.png")
+    for name, code, expected in cases:
+        live = run("members", membership(
+            name, f"{TRADE}T17:32", [row | {"code": code}], page_timestamp=STAMP,
+            class_version="v2", subpool_directory=False,
+        ))
+        assert live["complete"], live
+        [registered] = live["raw_members"]
+        assert registered["instrument_id"] == "603233.SH"
+        assert registered["code"] == expected
+
+
 def test_code_less_crypto_member_is_archived_and_exported_with_code(
     tmp_path, visual,  # noqa: F811
 ):

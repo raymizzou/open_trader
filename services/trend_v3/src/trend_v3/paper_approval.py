@@ -2405,7 +2405,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         verified_days = {
             when.isoformat()
             for name in declared_targets
-            if name != "BOARD"
+            if name != "BOARD" and cash_calendar_market(name) != "CRYPTO"
             and (when := collection_target(collection, name, report_day)) is not None
         }
         board_day = collection_target(collection, "BOARD", report_day)
