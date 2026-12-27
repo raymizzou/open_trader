@@ -14246,10 +14246,10 @@ def test_paper_2026_calendar_alias_rejects_stale_parent_and_accepts_corrected(tm
     assert "route" in result and sdk.quote_calls
 
 
-def test_paper_2027_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
+def test_paper_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
     from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
 
-    report_day, basis = "2027-01-05", "2027-01-04"
+    report_day, basis = "2028-01-05", "2028-01-04"
     proof = alias_equity_calendar(report_day, basis, basis)
     calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
     projection, _, row, preflight = alias_calendar_preflight(
