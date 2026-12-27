@@ -124,6 +124,7 @@
    "id": "C5",
    "title": "跨市场大类周末日期与 A 股模拟开仓（周一上午为构造）",
    "issue": 761,
+   "fixture_only": true,
    "day": "2026-12-28",
    "checks": [
     {

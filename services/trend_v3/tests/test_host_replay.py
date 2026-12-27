@@ -343,11 +343,16 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         source.replace("entry-positive", "entry-watch") + position,
     ):
         assert replay.check_case(case, [checkpoint | replay.reader_view(html, parse)])
+    fixture_case = case | {"fixture_only": False}
+    assert replay.load_cases({"cases": [fixture_case]}) == [fixture_case]
     for invalid in (
         [],
         [report_case(unknown=[])],
         [report_case()],
         [case | {"checks": []}],
+        [case | {"fixture_only": "true"}],
+        [case | {"fixture_only": 1}],
+        [case | {"fixture_only": None}],
     ):
         with pytest.raises(ValueError):
             replay.load_cases({"cases": invalid})
@@ -920,6 +925,46 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
             assert not text.startswith(
                 ("/Users/", "/home/", "/private/var/", "~/", "file://")
             )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param([], ["C1", "C2", "C3", "C4"], id="frozen"),
+        pytest.param(["--fixtures"], ["C1", "C2", "C3", "C4", "C5"], id="fixtures"),
+        pytest.param(["--case", "C5"], [], id="frozen-c5"),
+        pytest.param(["--fixtures", "--case", "C5"], ["C5"], id="fixtures-c5"),
+    ],
+)
+def test_replay_selects_fixture_only_cases_by_mode(
+    replay, monkeypatch, tmp_path, capsys, args, expected,
+):
+    import sys
+    import tempfile
+
+    selected = []
+
+    def git(_repo, command, *_args):
+        return {"status": "", "rev-parse": "a" * 40}[command]
+
+    def run_batch(_repo, _root, _run, _source, days, _sides, cases, _pin, **_kwargs):
+        assert days == sorted({case["day"] for case in cases})
+        selected.extend(case["id"] for case in cases)
+        return [], [], []
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "argv", [str(ENTRY), *args])
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(replay.os, "umask", lambda _: 0o77)
+    monkeypatch.setattr(replay, "git", git)
+    monkeypatch.setattr(replay, "run_batch", run_batch)
+
+    code = replay.main()
+    assert selected == expected
+    assert code == (0 if expected else 2)
+    if not expected:
+        assert "No matching replay days or cases" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["day", "checkpoint", "complete"])

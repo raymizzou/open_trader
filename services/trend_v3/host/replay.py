@@ -243,9 +243,12 @@ def load_cases(value):
     cases = value["cases"]
     if not cases:
         raise ValueError("No replay cases")
-    case_fields = {"id", "title", "issue", "day", "checks", "trade"}
+    case_fields = {"id", "title", "issue", "day", "checks", "trade", "fixture_only"}
     for case in cases:
-        if case.keys() - case_fields or not case["checks"]:
+        if (
+            case.keys() - case_fields or not case["checks"]
+            or not isinstance(case.get("fixture_only", False), bool)
+        ):
             raise ValueError(f"Invalid case: {case!r}")
         for check in case["checks"]:
             fields = check.keys() - {"at"}
@@ -1225,7 +1228,11 @@ def main():
             if args.day:
                 raise ValueError("--day requires --compare")
             cases = load_cases(read(script.with_name("replay_cases.json")))
-            cases = [case for case in cases if not args.case or case["id"] == args.case]
+            cases = [
+                case for case in cases
+                if (args.fixtures or not case.get("fixture_only"))
+                and (not args.case or case["id"] == args.case)
+            ]
             days = sorted({case["day"] for case in cases})
         if not days or any(date.fromisoformat(day).isoformat() != day for day in days):
             raise ValueError("No matching replay days or cases")

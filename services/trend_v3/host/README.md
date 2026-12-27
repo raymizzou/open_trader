@@ -228,8 +228,9 @@ for Mini replays live in `~/.local/share/trend-replay/days/` and `runs/`.
 
 The GitHub CI `replay` job runs C1–C5 from `host/replay_days/` with Python
 3.12 or later. `--fixtures` uses the checked-in submissions, placeholder PNGs
-and a temporary HOME. It also accepts `--head` and `--case`. Use Mini replay
-for older releases that require a private entry snapshot.
+and a temporary HOME. C5 runs only with `--fixtures` because its Monday morning
+submissions are synthetic. Fixture replay also accepts `--head` and `--case`.
+Use Mini replay for older releases that require a private entry snapshot.
 
 ```sh
 python3 services/trend_v3/host/replay.py --fixtures
