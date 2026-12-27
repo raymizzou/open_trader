@@ -425,6 +425,15 @@ def test_scheduled_prompt_mentions_probe_light_check_and_keeps_guards(launch_pro
         assert removed not in prompt
 
 
+def test_scheduled_prompt_runs_held_watch_independently_of_board(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+    watch = prompt.split("逐一提交 members", 1)[1].split("`held-watch`", 1)
+    assert len(watch) == 2
+    for condition in ("母榜无变化", "没有候选", "BTC 未采完"):
+        assert condition in watch[1]
+    assert "官方详情页" in watch[1]
+
+
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     prompt = launch_prompt(smoke=True)
 

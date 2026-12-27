@@ -792,3 +792,51 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
             assert not text.startswith(
                 ("/Users/", "/home/", "/private/var/", "~/", "file://")
             )
+
+
+@pytest.mark.parametrize("missing", ["day", "checkpoint", "complete"])
+def test_held_replay_missing_required_evidence_is_incomplete(replay, missing):
+    rows = [
+        {"day": "2026-12-24", "checkpoint": "opened"},
+        {"day": "2026-12-25", "checkpoint": "clear"},
+        {"day": "2026-12-26", "checkpoint": "pending"},
+        {"day": "2026-12-26", "checkpoint": "new-edition"},
+        {"day": "2026-12-26", "checkpoint": "close-card"},
+        {"day": "2026-12-26", "checkpoint": "closed"},
+        {"day": "2026-12-26", "checkpoint": "settled"},
+        {"day": "2026-12-26", "checkpoint": "no-replay"},
+        {"complete": True},
+    ]
+    assert replay.held_replay_problems(rows, 0) == []
+    removed = {"day": 1, "checkpoint": 5, "complete": 8}[missing]
+    errors = replay.held_replay_problems(rows[:removed] + rows[removed + 1:], 0)
+    assert errors and replay.exit_code([], errors) == 2
+    assert replay.exit_code([], replay.held_replay_problems(rows, 1)) == 2
+
+
+def test_held_replay_inputs_are_public_capture_text(replay):
+    fixture = replay.read(ENTRY.with_name("replay_held.json"))
+    assert [day["day"] for day in fixture["days"]] == [
+        "2026-12-24", "2026-12-25", "2026-12-26",
+    ]
+
+    def examine(value):
+        if isinstance(value, dict):
+            assert not value.keys() & {
+                "launch", "launch_receipt", "account", "account_id", "credentials",
+                "session", "ledger", "holdings", "positions", "home", "root",
+                "order_id",
+            }
+            for nested in value.values():
+                examine(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                examine(nested)
+        elif isinstance(value, str):
+            assert not value.startswith(("/Users/", "/home/", "/private/", "~/", "file://"))
+
+    for day in fixture["days"]:
+        kinds = [row["kind"] for row in day["submissions"]]
+        assert kinds.count("board_observations") == 1
+        assert "crypto_page_observations" in kinds
+    examine(fixture)

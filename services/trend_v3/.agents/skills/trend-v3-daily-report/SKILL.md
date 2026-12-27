@@ -83,7 +83,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 主机以 Asia/Taipei 的整点发送本轮指令。T−1 日 16:00 开 T 的原日报 tab；若漏开，在该报告日下一个合资格整点自动补建一次。16–23 时归次日报告日，00–15 时归当日报告日。已有启动保留、结果不明、同名 tab、回执或身份无法核实时，不建替代 tab。共享视觉状态无法核实时，后续小时指令停发，16:00 开场仅允许核实当前可见窗口。普通掉线或登录暂停按第 6 步处理，此后每个合资格整点至多一轮，跨夜继续。16:00 由次日报告日的原 tab 接手，先读暂停状态。每轮只观察该整点起的 60 分钟。原 tab 被选中且空闲时，主机用带空闲检查的原生发送等候输入草稿清空。会话忙碌、运行状态或归属不确定、错过整点或发送结果未知时保留该时段记录，不补发。
 
-08:00 小程序可用时照常采集。小程序不可用时主机跳过采集通知，登录刷新继续遵循第 6 步的授权。#721 上线至 #722 上线前，定时 Tab 和 Publisher 均暂停持仓退出取证，相关持仓保持「待核」。
+08:00 小程序可用时照常采集。小程序不可用时主机跳过采集通知，登录刷新继续遵循第 6 步的授权。定时 tab 核实加密持仓详情。股票类持仓取证仍暂停，相关持仓保持「待核」。
 
 ### 登记本轮画面
 
@@ -188,7 +188,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
      读回 `recovered` 后继续本轮观察。窗口可见性和旧截图均不能单独解除暂停。
 
    若收到主机发给原 tab 的复验指令，先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。如有登录或安全验证提示，保持零点击，记录实际 `observed_at`、`blocker: "login_security"` 和私有 `source`，明确安全挑战另记 `hard_stop: true`。用主机给出的 `recover --reverify-token <令牌> <输入文件>` 提交后立即停止。确认画面为已登录的小程序且无验证提示后，若停在首页或其他小程序页面，可在「趋势动物Pro」内导航至「大类资产 → 金融资产」，核对母榜和页面更新时间，再通过同一复验命令提交现场证明。读回 `recovered` 后继续当轮有效整点观察。令牌仅供这一轮私有命令使用，已使用或过期需等可信主机的新指令。
-7. 完成本轮返回的 `candidates` 下钻后结束采集，记录观察缺口。首条回复写启动消息指定的报告日（YYYY-MM-DD，Asia/Taipei）。
+7. 主采集后在小时命令后加 `held-watch`。母榜无变化、没有候选或 BTC 未采完也执行。返回 `skip` 时记录原因并结束这一步。对返回的搜索词逐个打开官方详情页。查看页面实见代码、数据日、带时区更新时间、温度和标签，并用 `capture-frames` 登记实际取得的画面。用 `held` 提交 `observations`，填写 `market: "CRYPTO"`、`instrument_type: "crypto"`、`surface: "official-detail"`、页面代码对应的 `platform_id`、`instrument_id` 和 `code`，以及 `data_date`、`updated_at`、`temperature`、`signals`、实际 `observed_at`、`source` 和 `frame_sha256`。仅收报告日前一天的读数。该数据日结束时刻不得晚于页面更新，更新不得晚于画面取得，画面取得不得晚于提交观察。旧日期、温度不可读或被拒收的项目留待下轮。结束时记录观察缺口。首条回复写启动消息指定的报告日（YYYY-MM-DD，Asia/Taipei）。
 
 普通授权整点中，已登录小程序的母榜或成分下钻连续两次无响应，且最小化调出一次无效时，运行当轮指令中的 `recover-unresponsive`。助手记录 `close_once`、`reopen_once` 并核验新窗口。读回 `recovered` 后，母榜已读全则直接续搜未完成项；未读全仍按正常覆盖规则。新窗口首次操作仍无响应则立即停手并保留待核。与[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)的手工 `performClose:` 入口共享同一路径与一次额度，结果未知同样耗尽额度。只读、禁恢复及持复验令牌时禁止运行。
 
@@ -196,7 +196,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 Publisher 在现有 `daily_host.py --boot` 中读取已提交的采集水位，核验适用日历并准备正式输入。Publisher 按已核实的公开服务 SHA 调用该发布快照内的 `report_entry/generate.py`。发布由正式入口持报告日锁，保留过去版本并自行处理未决发布。主机先补本地事实，再验证展示及 iCloud 同步。正式交付路径以可信同步回执为准。
 
-同一公开发布 SHA 和采集启动下，母榜各大类的数据日、当天已采完的大类（含按日历核实完成）及适用日与上一正式版相同，且没有未决发布时，Publisher 跳过正式入口。截至时间、版号、截图、同一数据日内的读数、进行中证据和持仓都不参与这项比较。
+同一公开发布 SHA 和采集启动下，母榜各大类的数据日、当天已采完的大类（含按日历核实完成）、适用日和已核实的加密持仓读数与上一正式版相同，且没有未决发布时，Publisher 跳过正式入口。加密持仓只比较品种、数据日、温度和标签。截至时间、版号、截图和进行中证据跳过比较。
 
 ## 授权手工成稿、修订与复用
 

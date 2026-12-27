@@ -251,8 +251,9 @@ any files, then backs up the installed SOP and release configuration. The CLI
 stops the sync job before checking for active writers and unresolved publication.
 For the first installation of Publisher, use the idle window after 15:00 work
 settles and before the 16:00 Taipei opener. The scheduled tab collects frames and
-observations. Publisher owns scheduled publication. Held-position exit evidence
-remains pending between the #721 and #722 activations.
+observations. Publisher owns scheduled publication. Scheduled collection reads
+official detail pages for automatic crypto holdings. Verified crypto holdings
+observations participate in publication comparisons. Stock holdings remain pending.
 
 For an explicitly authorized force cutover, preview
 `release.py switch <SHA> --force [--reopen-tab] [--sync-host]` and add

@@ -39,6 +39,7 @@ from test_daily_tab_schedule import (
     run_hourly_fixture,
     stage_capture,
     subpool_row,
+    tick_visible_wechat,
     visual_export_command,
 )
 from test_daily_tab_schedule import host as host
@@ -71,8 +72,9 @@ def hourly_command(home, day=DAY, trade_date=TRADE):
         ),
     })
 
-    def run(action, payload, *, hour="17", options=(), raw_sources=False):
-        slot = mark(f"{hour}:00", trade_date)
+    def run(action, payload, *, hour="17", options=(), raw_sources=False,
+            slot_day=None, frame_at=None):
+        slot = mark(f"{hour}:00", slot_day or trade_date)
         now = payload.get("observed_at", slot) if payload is not None else slot
         marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
         private(marker, {"day": day, "launch": NEW, "slot": slot, "mode": "normal"})
@@ -84,7 +86,7 @@ def hourly_command(home, day=DAY, trade_date=TRADE):
         if payload is not None:
             if (action != "recover" and not raw_sources
                     and payload.get("blocker") != "login_security"):
-                payload = register_fixture_frames(home, args, payload, now)
+                payload = register_fixture_frames(home, args, payload, frame_at or now)
             input_path = private(home / f"input-{day}.json", payload)
             args = [*args, *options, action, input_path]
         else:
@@ -329,6 +331,64 @@ def test_watermark_all_six_invalidations_reappearance_recovery_and_sibling_isola
         assert restored["completed_classes"] == ["乙", "甲"]
         assert restored["classes"]["乙"] == before["classes"]["乙"]
         assert "甲" not in restored["invalidated_classes"]
+
+
+def crypto_held_row(
+    symbol, at, *, data_date="2026-12-14", source="fixture/held-crypto",
+):
+    return {
+        "market": "CRYPTO", "instrument_type": "crypto", "surface": "official-detail",
+        "instrument_id": symbol, "platform_id": symbol, "code": f"CC.{symbol}USDT",
+        "data_date": data_date, "updated_at": at, "observed_at": at,
+        "signals": [], "temperature": "平", "source": source,
+        "frame_sha256": sha256(source.encode()).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    {"platform_id": "ETH", "instrument_id": "ETH"},
+    {"platform_id": "SOL-USDT", "instrument_id": "SOL-USDT"},
+    {"data_date": "2026-12-13"},
+    {"updated_at": "2026-12-14T23:59:59+08:00"},
+    {"updated_at": "2026-12-15T08:06:00+08:00"},
+    {"temperature": None, "temperature_unreadable": True},
+    {"surface": "official-market-row"},
+], ids=["wrong-code", "pair-code", "old-day", "early-update", "after-frame",
+        "unreadable", "list"])
+def test_crypto_held_rejects_bad_evidence_without_consuming_the_day(
+    host,  # noqa: F811
+    invalid,
+):
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    report_day = "2026-12-15"
+    host.tick("2026-12-14T16:00:00")
+    tick_visible_wechat(host, "2026-12-15T08:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    frame_at = "2026-12-15T08:05:00+08:00"
+    submitted_at = "2026-12-15T08:07:00+08:00"
+    frame = frame_record(capture_inbox(command), "sol.png", b"sol detail", frame_at)
+    [registered] = stage_capture(host, command, [frame], submitted_at)["records"]
+    row = crypto_held_row("SOL", frame_at) | {
+        "observed_at": submitted_at, "source": registered["path"],
+        "frame_sha256": frame["sha256"],
+    }
+
+    def submit(value, *, error=None):
+        return host.skill(
+            "held", {"observed_at": submitted_at, "observations": [value]},
+            raw_sources=True, expected_error=error,
+        )
+
+    prior = daily_class_store.inspect_capture_watermark(reports, evidence, report_day)
+    submit(row | invalid, error="invalid crypto held observation")
+    after = daily_class_store.inspect_capture_watermark(reports, evidence, report_day)
+    assert after == prior
+    assert submit(row)["status"] == "updated"
+    capture = daily_class_store.read_committed_capture(reports, evidence, report_day)
+    [record] = capture["pool"]["held_observations"]
+    assert record["code"] == "CC.SOLUSDT" and record["surface"] == "official-detail"
+    assert capture["watermark"]["held_revision"] == 1
 
 
 @pytest.mark.parametrize("legacy_watermark", [False, True])

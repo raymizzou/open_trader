@@ -18,11 +18,13 @@ from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .feishu_ws import FeishuWSWorker, bootstrap_endpoint
+from .held_watch import write_held_watch
 from .interactive_notify import (
     FeishuReportNotifier,
     NotificationError,
     report_url,
 )
+from .kelly_sync import KellySync
 from .paper_approval import (
     DEFAULT_SETTINGS,
     ActionSigner,
@@ -262,6 +264,16 @@ class Supervisor:
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
         self.maintenance_errors = set()
+        self.kelly_sync = KellySync(
+            service.config, service.database, service.clock, self._kelly_report_update,
+        )
+
+    def _kelly_report_update(self):
+        dates = report_days(self.service, self.service.clock())
+        for report_day in dates:
+            self.report_updates.put(report_day)
+        if dates:
+            self.maintenance_wake.set()
 
     def stop(self):
         self.stopping.set()
@@ -394,6 +406,17 @@ class Supervisor:
                     self._log_once("订单对账", date)
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
+
+            try:
+                write_held_watch(
+                    self.service.config.data_root, self.service.database,
+                    self.service.clock(),
+                )
+            except Exception:
+                self._log_once("持仓观察名单", today.isoformat())
+            else:
+                self.maintenance_errors.discard(("持仓观察名单", today.isoformat()))
+            self.kelly_sync.start(now)
 
             if self.notifier is not None:
                 for date in sorted(active_days):

@@ -10,7 +10,7 @@ import sys
 import uuid
 from collections import Counter
 from contextlib import ExitStack
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -72,6 +72,7 @@ from trend_v3.daily_class_store import (  # noqa: E402
     sync_classes,
     validate_class_snapshot,
 )
+from trend_v3.held_watch import read_held_watch  # noqa: E402
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -94,6 +95,7 @@ from trend_v3.paper_evidence import (  # noqa: E402
     option_series_opening_eligible,
     parent_temperature_direction_ok,
     parse_row_signals,
+    product_for,
     section_index_matches,
     sections_read_to_threshold,
     strength_meets_direction,
@@ -6761,6 +6763,25 @@ def held_command(home, root, args, slot, launched, payload, observed):
             and board_text(source) and " + " not in source
         ):
             raise ValueError("invalid held observation")
+        crypto = market in {"CRYPTO", "CC"}
+        if crypto:
+            symbol = item["platform_id"]
+            try:
+                _, base = crypto_query_code(symbol, "USDT")
+            except FactsMissing:
+                raise ValueError("invalid crypto held observation") from None
+            report_day = date.fromisoformat(args.day)
+            basis = report_day - timedelta(days=1)
+            if not (
+                symbol == base == item["instrument_id"]
+                and item["code"] == f"CC.{base}USDT"
+                and product_for(item["instrument_type"], market) == "crypto"
+                and item.get("surface") == "official-detail"
+                and data_date == basis.isoformat()
+                and datetime.combine(report_day, time(), TAIPEI) <= updated
+                and temperature in TEMPERATURES
+            ):
+                raise ValueError("invalid crypto held observation")
         records.append(select_fields(item, (
             *IDENTITY, "name", "code", "platform_id", "temperature_unreadable",
             "temperature", "strength", "frame_sha256", "source",
@@ -6770,7 +6791,7 @@ def held_command(home, root, args, slot, launched, payload, observed):
             "signals": sorted(set(signals)), "complete": True,
             "capture_slot": slot.isoformat(), "capture_launch": args.launch,
             "frame_schema": 2,
-        })
+        } | ({"surface": "official-detail"} if crypto else {}))
 
     def verify_authority_and_frames():
         authorize_live_capture_write(home, root, args, slot, observed)
@@ -6778,8 +6799,14 @@ def held_command(home, root, args, slot, launched, payload, observed):
         frames = verify_live_frames(root, args, slot, payload, observed)
         for record in records:
             ref = record["source"].split("#", 1)[0]
-            if frames[ref]["sha256"] != record.get("frame_sha256"):
+            frame = frames[ref]
+            if frame["sha256"] != record.get("frame_sha256"):
                 raise ValueError("held observation frame digest differs")
+            if record["market"] in {"CRYPTO", "CC"} and not (
+                instant(record["updated_at"]) <= instant(frame["observed_at"])
+                <= instant(record["observed_at"])
+            ):
+                raise ValueError("invalid crypto held observation frame time")
 
     verify_authority_and_frames()
     return record_held_observations(
@@ -7086,7 +7113,7 @@ def main():
     parser.add_argument(
         "action", choices=(
             "status", "probe", "board", "members", "recover", "checkpoint", "reuse",
-            "prepare-capture", "stage-frames", "capture-frames", "held",
+            "prepare-capture", "stage-frames", "capture-frames", "held", "held-watch",
         ),
     )
     parser.add_argument("input", type=Path, nargs="?")
@@ -7127,6 +7154,12 @@ def main():
             if blocked and state.get("qr_cleanup_pending") is True:
                 status["qr_cleanup_pending"] = True
             print(json.dumps(status))
+            return 0
+        if args.action == "held-watch":
+            if args.input is not None:
+                raise ValueError("held watch takes no input file")
+            result = read_held_watch(root, args.day, current_time())
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.action in ("prepare-capture", "stage-frames", "capture-frames"):
             try:

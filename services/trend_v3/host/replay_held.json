@@ -1,0 +1,1458 @@
+{
+ "provenance": "Public Trend Animals board and BTC pages. The board is cropped to BTC. Day 1 SOL detail evidence, temperature and signal are synthetic, and other instrument strengths are neutralized. The BTC root self row uses the identity fields from the corresponding exported BTC instrument row. Frame identifiers are synthetic.",
+ "days": [
+  {
+   "day": "2026-12-24",
+   "submissions": [
+    {
+     "observed_at": "2026-12-24T11:01:21.194000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "frame-2026-12-24-0-0.png": {
+       "id": "frame-2026-12-24-0-0.png",
+       "observed_at": "2026-12-24T03:00:49.653Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-0-2.png": {
+       "id": "frame-2026-12-24-0-2.png",
+       "observed_at": "2026-12-24T03:01:21.194Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-24T03:01:21.194Z",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "page_indicator": "green",
+      "source": "frame-2026-12-24-0-0.png#大类资产金融资产",
+      "header_count": 1,
+      "tail_seen": true,
+      "rows": [
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 7,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-24-0-2.png#BTC"
+       }
+      ],
+      "tail_evidence": "frame-2026-12-24-0-2.png#BTC后进入全国房产"
+     }
+    },
+    {
+     "observed_at": "2026-12-24T11:02:04.030000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-24-1-0.png": {
+       "id": "frame-2026-12-24-1-0.png",
+       "observed_at": "2026-12-24T03:02:04.030Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-1-1.png": {
+       "id": "frame-2026-12-24-1-1.png",
+       "observed_at": "2026-12-24T03:01:58.267Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-1-2.png": {
+       "id": "frame-2026-12-24-1-2.png",
+       "observed_at": "2026-12-24T03:02:03.600Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "金融资产",
+       "加密币",
+       "BTC"
+      ],
+      "entered_via": {
+       "page_id": "board",
+       "row": "BTC"
+      },
+      "source": "frame-2026-12-24-1-2.png#BTC",
+      "observed_at": "2026-12-24T03:02:04.030Z",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "strength_column": "页面内排名",
+      "sections": [
+       {
+        "name": "BTC",
+        "count": 1,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-24-1-2.png#下一组关联品种"
+       },
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-24-1-0.png#组尾"
+       }
+      ],
+      "self_row": {
+       "name": "BTC",
+       "section": "BTC",
+       "row_type": "instrument",
+       "crypto_strength": 9,
+       "temperature": "平",
+       "signals": [
+        "龙头已死"
+       ],
+       "market": "CRYPTO",
+       "instrument_type": "crypto",
+       "instrument_id": "BTC",
+       "code": "BTC",
+       "currency": "USD",
+       "removed": false,
+       "data_date": "2026-12-23",
+       "source": "frame-2026-12-24-1-1.png#自身份标的详情"
+      },
+      "members": [
+       {
+        "name": "BTC",
+        "section": "BTC",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "currency": "USD",
+        "removed": false,
+        "data_date": "2026-12-23",
+        "source": "frame-2026-12-24-1-2.png#BTC"
+       },
+       {
+        "name": "大类资产",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-24-1-2.png#大类资产"
+       },
+       {
+        "name": "全市场市值龙头(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-24-1-2.png#全市场市值龙头(加密币)"
+       },
+       {
+        "name": "全市场成交主力(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-24-1-2.png#全市场成交主力(加密币)"
+       },
+       {
+        "name": "Money, RWA & Payments",
+        "section": "关联品种",
+        "row_type": "group",
+        "source": "frame-2026-12-24-1-2.png#Money, RWA & Payments",
+        "crypto_strength": 23,
+        "temperature": "平",
+        "signals": []
+       },
+       {
+        "name": "冬至(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-24-1-2.png#冬至(加密币)"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-24T11:02:40.692000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-24-2-0.png": {
+       "id": "frame-2026-12-24-2-0.png",
+       "observed_at": "2026-12-24T03:02:32.749Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-2-1.png": {
+       "id": "frame-2026-12-24-2-1.png",
+       "observed_at": "2026-12-24T03:02:40.692Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-2-2.png": {
+       "id": "frame-2026-12-24-2-2.png",
+       "observed_at": "2026-12-24T11:02:40.692000+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场市值龙头(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场市值龙头(加密币)"
+      },
+      "source": "frame-2026-12-24-2-0.png#全市场市值龙头(加密币)",
+      "observed_at": "2026-12-24T03:02:40.692Z",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-24-2-1.png#关联品种组尾"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-2-1.png#BTC"
+       },
+       {
+        "name": "ETH",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-2-1.png#ETH"
+       },
+       {
+        "name": "ANTHROPIC",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "ANTHROPIC",
+        "code": "ANTHROPIC",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-2-1.png#ANTHROPIC"
+       },
+       {
+        "name": "SOL",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 18,
+        "temperature": "寒",
+        "signals": [
+         "凉转寒"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-2-1.png#SOL",
+        "data_date": "2026-12-23",
+        "observed_at": "2026-12-24T11:02:40.692000+08:00",
+        "detail_source": "frame-2026-12-24-2-2.png#SOL行情日"
+       },
+       {
+        "name": "ZEC",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "凉",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-2-1.png#ZEC"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-24T11:03:07.251000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-24-3-0.png": {
+       "id": "frame-2026-12-24-3-0.png",
+       "observed_at": "2026-12-24T03:03:07.251Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-24-3-1.png": {
+       "id": "frame-2026-12-24-3-1.png",
+       "observed_at": "2026-12-24T11:03:07.251000+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场成交主力(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场成交主力(加密币)"
+      },
+      "source": "frame-2026-12-24-3-0.png#全市场成交主力(加密币)",
+      "observed_at": "2026-12-24T03:03:07.251Z",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-24-3-0.png#关联品种组尾"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-3-0.png#BTC"
+       },
+       {
+        "name": "ETH",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-3-0.png#ETH"
+       },
+       {
+        "name": "ZEC",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "凉",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-3-0.png#ZEC"
+       },
+       {
+        "name": "SOXL",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "凉",
+        "signals": [],
+        "market": "UNKNOWN",
+        "instrument_type": "unknown",
+        "instrument_id": "SOXL",
+        "code": "SOXL",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-3-0.png#SOXL"
+       },
+       {
+        "name": "SOL",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 18,
+        "temperature": "寒",
+        "signals": [
+         "凉转寒"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-3-0.png#SOL",
+        "data_date": "2026-12-23",
+        "observed_at": "2026-12-24T11:03:07.251000+08:00",
+        "detail_source": "frame-2026-12-24-3-1.png#SOL行情日"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-24T11:03:34.589000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-24-4-0.png": {
+       "id": "frame-2026-12-24-4-0.png",
+       "observed_at": "2026-12-24T03:03:34.589Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "冬至(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "冬至(加密币)"
+      },
+      "source": "frame-2026-12-24-4-0.png#冬至(加密币)",
+      "observed_at": "2026-12-24T03:03:34.589Z",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 3,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-24-4-0.png#关联品种组尾"
+       }
+      ],
+      "members": [
+       {
+        "name": "SUI",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "SUI",
+        "code": "SUI",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-4-0.png#SUI"
+       },
+       {
+        "name": "AKE",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "寒",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "AKE",
+        "code": "AKE",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-4-0.png#AKE"
+       },
+       {
+        "name": "O",
+        "section": "关联品种",
+        "row_type": "instrument",
+        "crypto_strength": 50,
+        "temperature": "冻",
+        "signals": [],
+        "market": "CRYPTO",
+        "instrument_type": "crypto",
+        "instrument_id": "O",
+        "code": "O",
+        "currency": "USD",
+        "removed": false,
+        "source": "frame-2026-12-24-4-0.png#O"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "day": "2026-12-25",
+   "submissions": [
+    {
+     "observed_at": "2026-12-25T11:01:32.251000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "frame-2026-12-25-0-0.png": {
+       "id": "frame-2026-12-25-0-0.png",
+       "observed_at": "2026-12-25T11:01:06.624+08:00",
+       "suffix": ".png"
+      },
+      "frame-2026-12-25-0-2.png": {
+       "id": "frame-2026-12-25-0-2.png",
+       "observed_at": "2026-12-25T11:01:32.251+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-25T11:01:32.251+08:00",
+      "page_timestamp": "12/25 10:20",
+      "page_time_iso": "2026-12-25T10:20:00+08:00",
+      "page_indicator": "green",
+      "source": "frame-2026-12-25-0-0.png",
+      "head_evidence": "frame-2026-12-25-0-0.png",
+      "header_count": 1,
+      "tail_seen": true,
+      "rows": [
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 13,
+        "temperature": "平",
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-25-0-2.png"
+       }
+      ],
+      "tail_evidence": "frame-2026-12-25-0-2.png"
+     }
+    },
+    {
+     "observed_at": "2026-12-25T11:02:04.914000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-25-1-0.png": {
+       "id": "frame-2026-12-25-1-0.png",
+       "observed_at": "2026-12-25T11:01:55.574+08:00",
+       "suffix": ".png"
+      },
+      "frame-2026-12-25-1-1.png": {
+       "id": "frame-2026-12-25-1-1.png",
+       "observed_at": "2026-12-25T11:02:04.914+08:00",
+       "suffix": ".png"
+      },
+      "frame-2026-12-25-1-2.png": {
+       "id": "frame-2026-12-25-1-2.png",
+       "observed_at": "2026-12-25T11:02:00.210+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "金融资产",
+       "加密币",
+       "BTC"
+      ],
+      "entered_via": {
+       "page_id": "board",
+       "row": "BTC"
+      },
+      "source": "frame-2026-12-25-1-0.png",
+      "page_timestamp": "12/25 10:20",
+      "page_time_iso": "2026-12-25T10:20:00+08:00",
+      "observed_at": "2026-12-25T11:02:04.914+08:00",
+      "strength_column": "页面内排名",
+      "sections": [
+       {
+        "name": "BTC",
+        "count": 1,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-25-1-2.png"
+       },
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-25-1-1.png"
+       }
+      ],
+      "self_row": {
+       "name": "BTC",
+       "row_type": "instrument",
+       "instrument_id": "BTC",
+       "code": "BTC",
+       "crypto_strength": 21,
+       "temperature": "平",
+       "signals": [
+        "龙头已死"
+       ],
+       "data_date": "2026-12-24",
+       "removed": false,
+       "source": "frame-2026-12-25-1-0.png",
+       "observed_at": "2026-12-25T11:01:55.574+08:00"
+      },
+      "members": [
+       {
+        "name": "BTC",
+        "section": "BTC",
+        "row_type": "instrument",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "crypto_strength": 21,
+        "temperature": "平",
+        "signals": [],
+        "removed": false,
+        "source": "frame-2026-12-25-1-2.png"
+       },
+       {
+        "name": "大类资产",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-25-1-1.png"
+       },
+       {
+        "name": "全市场市值龙头(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-25-1-1.png"
+       },
+       {
+        "name": "全市场成交主力(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-25-1-1.png"
+       },
+       {
+        "name": "冬至(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-25-1-1.png"
+       },
+       {
+        "name": "Money, RWA & Payments",
+        "section": "关联品种",
+        "row_type": "group",
+        "crypto_strength": 33,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-25-1-1.png"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-25T11:02:27.340000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-25-2-0.png": {
+       "id": "frame-2026-12-25-2-0.png",
+       "observed_at": "2026-12-25T11:02:27.340+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场市值龙头(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场市值龙头(加密币)"
+      },
+      "source": "frame-2026-12-25-2-0.png",
+      "page_timestamp": "12/25 10:20",
+      "page_time_iso": "2026-12-25T10:20:00+08:00",
+      "observed_at": "2026-12-25T11:02:27.340+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-25-2-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "crypto_strength": 21,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-2-0.png"
+       },
+       {
+        "name": "ETH",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "crypto_strength": 48,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-2-0.png"
+       },
+       {
+        "name": "ANTHROPIC",
+        "instrument_id": "ANTHROPIC",
+        "code": "ANTHROPIC",
+        "crypto_strength": 98,
+        "temperature": "平",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-2-0.png"
+       },
+       {
+        "name": "SOL",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "crypto_strength": 32,
+        "temperature": "平",
+        "signals": [
+         "下行结束",
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-2-0.png"
+       },
+       {
+        "name": "ZEC",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "crypto_strength": 75,
+        "temperature": "平",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-2-0.png"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-25T11:02:50.891000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-25-3-0.png": {
+       "id": "frame-2026-12-25-3-0.png",
+       "observed_at": "2026-12-25T11:02:50.891+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场成交主力(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场成交主力(加密币)"
+      },
+      "source": "frame-2026-12-25-3-0.png",
+      "page_timestamp": "12/25 10:20",
+      "page_time_iso": "2026-12-25T10:20:00+08:00",
+      "observed_at": "2026-12-25T11:02:50.891+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-25-3-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "crypto_strength": 21,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-3-0.png"
+       },
+       {
+        "name": "ETH",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "crypto_strength": 48,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-3-0.png"
+       },
+       {
+        "name": "ZEC",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "crypto_strength": 75,
+        "temperature": "平",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-3-0.png"
+       },
+       {
+        "name": "SOL",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "crypto_strength": 32,
+        "temperature": "平",
+        "signals": [
+         "下行结束",
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-3-0.png"
+       },
+       {
+        "name": "SOXL",
+        "instrument_id": "SOXL",
+        "code": "SOXL",
+        "crypto_strength": 49,
+        "temperature": "凉",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-3-0.png",
+        "leveraged": true
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-25T11:03:08.541000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-25-4-0.png": {
+       "id": "frame-2026-12-25-4-0.png",
+       "observed_at": "2026-12-25T11:03:08.541+08:00",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "冬至(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "冬至(加密币)"
+      },
+      "source": "frame-2026-12-25-4-0.png",
+      "page_timestamp": "12/25 10:20",
+      "page_time_iso": "2026-12-25T10:20:00+08:00",
+      "observed_at": "2026-12-25T11:03:08.541+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 3,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-25-4-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "SUI",
+        "instrument_id": "SUI",
+        "code": "SUI",
+        "crypto_strength": 37,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-4-0.png"
+       },
+       {
+        "name": "AKE",
+        "instrument_id": "AKE",
+        "code": "AKE",
+        "crypto_strength": 2,
+        "temperature": "寒",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-4-0.png"
+       },
+       {
+        "name": "O",
+        "instrument_id": "O",
+        "code": "O",
+        "crypto_strength": 1,
+        "temperature": "凉",
+        "signals": [],
+        "section": "关联品种",
+        "row_type": "instrument",
+        "removed": false,
+        "source": "frame-2026-12-25-4-0.png"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "day": "2026-12-26",
+   "submissions": [
+    {
+     "observed_at": "2026-12-26T10:01:53.352000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "frame-2026-12-26-0-0.png": {
+       "id": "frame-2026-12-26-0-0.png",
+       "observed_at": "2026-12-26T02:01:53.352Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-26-0-3.png": {
+       "id": "frame-2026-12-26-0-3.png",
+       "observed_at": "2026-12-26T02:01:15.464Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-26T02:01:53.352Z",
+      "page_timestamp": "12/26 09:10",
+      "page_time_iso": "2026-12-26T09:10:00+08:00",
+      "page_indicator": "green",
+      "source": "frame-2026-12-26-0-3.png",
+      "header_count": 1,
+      "tail_seen": true,
+      "tail_evidence": "frame-2026-12-26-0-0.png",
+      "rows": [
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 17,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-25",
+        "indicator": "green",
+        "source": "frame-2026-12-26-0-0.png"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-26T10:02:26.367000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-26-1-0.png": {
+       "id": "frame-2026-12-26-1-0.png",
+       "observed_at": "2026-12-26T02:02:26.367Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-26-1-1.png": {
+       "id": "frame-2026-12-26-1-1.png",
+       "observed_at": "2026-12-26T02:02:21.663Z",
+       "suffix": ".png"
+      },
+      "frame-2026-12-26-1-2.png": {
+       "id": "frame-2026-12-26-1-2.png",
+       "observed_at": "2026-12-26T02:02:16.697Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "金融资产",
+       "加密币",
+       "BTC"
+      ],
+      "entered_via": {
+       "page_id": "board",
+       "row": "BTC"
+      },
+      "source": "frame-2026-12-26-1-0.png",
+      "observed_at": "2026-12-26T02:02:26.367Z",
+      "page_timestamp": "12/26 09:10",
+      "page_time_iso": "2026-12-26T09:10:00+08:00",
+      "strength_column": "页面内排名",
+      "sections": [
+       {
+        "name": "BTC",
+        "count": 1,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-26-1-0.png"
+       },
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-26-1-1.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "row_type": "instrument",
+        "crypto_strength": 27,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-26-1-0.png",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "removed": false,
+        "section": "BTC"
+       },
+       {
+        "name": "大类资产",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-26-1-0.png"
+       },
+       {
+        "name": "全市场市值龙头(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-26-1-0.png"
+       },
+       {
+        "name": "全市场成交主力(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-26-1-0.png"
+       },
+       {
+        "name": "Money, RWA & Payments",
+        "section": "关联品种",
+        "row_type": "group",
+        "crypto_strength": 35,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-26-1-0.png"
+       },
+       {
+        "name": "冬至(加密币)",
+        "section": "关联品种",
+        "row_type": "list",
+        "source": "frame-2026-12-26-1-0.png"
+       }
+      ],
+      "self_row": {
+       "name": "BTC",
+       "row_type": "instrument",
+       "crypto_strength": 27,
+       "temperature": "平",
+       "signals": [
+        "龙头已死"
+       ],
+       "source": "frame-2026-12-26-1-2.png",
+       "instrument_id": "BTC",
+       "code": "BTC",
+       "removed": false,
+       "currency": "USD",
+       "data_date": "2026-12-25"
+      }
+     }
+    },
+    {
+     "observed_at": "2026-12-26T10:02:55.212000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-26-2-0.png": {
+       "id": "frame-2026-12-26-2-0.png",
+       "observed_at": "2026-12-26T02:02:55.212Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场市值龙头(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场市值龙头(加密币)"
+      },
+      "source": "frame-2026-12-26-2-0.png",
+      "observed_at": "2026-12-26T02:02:55.212Z",
+      "page_timestamp": "12/26 09:10",
+      "page_time_iso": "2026-12-26T09:10:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-26-2-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "row_type": "instrument",
+        "crypto_strength": 27,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-2-0.png",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "ETH",
+        "row_type": "instrument",
+        "crypto_strength": 58,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-2-0.png",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "ANTHROPIC",
+        "row_type": "instrument",
+        "crypto_strength": 98,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-26-2-0.png",
+        "instrument_id": "ANTHROPIC",
+        "code": "ANTHROPIC",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "SOL",
+        "row_type": "instrument",
+        "crypto_strength": 30,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-2-0.png",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "ZEC",
+        "row_type": "instrument",
+        "crypto_strength": 75,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-26-2-0.png",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "removed": false,
+        "section": "关联品种"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-26T10:03:25.967000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-26-3-0.png": {
+       "id": "frame-2026-12-26-3-0.png",
+       "observed_at": "2026-12-26T02:03:25.967Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "全市场成交主力(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "全市场成交主力(加密币)"
+      },
+      "source": "frame-2026-12-26-3-0.png",
+      "observed_at": "2026-12-26T02:03:25.967Z",
+      "page_timestamp": "12/26 09:10",
+      "page_time_iso": "2026-12-26T09:10:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 5,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-26-3-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "BTC",
+        "row_type": "instrument",
+        "crypto_strength": 27,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-3-0.png",
+        "instrument_id": "BTC",
+        "code": "BTC",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "ETH",
+        "row_type": "instrument",
+        "crypto_strength": 58,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-3-0.png",
+        "instrument_id": "ETH",
+        "code": "ETH",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "ZEC",
+        "row_type": "instrument",
+        "crypto_strength": 75,
+        "temperature": "平",
+        "signals": [],
+        "source": "frame-2026-12-26-3-0.png",
+        "instrument_id": "ZEC",
+        "code": "ZEC",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "SOL",
+        "row_type": "instrument",
+        "crypto_strength": 30,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-3-0.png",
+        "instrument_id": "SOL",
+        "code": "SOL",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "SOXL",
+        "row_type": "instrument",
+        "crypto_strength": 49,
+        "temperature": "凉",
+        "signals": [],
+        "source": "frame-2026-12-26-3-0.png",
+        "instrument_id": "SOXL",
+        "code": "SOXL",
+        "removed": false,
+        "section": "关联品种",
+        "leveraged": true,
+        "inverse_proxy": false
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-26T10:03:50.989000+08:00",
+     "kind": "crypto_page_observations",
+     "group": "BTC",
+     "options": [],
+     "frames": {
+      "frame-2026-12-26-4-0.png": {
+       "id": "frame-2026-12-26-4-0.png",
+       "observed_at": "2026-12-26T02:03:50.989Z",
+       "suffix": ".png"
+      }
+     },
+     "payload": {
+      "page": "crypto_components",
+      "group": "BTC",
+      "breadcrumb": [
+       "资产组合",
+       "加密币组合",
+       "冬至(加密币)"
+      ],
+      "entered_via": {
+       "page_id": "p49a693c12c66",
+       "row": "冬至(加密币)"
+      },
+      "source": "frame-2026-12-26-4-0.png",
+      "observed_at": "2026-12-26T02:03:50.989Z",
+      "page_timestamp": "12/26 09:10",
+      "page_time_iso": "2026-12-26T09:10:00+08:00",
+      "strength_column": "加密币内排名",
+      "sections": [
+       {
+        "name": "关联品种",
+        "count": 3,
+        "tail_seen": true,
+        "tail_evidence": "frame-2026-12-26-4-0.png"
+       }
+      ],
+      "members": [
+       {
+        "name": "SUI",
+        "row_type": "instrument",
+        "crypto_strength": 36,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "source": "frame-2026-12-26-4-0.png",
+        "instrument_id": "SUI",
+        "code": "SUI",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "AKE",
+        "row_type": "instrument",
+        "crypto_strength": 2,
+        "temperature": "凉",
+        "signals": [],
+        "source": "frame-2026-12-26-4-0.png",
+        "instrument_id": "AKE",
+        "code": "AKE",
+        "removed": false,
+        "section": "关联品种"
+       },
+       {
+        "name": "O",
+        "row_type": "instrument",
+        "crypto_strength": 1,
+        "temperature": "凉",
+        "signals": [],
+        "source": "frame-2026-12-26-4-0.png",
+        "instrument_id": "O",
+        "code": "O",
+        "removed": false,
+        "section": "关联品种"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

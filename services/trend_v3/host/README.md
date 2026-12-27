@@ -408,8 +408,10 @@ deduplication. Uncertain recovery blocks the affected day. The configured
 alert channel reports blocked publication and failures lasting over ten
 minutes. The result is retained in the day's publisher state.
 
-From #721 activation through #722 activation, held-position exit evidence
-collection is paused. Affected positions remain pending.
+After its main hourly collection, the tab uses `held-watch` to find automatic
+crypto holdings that need an official detail observation. Publisher compares
+verified crypto readings with the last published facts. Stock holdings remain
+pending.
 
 For authorized Mini activation, confirm the Mac's launchd local calendar zone
 is Asia/Taipei, the job is loaded in the expected user GUI domain and the

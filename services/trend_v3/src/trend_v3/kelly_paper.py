@@ -59,6 +59,19 @@ def ledger_counts(ledger, report):
     }
 
 
+def import_receipt_package(execution_db, report, root, ledger, path):
+    receipts = read_json(path)
+    tokens = {entry["attempt"] for entry in receipts.get("orders", ())
+              if "attempt" in entry}
+    root = root.resolve()
+    snapshot = execution_snapshot(execution_db, report, root=root, tokens=tokens)
+    pending = sync_receipts(
+        ledger, report, snapshot, receipts, path.parent,
+        evidence_root=root / "reports/_evidence",
+    )
+    return snapshot, pending
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -110,23 +123,17 @@ def main(argv=None):
             return
         if args.ledger.resolve() == args.execution_db.resolve():
             raise ValueError("execution and Kelly databases must be separate")
-        path = args.receipts.absolute() if args.receipts else None
-        receipts = read_json(path) if path else {}
-        tokens = {entry["attempt"] for entry in receipts.get("orders", ())
-                  if "attempt" in entry}
-        snapshot = execution_snapshot(
-            args.execution_db, report, root=args.root.resolve(), tokens=tokens,
-        )
         ledger = KellyLedger(args.ledger)
-        if args.command == "init" and not ledger.path.exists():
-            with suppress(FileExistsError):
-                ledger = KellyLedger.create(args.ledger)
-        pending = 0
-        if path:
-            pending = sync_receipts(
-                ledger, report, snapshot, receipts, path.parent,
-                evidence_root=args.root.resolve() / "reports/_evidence",
+        if args.receipts:
+            snapshot, pending = import_receipt_package(
+                args.execution_db, report, args.root, ledger, args.receipts.absolute(),
             )
+        else:
+            snapshot = execution_snapshot(args.execution_db, report)
+            pending = 0
+            if args.command == "init" and not ledger.path.exists():
+                with suppress(FileExistsError):
+                    ledger = KellyLedger.create(args.ledger)
         result = {
             "receipt_rounds_pending_deal_details": pending,
             "environment": "SIMULATE",
