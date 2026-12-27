@@ -3,7 +3,9 @@
 import json
 import subprocess
 import sys
+from datetime import date, timedelta
 
+import pytest
 from test_daily_tab_schedule import (
     board,
     group,
@@ -31,7 +33,8 @@ def test_builtin_calendars_resolve_2026_holidays_weekends_and_crypto():
             "2026-04-07", "2026-04-07", "2026-04-07", "2026-04-02",
             "2026-04-07", "2026-04-07",
         ),
-        "2027-01-02": (None,) * 5 + ("2027-01-01",),
+        "2027-01-02": ("2026-12-31",) * 5 + ("2027-01-01",),
+        "2028-01-02": (None,) * 5 + ("2028-01-01",),
     }
     collection = control()
     for day, values in cases.items():
@@ -45,6 +48,132 @@ def test_builtin_calendars_resolve_2026_holidays_weekends_and_crypto():
             app["calendars"][market]["state"] == "unknown"
             for market in expected.keys() - resolved
         )
+
+
+def test_2027_builtin_targets_match_official_exchange_calendars():
+    from trend_v3.market_calendars import builtin_applicability
+
+    # Inclusive closure intervals from the SSE, CFFEX and SHFE announcements.
+    mainland = (
+        ("01-01", "01-03"), ("02-05", "02-13"), ("04-03", "04-05"),
+        ("05-01", "05-05"), ("06-09", "06-09"), ("09-15", "09-15"),
+        ("10-01", "10-07"),
+    )
+    # HKEX CT/077/26 (full closures only) and NYSE Holidays & Trading Hours.
+    hong_kong = (
+        ("01-01", "01-01"), ("02-08", "02-09"), ("03-26", "03-29"),
+        ("04-05", "04-05"), ("05-13", "05-13"), ("06-09", "06-09"),
+        ("07-01", "07-01"), ("09-16", "09-16"), ("10-01", "10-01"),
+        ("10-08", "10-08"), ("12-27", "12-27"),
+    )
+    united_states = (
+        ("01-01", "01-01"), ("01-18", "01-18"), ("02-15", "02-15"),
+        ("03-26", "03-26"), ("05-31", "05-31"), ("06-18", "06-18"),
+        ("07-05", "07-05"), ("09-06", "09-06"), ("11-25", "11-25"),
+        ("12-24", "12-24"),
+    )
+    closures = {
+        **dict.fromkeys(("CN", "CFFEX", "SHFE"), mainland),
+        "HK": hong_kong,
+        "US": united_states,
+    }
+    last_open = dict.fromkeys(closures, "2026-12-31")
+    seen = {market: set() for market in closures}
+    first = date(2027, 1, 1)
+    for offset in range((date(2028, 1, 1) - first).days):
+        basis = first + timedelta(days=offset)
+        report_day = (basis + timedelta(days=1)).isoformat()
+        targets = builtin_applicability(report_day)["targets"]
+        month_day = basis.strftime("%m-%d")
+        for market, intervals in closures.items():
+            if basis.weekday() < 5 and not any(
+                start <= month_day <= end for start, end in intervals
+            ):
+                last_open[market] = basis.isoformat()
+            target = targets[market]
+            assert target == last_open[market], (report_day, market)
+            if target.startswith("2027-"):
+                seen[market].add(target)
+    assert {market: len(days) for market, days in seen.items()} == {
+        "CN": 243, "CFFEX": 243, "SHFE": 243, "HK": 248, "US": 251,
+    }
+
+
+@pytest.mark.parametrize(("day", "target", "source_year"), [
+    ("2027-01-01", "2026-12-31", 2026),
+    ("2027-01-02", "2026-12-31", 2027),
+    ("2027-01-03", "2026-12-31", 2027),
+    ("2027-01-04", "2026-12-31", 2027),
+    ("2027-01-05", "2027-01-04", 2027),
+])
+def test_cross_year_calendar_proof_uses_basis_year(day, target, source_year):
+    from trend_v3.market_calendars import builtin_applicability
+
+    app = builtin_applicability(day)
+    for market in ("CN", "CFFEX", "SHFE", "HK", "US"):
+        assert app["targets"][market] == target
+        proof = app["target_evidence"][market]
+        assert proof["source"] == f"builtin:{source_year}-exchange-holidays/{market}"
+        basis = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+        assert proof["basis_date"] == proof["covered_through"] == basis
+
+
+def test_cross_year_calendar_proof_retains_ten_sessions_and_matching_half_days():
+    from trend_v3.market_calendars import builtin_market_calendars
+
+    first = builtin_market_calendars("2027-01-15", markets=("HK",))["HK"]
+    second = builtin_market_calendars("2027-01-16", markets=("HK",))["HK"]
+    assert len(first["sessions"]) == len(second["sessions"]) == 10
+    assert first["sessions"][0] == "2026-12-31"
+    assert second["sessions"] == first["sessions"][1:] + ["2027-01-15"]
+    assert second["sessions"][0] == "2027-01-04"
+    assert second["half_days"] == ["2027-02-05", "2027-12-24", "2027-12-31"]
+    assert first["half_days"] == [
+        "2026-02-16", "2026-12-24", "2026-12-31", *second["half_days"],
+    ]
+
+
+@pytest.mark.parametrize(("day", "mainland", "hk", "us"), [
+    ("2027-02-06", "2027-02-04", "2027-02-05", "2027-02-05"),
+    ("2027-02-10", "2027-02-04", "2027-02-05", "2027-02-09"),
+])
+def test_2027_builtin_calendar_targets_can_differ_by_market(day, mainland, hk, us):
+    from trend_v3.market_calendars import builtin_applicability
+
+    assert builtin_applicability(day)["targets"] == {
+        "CN": mainland, "CFFEX": mainland, "SHFE": mainland, "HK": hk, "US": us,
+        "加密币": (date.fromisoformat(day) - timedelta(days=1)).isoformat(),
+    }
+
+
+@pytest.mark.parametrize(("day", "target", "close", "without_proof"), [
+    ("2027-01-02", "2026-12-31", "12:10", "12:10"),
+    ("2027-02-06", "2027-02-05", "12:10", "16:10"),
+    ("2027-02-11", "2027-02-10", "16:10", "16:10"),
+    ("2027-12-25", "2027-12-24", "12:10", "16:10"),
+    ("2028-01-01", "2027-12-31", "12:10", "16:10"),
+])
+def test_builtin_hk_cash_close_uses_half_day_proof(day, target, close, without_proof):
+    from trend_v3.market_calendars import builtin_applicability, market_component_floor
+
+    app = builtin_applicability(day)
+    assert app["targets"]["HK"] == target
+    proof = app["target_evidence"]["HK"]
+    assert (target in proof["half_days"]) is (close == "12:10")
+    assert market_component_floor("HK", target, proof=proof).strftime("%H:%M") == close
+    assert market_component_floor("HK", target).strftime("%H:%M") == without_proof
+
+
+def test_builtin_calendar_unknown_in_uncovered_year():
+    from trend_v3.market_calendars import builtin_applicability
+
+    app = builtin_applicability("2028-01-02")
+    markets = ("CN", "CFFEX", "SHFE", "HK", "US")
+    assert app["targets"] == dict.fromkeys(markets) | {"加密币": "2028-01-01"}
+    for market in markets:
+        assert app["target_evidence"][market] == {
+            "state": "unknown", "kind": "equity", "source": None,
+        }
 
 
 def test_collection_builtin_calendars_cli_and_override_precedence(tmp_path):
@@ -243,7 +372,7 @@ def test_calendar_alias_overrides_replace_builtin_cash_defaults(tmp_path):
 def test_calendar_alias_overrides_distinguish_generated_and_explicit_unknowns(tmp_path):
     from trend_v3.market_calendars import builtin_applicability
 
-    report_day, basis = "2027-01-05", "2027-01-04"
+    report_day, basis = "2028-01-05", "2028-01-04"
     proof = alias_equity_calendar(report_day, basis, basis)
     resolved = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
     assert "CN" not in resolved["targets"]

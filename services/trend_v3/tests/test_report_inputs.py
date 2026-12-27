@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import datetime
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -19,7 +20,7 @@ from test_crypto_page_tree import (
 from test_crypto_page_tree import (
     DAY as CRYPTO_DAY,
 )
-from test_daily_class_json import hourly_command, submit_boards
+from test_daily_class_json import SERVICE, hourly_command, submit_boards
 from test_daily_tab_schedule import (
     group,
     make_scheduled_host,
@@ -922,6 +923,67 @@ def test_report_uses_same_late_calendar_for_projection_and_candidates(capture_bu
     ] == [
         "600999.SH",
     ]
+
+
+def test_publisher_late_calendar_applies_hk_half_day_close(
+    visual, tmp_path, monkeypatch,  # noqa: F811
+):
+    from test_daily_tab_schedule import board
+
+    monkeypatch.syspath_prepend(str(SERVICE / "host"))
+    from daily_publisher import _build, _calendar
+
+    day, target = "2027-02-06", "2027-02-05"
+    reports, run = hourly_command(tmp_path / "capture", day, target)
+    names = {"到收盘": ("09999.HK", "12:10"), "早于收盘": ("09998.HK", "12:09")}
+    parents = [
+        group(name, market="HK", data_date=target, temperature="热", version="v2")
+        for name in names
+    ]
+    reading = board(f"{target}T17:31", f"{target}T17:30+08:00", parents)
+    del reading["applicability"]
+    run("board", reading)
+    for name, (code, clock) in names.items():
+        result = run("members", membership(
+            name,
+            f"{target}T17:32",
+            [member(
+                code, market="HK", data_date=target, instrument_type="stock",
+                signals=["温转热"], detail_source=f"fixture/{code}/detail",
+            ) | {"code": code}],
+            page_timestamp=f"{target}T{clock}+08:00",
+            class_version="v2",
+        ))
+        assert result["raw_complete"] is True
+        assert result["members"] == []
+
+    cutoff = datetime.fromisoformat(f"{target}T17:40:00+08:00")
+    calendar = _calendar(day, {}, cutoff, cutoff)
+    assert calendar["targets"].get("HK") == target
+    proof = builtin_applicability(day)["target_evidence"]["HK"]
+    acquired_proof = proof | {"acquired_at": cutoff.isoformat()}
+    assert calendar["target_evidence"]["HK"] == acquired_proof
+    edition = _build(
+        SERVICE, reports, reports / "_evidence", tmp_path / "input",
+        day=day, cutoff=cutoff.isoformat(), launch="f" * 32,
+        launched_at=f"{target}T16:00:00+08:00", revision="v01",
+        release="a" * 40, source_release="a" * 40, calendar=calendar,
+    )
+    report, draft, session = _read_directory(edition)
+    assert report["collection"]["target_evidence"]["HK"] == acquired_proof
+    scans = {scan["group"]: scan for scan in session["member_observations"]}
+    accepted = scans["到收盘"]
+    assert accepted["complete"] is True
+    assert [row["instrument_id"] for row in accepted["members"]] == ["09999.HK"]
+    early = scans["早于收盘"]
+    assert early["raw_complete"] is True and early["complete"] is False
+    assert early["members"] == []
+    [rejected] = early["missing_date_proof_members"]
+    assert rejected["instrument_id"] == "09998.HK"
+    assert rejected["calendar_invalidation_reason"] == "close_floor_not_met"
+    assert [
+        row["id"] for row in draft["instruments"] if row["selected_new_position"]
+    ] == ["09999.HK"]
 
 
 def test_composite_retains_actual_lagging_date_without_openings(capture_builder):

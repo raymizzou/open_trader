@@ -9472,7 +9472,7 @@ def test_replay_uses_us_alias_to_recover_watermark_from_board(host):
 )
 def test_builtin_calendars_archive_only_operator_withdrawals(host, withdraw):
     day, report_day = (
-        ("2026-12-08", "2026-12-09") if withdraw else ("2027-02-05", "2027-02-06")
+        ("2026-12-08", "2026-12-09") if withdraw else ("2028-02-04", "2028-02-05")
     )
     name = "港股"
     parent = group(name, market="HK", version="v1", data_date=day, temperature="温")
@@ -9585,12 +9585,12 @@ def test_hourly_2026_calendar_alias_drives_named_and_composite_scans(
 
 
 @pytest.mark.parametrize("mode", ["cli", "builtin", "target-only-alias"])
-def test_hourly_2027_calendar_alias_preserves_override_and_completes(
+def test_hourly_calendar_alias_preserves_override_and_completes(
     host, tmp_path, mode,
 ):
     from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
 
-    report_day, day = "2027-01-05", "2027-01-04"
+    report_day, day = "2028-01-05", "2028-01-04"
     proof = alias_equity_calendar(report_day, day, day)
     if mode == "cli":
         calendars = run_calendar_override_cli(
