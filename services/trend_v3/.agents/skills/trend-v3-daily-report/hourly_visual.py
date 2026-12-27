@@ -465,6 +465,12 @@ def with_crypto_member_codes(payload):
                 and board_text(instrument_id)
             ):
                 return row | {"code": instrument_id}
+            if (
+                market == "CN" and kind == "stock" and isinstance(instrument_id, str)
+                and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", instrument_id)
+                and row.get("code") == f"CN.{instrument_id[:6]}"
+            ):
+                return row | {"code": instrument_id}
         return row
 
     self_row = payload.get("self_row")

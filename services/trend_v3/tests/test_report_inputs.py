@@ -1020,6 +1020,22 @@ def test_publisher_late_calendar_applies_hk_half_day_close(
     ] == ["09999.HK"]
 
 
+@pytest.mark.parametrize(
+    ("row_date", "reason"),
+    [("2026-12-25", None), ("2026-12-24", "market_date_pending")],
+    ids=["latest-stock-day", "lagging-stock-day"],
+)
+def test_composite_class_date_uses_latest_stock_day(visual, row_date, reason):  # noqa: F811
+    from trend_v3.report_inputs import _class_reason
+
+    parent = group("测试组合", market=None, data_date=row_date, temperature="热")
+    targets = {
+        "CN": "2026-12-25", "HK": "2026-12-24", "US": "2026-12-24",
+        "加密币": "2026-12-26",
+    }
+    assert _class_reason(parent, {"complete": True}, "complete", [], targets) == reason
+
+
 def test_composite_retains_actual_lagging_date_without_openings(capture_builder):
     from test_daily_tab_schedule import board
 

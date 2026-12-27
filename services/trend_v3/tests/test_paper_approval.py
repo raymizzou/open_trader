@@ -1159,6 +1159,47 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     assert result["openings_ready"] is False
 
 
+@pytest.mark.parametrize(
+    ("row_date", "ready"), [("2026-12-25", True), ("2026-12-24", False)],
+    ids=["latest-stock-day", "lagging-stock-day"],
+)
+def test_composite_wave_uses_latest_stock_day(tmp_path, row_date, ready):
+    from datetime import datetime
+
+    from test_paper_entry import private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import wave_allows_class, wave_readiness
+
+    report_day, cutoff = "2026-12-27", "2026-12-27T10:06+08:00"
+    name = "跨市场组合"
+    targets = {
+        "CN": "2026-12-25", "HK": "2026-12-24", "US": "2026-12-24",
+        "加密币": "2026-12-26",
+    }
+    proofs = builtin_applicability(report_day)["target_evidence"]
+    projection = {
+        "date": report_day, "selection_mode": "threshold-v1", "board_version": cutoff,
+        "collection": {
+            "targets": targets,
+            "target_evidence": {market: proofs[market] for market in targets},
+            "parent_board": {"groups": [{
+                "name": name, "market": None, "row_date": row_date, "strength": 80,
+            }]},
+        },
+    }
+    path = private_input(tmp_path, "visual-pool.json", {"member_observations": [{
+        "group": name, "row_date": row_date, "observed_at": cutoff, "complete": True,
+    }]})
+    wave = wave_readiness(
+        report_day, (projection, {}, {"cutoff": cutoff}),
+        datetime.fromisoformat(cutoff), [path],
+    )
+    assert wave["ready_classes"] == ([name] if ready else [])
+    assert wave["waiting_classes"] == ([] if ready else [name])
+    assert wave_allows_class(wave, name) is ready
+
+
 def test_incomplete_scheduled_wave_does_not_persist_a_plan(tmp_path):
     from test_paper_entry import NATIVE_LAUNCH, private_input
 

@@ -693,6 +693,7 @@ def _parent_class_date_gap(collection, parent, parent_row, report_day, row):
         names = targets if isinstance(targets, dict) else ()
         verified_days = {
             when for name in names if name != "BOARD"
+            and cash_calendar_market(name) != "CRYPTO"
             and (when := target(collection, name, report_day)) is not None
         }
         latest = max(verified_days, default=None) or target(

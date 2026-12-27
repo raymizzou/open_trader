@@ -23,7 +23,7 @@ its development dependencies in a virtual environment, runs Ruff on source and
 tests, then runs pytest for the service. The checkout action is commit-pinned,
 the token has `contents: read`, and checkout does not persist credentials.
 
-`replay` checks out the same candidate on `ubuntu-24.04` and runs C1–C4 with
+`replay` checks out the same candidate on `ubuntu-24.04` and runs C1–C5 with
 Python 3.12 or later and the repository fixtures. It runs in parallel with
 `trend_v3` and has a 10-minute timeout.
 

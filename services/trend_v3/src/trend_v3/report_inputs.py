@@ -266,7 +266,10 @@ def _class_reason(parent, scan, status, gaps, targets):
     ):
         return "unknown_class_scope"
     days = (
-        {value for key, value in targets.items() if key != "BOARD" and value}
+        {
+            value for key, value in targets.items()
+            if key != "BOARD" and cash_calendar_market(key) != "CRYPTO" and value
+        }
         if market is None
         else {
             value
