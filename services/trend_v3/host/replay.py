@@ -90,6 +90,20 @@ def reader_view(html, parse):
 
 
 def match_submission(kind, record, originals):
+    if kind == "held_observations":
+        from trend_v3.paper_evidence import instant
+
+        fields = ("market", "instrument_type", "instrument_id", "platform_id", "code",
+                  "data_date", "temperature", "temperature_unreadable", "strength",
+                  "source", "frame_sha256")
+        return next((
+            source for source in originals
+            if isinstance(source.get("observations"), list)
+            for row in source["observations"] if isinstance(row, dict)
+            and all(row.get(key) == record.get(key) for key in fields)
+            and all(instant(row.get(key)) == instant(record.get(key))
+                    for key in ("observed_at", "updated_at"))
+        ), None)
     field = "rows" if kind == "board_observations" else "members"
     observed = datetime.fromisoformat(record["observed_at"])
     candidates = (
@@ -458,7 +472,7 @@ def originals(inbox):
     for path in files:
         data = read(path)
         if isinstance(data, dict) and data.get("observed_at") and (
-            {"rows", "members"} & data.keys()
+            {"rows", "members", "observations"} & data.keys()
         ):
             yield data
 
@@ -607,6 +621,7 @@ def frozen_submissions(saved, day, *, strict=True):
         for index, row in enumerate(rows)
     )
     submissions = []
+    held_batches = set()
     for observed, kind, _, row in records:
         entry = dict(observed_at=observed.isoformat(), kind=kind,
                      group=row.get("group"), options=capture_options(kind, row))
@@ -614,6 +629,13 @@ def frozen_submissions(saved, day, *, strict=True):
             payload = match_submission(kind, row, inbox)
             if payload is None:
                 raise ValueError(f"missing original submission at {observed}")
+            if kind == "held_observations":
+                if id(payload) in held_batches:
+                    continue
+                entry["observed_at"] = datetime.fromisoformat(
+                    payload["observed_at"],
+                ).astimezone(TAIPEI).isoformat()
+                held_batches.add(id(payload))
             refs = sorted(set(_capture_frame_references(payload)))
             frames = {ref: frame_metadata(ref) for ref in refs
                       if ref.startswith(("frames/", "capture-frames/"))}
@@ -625,6 +647,7 @@ def frozen_submissions(saved, day, *, strict=True):
                 raise
             entry["error"] = str(error)
         submissions.append(entry)
+    submissions.sort(key=lambda entry: datetime.fromisoformat(entry["observed_at"]))
     return submissions, paths
 
 
@@ -660,6 +683,7 @@ def placeholder_png(identifier):
 def replay_submission(entry, paths, inbox, observed, slot, command, point):
     if "error" in entry:
         raise ValueError(entry["error"])
+    held = entry["kind"] == "held_observations"
     records, names, replacements = [], {}, 0
     for ref, frame in entry["frames"].items():
         if paths is None:
@@ -685,8 +709,14 @@ def replay_submission(entry, paths, inbox, observed, slot, command, point):
     body = json.dumps(entry["payload"], ensure_ascii=False)
     for ref, name in sorted(names.items(), key=lambda pair: -len(pair[0])):
         body = body.replace(ref, mapping[name])
+    payload = json.loads(body)
+    if held:
+        digests = {mapping[row["path"]]: row["sha256"] for row in records}
+        for row in payload["observations"]:
+            row["frame_sha256"] = digests[row["source"].partition("#")[0]]
+        return command("held", payload, entry["options"])["status"]
     action = "board" if entry["kind"] == "board_observations" else "members"
-    return command(action, json.loads(body), entry["options"])["status"]
+    return command(action, payload, entry["options"])["status"]
 
 
 def launch_receipt(home, day, launch):
@@ -794,18 +824,20 @@ def replay_worker(saved, pin, day, cases, output):
                 write(config / "daily-state/scheduled-slot.json",
                       dict(day=day, launch=launch["launch"], mode="normal",
                            slot=slot.isoformat(timespec="minutes")))
-                group = entry["group"] or "board"
+                held = entry["kind"] == "held_observations"
+                group = "held" if held else entry["group"] or "board"
                 try:
                     status = replay_submission(
                         entry, paths, inbox, observed, slot, command, point,
                     )
-                    accepted = status in {
+                    accepted_statuses = {"updated", "unchanged"} if held else {
                         "baseline", "current", "partial", "complete",
                         "series_pending", "subpools_pending",
                     }
-                    point["submissions"].append(dict(group=group, status=status,
-                                                     completed=group in completed(),
-                                                     accepted=accepted))
+                    point["submissions"].append(dict(
+                        group=group, status=status, completed=group in completed(),
+                        accepted=status in accepted_statuses,
+                    ))
                 except (OSError, ValueError, KeyError) as error:
                     point["errors"].append(f"{observed.isoformat()} {group}: {error}")
                 record = next(pending, None)

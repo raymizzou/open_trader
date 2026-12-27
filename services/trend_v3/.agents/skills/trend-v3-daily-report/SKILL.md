@@ -188,7 +188,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
      读回 `recovered` 后继续本轮观察。窗口可见性和旧截图均不能单独解除暂停。
 
    若收到主机发给原 tab 的复验指令，先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。如有登录或安全验证提示，保持零点击，记录实际 `observed_at`、`blocker: "login_security"` 和私有 `source`，明确安全挑战另记 `hard_stop: true`。用主机给出的 `recover --reverify-token <令牌> <输入文件>` 提交后立即停止。确认画面为已登录的小程序且无验证提示后，若停在首页或其他小程序页面，可在「趋势动物Pro」内导航至「大类资产 → 金融资产」，核对母榜和页面更新时间，再通过同一复验命令提交现场证明。读回 `recovered` 后继续当轮有效整点观察。令牌仅供这一轮私有命令使用，已使用或过期需等可信主机的新指令。
-7. 主采集后在小时命令后加 `held-watch`。母榜无变化、没有候选或 BTC 未采完也执行。返回 `skip` 时记录原因并结束这一步。对返回的搜索词逐个打开官方详情页。查看页面实见代码、数据日、带时区更新时间、温度和标签，并用 `capture-frames` 登记实际取得的画面。用 `held` 提交 `observations`，填写 `market: "CRYPTO"`、`instrument_type: "crypto"`、`surface: "official-detail"`、页面代码对应的 `platform_id`、`instrument_id` 和 `code`，以及 `data_date`、`updated_at`、`temperature`、`signals`、实际 `observed_at`、`source` 和 `frame_sha256`。仅收报告日前一天的读数。该数据日结束时刻不得晚于页面更新，更新不得晚于画面取得，画面取得不得晚于提交观察。旧日期、温度不可读或被拒收的项目留待下轮。结束时记录观察缺口。首条回复写启动消息指定的报告日（YYYY-MM-DD，Asia/Taipei）。
+7. 主采集后在小时命令后加 `held-watch`。母榜无变化、没有候选或 BTC 未采完也执行。返回 `skip` 时记录原因并结束这一步。对返回的搜索词逐个打开官方详情页。查看页面实见代码、数据日、带时区更新时间、温度和标签，并用 `capture-frames` 登记实际取得的画面。用 `held` 提交 `observations`，填写 `market: "CRYPTO"`、`instrument_type: "crypto"`、`surface: "official-detail"`、页面代码对应的 `platform_id`、`instrument_id` 和 `code`，以及 `data_date`、`updated_at`、`temperature`、`signals`、实际 `observed_at`、`source` 和 `frame_sha256`。`platform_id`、`instrument_id` 都填页面实读的裸代码，`code` 填 `CC.<裸代码>USDT`，例如依次填 `SOL`、`SOL`、`CC.SOLUSDT`。仅收报告日前一天的读数。该数据日结束时刻不得晚于页面更新，更新不得晚于画面取得，画面取得不得晚于提交观察。旧日期、温度不可读或被拒收的项目留待下轮。结束时记录观察缺口。首条回复写启动消息指定的报告日（YYYY-MM-DD，Asia/Taipei）。
 
 普通授权整点中，已登录小程序的母榜或成分下钻连续两次无响应，且最小化调出一次无效时，运行当轮指令中的 `recover-unresponsive`。助手记录 `close_once`、`reopen_once` 并核验新窗口。读回 `recovered` 后，母榜已读全则直接续搜未完成项；未读全仍按正常覆盖规则。新窗口首次操作仍无响应则立即停手并保留待核。与[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)的手工 `performClose:` 入口共享同一路径与一次额度，结果未知同样耗尽额度。只读、禁恢复及持复验令牌时禁止运行。
 
@@ -570,7 +570,7 @@ python3 "$skill_dir/render_report.py" "$verified_json" "$new_html" \
 
 ### 手工核对持仓指标
 
-下列入口供保留的授权手工流程使用。#721 上线至 #722 上线前，定时采集与 Publisher 均暂停持仓退出取证，相关持仓保持「待核」。手工取证仍须满足原启动、报告日与时段授权。
+定时采集只恢复加密持仓取证，股票类仍暂停。下列入口供保留的授权手工流程使用。手工取证仍须满足原启动、报告日与时段授权。
 
 先运行已核实的发布快照内的 `report_entry/generate.py held-exit-targets`（实际 `inventory_at` 可在 T−1），同一 capture/release 持续保留原件。用返回的独立市场适用日逐只核对该股票自己的日期；T−2 保留 pending，不读旧信号、不登记已查清。后续允许观察只补未解决标的，复用同版已经核实的原件。大类未更新、未入选或不在排名均不能阻断。已更新到适用 T−1 的官方标的行才记录真实观察/更新时间、标签和温度。允许本报告授权窗口内 T−1 午夜前及 T 早晨的真实证据；日历先取得，更新不晚于观察。周末/假日由实得日历决定，不用系统日期猜测。
 

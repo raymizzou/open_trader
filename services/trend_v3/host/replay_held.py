@@ -40,6 +40,7 @@ class BinanceHTTP:
         self.clock = clock
         self.price = "50.00"
         self.position = "0"
+        self.order_requests = []
         self.orders = []
         self.commissions = False
 
@@ -47,6 +48,8 @@ class BinanceHTTP:
         from trend_v3.binance_demo_probe import HttpResponse
 
         parsed = urlsplit(url)
+        if method == "POST" and parsed.path == "/fapi/v1/order":
+            self.order_requests.append((url, body))
         assert parsed.hostname == "demo-fapi.binance.com", parsed.hostname
         params = dict(parse_qsl(body.decode() if body else parsed.query))
         payload = self.dispatch(method, parsed.path, params)
@@ -370,6 +373,25 @@ def play(saved, pin, output):
         fields = "instrument_key, source_group, closed_at, net_pnl"
         return rows(ledger, f"SELECT {fields} FROM rounds")
 
+    def check_sol_holding(day, *, pending):
+        dom = Parser((reports / f"{day}.html").read_text()).root
+        [sol] = [
+            cells for table in dom.all("div", "holdings") for row in table.all("tr")
+            if (cells := row.all("td")) and cells[0].text() == SYMBOL
+        ]
+        assert sol[1].text() == "−2 SOL"
+        pending_exits = [
+            row for exits in dom.all("ul", "paper-exits") for row in exits.all("li")
+            if row.text().startswith(f"{CODE} · 退出待核")
+        ]
+        assert bool(pending_exits) == pending, f"SOL exit pending expected {pending}"
+
+    def check_orders(count):
+        assert len(binance.order_requests) == count, (
+            f"expected {count} order POSTs, got {len(binance.order_requests)}"
+        )
+        assert rows(database, "SELECT token FROM attempts WHERE state='unknown'") == []
+
     history = {}
     with output.open("x") as stream:
         def check(day, checkpoint):
@@ -424,6 +446,7 @@ def play(saved, pin, output):
                 assert position["code"] == CODE and position["state"] == "pending"
                 tick()
                 assert feishu.approvals(day) == [] and len(binance.orders) == 1
+                check_sol_holding(day, pending=True)
                 held("凉", day, inbox, command)
                 now += timedelta(minutes=1)
                 revision = publish(day, owner)
@@ -432,6 +455,7 @@ def play(saved, pin, output):
                 assert Decimal(position["quantity"]) == 2
                 tick()
                 assert feishu.approvals(day) == [] and len(binance.orders) == 1
+                check_sol_holding(day, pending=False)
                 check(day, "clear")
             else:
                 revision = publish(day, owner)
@@ -462,7 +486,9 @@ def play(saved, pin, output):
                 assert Decimal(item["quantity"]) == 2 and "2 SOL" in text
                 check(day, "close-card")
 
+                check_orders(1)
                 callback(message, approve)
+                check_orders(2)
                 assert len(binance.orders) == 2 and binance.position == "0"
                 params, _ = binance.orders[-1]
                 assert params["side"] == "BUY" and params["type"] == "MARKET"
@@ -498,8 +524,10 @@ def play(saved, pin, output):
                 check(day, "settled")
 
                 callback(message, approve)
+                check_orders(2)
                 supervisor = new_service()
                 tick()
+                check_orders(2)
                 assert len(binance.orders) == 2
                 assert round_state() == [(CODE, "BTC", closed_at, "9.94")]
                 check(day, "no-replay")

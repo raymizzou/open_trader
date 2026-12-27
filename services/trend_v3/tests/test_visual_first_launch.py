@@ -446,6 +446,16 @@ def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     assert "collection.py closeout" not in prompt
 
 
+def test_scheduled_skill_documents_crypto_held_identity_and_availability():
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/trend-v3-daily-report"
+    text = skill.joinpath("SKILL.md").read_text()
+    step = text.split("7. 主采集后", 1)[1].split("## 主机发布", 1)[0]
+    assert "`platform_id`、`instrument_id` 都填页面实读的裸代码" in step
+    assert "`code` 填 `CC.<裸代码>USDT`" in step
+    assert "`SOL`、`SOL`、`CC.SOLUSDT`" in step
+    assert "定时采集只恢复加密持仓取证，股票类仍暂停" in text
+
+
 def test_scheduled_skill_limits_linked_visual_workflow():
     skill = Path(__file__).resolve().parents[1] / ".agents/skills/trend-v3-daily-report"
     step = skill.joinpath("SKILL.md").read_text().split("### 登记本轮画面")[1]
