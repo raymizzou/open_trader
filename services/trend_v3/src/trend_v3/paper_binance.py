@@ -223,31 +223,43 @@ def _trading_perpetual(row):
     ) == ("TRADING", "PERPETUAL", "USDT", "USDT")
 
 
-def _parse_rules(exchange_info, symbol):
+def _parse_rules(exchange_info, symbol, *, approved_order=False):
     row = _symbol_row(exchange_info, symbol)
-    if (
-        row is not None
-        and (row.get("contractType"), row.get("marginAsset"), row.get("quoteAsset"))
-        == ("PERPETUAL", "USDT", "USDT")
-        and isinstance(row.get("status"), str)
-        and row["status"] != "TRADING"
+    if row is None or (
+        row.get("contractType"),
+        row.get("marginAsset"),
+        row.get("quoteAsset"),
+    ) != (
+        "PERPETUAL",
+        "USDT",
+        "USDT",
     ):
+        raise BrokerUnavailable("Binance Demo symbol is not a USDT perpetual")
+    if not approved_order and row.get("status") != "TRADING":
         raise OrderPreflightRejected(
             "Binance Demo symbol is not trading", reason="market_not_open"
         )
-    if not _trading_perpetual(row):
-        raise BrokerUnavailable("Binance Demo symbol is not a trading USDT perpetual")
-    # The probe parser floors missing minimums to zero. Check supplied filters
-    # before parsing so a negative exchange minimum cannot become a valid zero.
-    for item in _rows(row.get("filters")):
-        kind = item.get("filterType")
-        if kind in ("MIN_NOTIONAL", "NOTIONAL"):
-            minimum = item.get("minNotional", 0)
-            if kind == "MIN_NOTIONAL":
-                minimum = item.get("notional", minimum)
-            amount = decimal(minimum)
-            if amount is None or amount < 0:
-                raise BrokerUnavailable("Binance Demo minimum notional is unverified")
+    filters = _rows(row.get("filters"))
+    notional_types = {"MIN_NOTIONAL", "NOTIONAL"}
+    if approved_order:
+        # Binance applies the notional filters when it receives the frozen order.
+        quantity_rules = [
+            item for item in filters if item.get("filterType") not in notional_types
+        ]
+        exchange_info = {"symbols": [row | {"filters": quantity_rules}]}
+    else:
+        # The probe parser floors missing minimums to zero.
+        for item in filters:
+            kind = item.get("filterType")
+            if kind in notional_types:
+                minimum = item.get("minNotional", 0)
+                if kind == "MIN_NOTIONAL":
+                    minimum = item.get("notional", minimum)
+                amount = decimal(minimum)
+                if amount is None or amount < 0:
+                    raise BrokerUnavailable(
+                        "Binance Demo minimum notional is unverified",
+                    )
     try:
         rules = parse_symbol_rules(exchange_info, symbol, market="futures")
     except (OrderSizingError, OverflowError):
@@ -773,7 +785,11 @@ class BinanceDemoBroker:
         return normalize_binance_symbol(code)
 
     def _line_rules(self, line, symbol):
-        rules = _parse_rules(self._exchange_info(), symbol)
+        rules = _parse_rules(
+            self._exchange_info(),
+            symbol,
+            approved_order=line.get("approved_order") is True,
+        )
         if step_size_for(line) != rules.step_size:
             raise OrderPreflightRejected("Binance Demo quantity step changed")
         return rules
@@ -905,7 +921,7 @@ class BinanceDemoBroker:
         return now
 
     def configure_leverage_1x(
-        self, code: str, *, deadline=None, before_write=None,
+        self, code: str, *, deadline=None, before_write=None, approved_order=False,
     ) -> int:
         """Prepare a Demo perpetual symbol separately from order admission."""
         self._admission_time(deadline)
@@ -913,7 +929,7 @@ class BinanceDemoBroker:
             symbol = normalize_binance_symbol(code)
         except ValueError:
             raise BrokerUnavailable("Binance Demo symbol is unverified") from None
-        _parse_rules(self._exchange_info(), symbol)
+        _parse_rules(self._exchange_info(), symbol, approved_order=approved_order)
         self._one_way()
         risk = self._position_risk(symbol)
         if risk is None:
@@ -936,17 +952,31 @@ class BinanceDemoBroker:
             raise BrokerUnavailable("Binance Demo 1x leverage update is unverified")
         return 1
 
+    def prepare_order(self, line, *, deadline=None, before_write=None):
+        return self.configure_leverage_1x(
+            line["code"], deadline=deadline, before_write=before_write,
+            approved_order=line.get("approved_order") is True,
+        )
+
     def place_market(
         self, line, quantity, token, *, deadline=None, on_submit=None
     ) -> dict | None:
         intent = self._order_intent(line, token, quantity)
         rules = self._line_rules(line, intent.symbol)
         qty = intent.quantity
+        if intent.reduce_only and line.get("exit_kind") == "trim-third":
+            from .paper_exit import TRIM_BELOW_MINIMUM, trim_below_minimum
+
+            position = quantity_decimal(line.get("position_quantity"))
+            if position is not None and trim_below_minimum(
+                line.get("exit_kind"), position, qty, rules.min_qty,
+            ):
+                raise OrderPreflightRejected(reason=TRIM_BELOW_MINIMUM)
         if not _order_size_allowed(qty, rules):
             raise OrderPreflightRejected(
                 "Binance Demo order size is outside symbol rules"
             )
-        if not intent.reduce_only:
+        if not intent.reduce_only and line.get("approved_order") is not True:
             price = decimal(line.get("reference_price"))
             if price is None or price <= 0:
                 raise OrderPreflightRejected(

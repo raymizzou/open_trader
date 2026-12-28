@@ -1585,7 +1585,7 @@ def test_verified_flashing_row_on_partial_board_still_revokes_completion(tmp_pat
 
 
 @pytest.mark.parametrize("missing_market", [False, True], ids=["market", "no-market"])
-def test_completed_btc_flashing_still_revokes_completion(tmp_path, missing_market):
+def test_completed_btc_flashing_preserves_completion(tmp_path, missing_market):
     from test_crypto_page_tree import btc_parent, reading
 
     reports, run = hourly_command(tmp_path)
@@ -1620,11 +1620,10 @@ def test_completed_btc_flashing_still_revokes_completion(tmp_path, missing_marke
     result = run("board", flashing, hour="18")
     assert [item["reason"] for item in result["class_decisions"]] == ["updating"]
     saved = read_daily_json(reports, evidence, DAY)["classes"]["BTC"]
-    assert saved["status"] == "pending_update"
-    assert saved["gaps"][0]["reason"] == "updating"
+    assert saved["status"] == "complete" and saved["gaps"] == []
     assert daily_class_store.read_capture_watermark(reports, evidence, DAY)[
         "completed_classes"
-    ] == []
+    ] == ["BTC"]
 
 
 @pytest.mark.parametrize("pure_held", [False, True], ids=["missing", "zero"])
@@ -2345,6 +2344,8 @@ def test_rebuild_rejects_omitting_an_entire_committed_class(tmp_path):
     reports, run = hourly_command(tmp_path)
     submit_boards(run, commodity_parent())
     assert submit_commodities(run, [future("ZN", "SHFE", 6)])["complete"]
+    # The next collector has no current-release completion proof to carry forward.
+    (reports / "_evidence/.hourly-visual.json").unlink()
     run("board", board(f"{TRADE}T18:01", mark("17:59"), [
         group("B", strength=50, data_date=TRADE, version="v3"),
     ]), hour="18")

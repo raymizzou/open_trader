@@ -24,7 +24,7 @@ from .paper_evidence import (
     direct_member_strength_field,
     effective_direction,
     field,
-    format_quantity,
+    hk_symbol,
     identity,
     instant,
     member_page_strength_eligible,
@@ -41,7 +41,6 @@ from .paper_evidence import (
     receipt,
     same_raw_identity,
     signal_source_fields,
-    step_size_for,
     strength_meets_direction,
     strength_score,
     target,
@@ -49,11 +48,10 @@ from .paper_evidence import (
     tradable_contract,
     verified_direct_member_strength,
 )
-from .paper_futu import BrokerUnavailable, MissedOpening, integer
+from .paper_futu import BrokerUnavailable, integer
 from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
 from .paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS
 from .paper_hk_inverse import observation_product as hk_inverse_observation
-from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_hk_inverse import verify_proxy
 from .paper_report import normalize_field_sources
 
@@ -317,6 +315,8 @@ def direct_opening_code_matches(
         return True
     if market in {"CN", "SZ", "SH"}:
         market, code = a_share_symbol(market, code)
+    if market == "HK":
+        code = hk_symbol(code)
     if market == "CRYPTO":
         market = "CC"
     return bool(market and code and line.get("code") == f"{market}.{code}")
@@ -663,7 +663,8 @@ def quotes(
         if stamped.tzinfo is None
         else stamped.astimezone(zone)
     )
-    if local > now or local.date() not in {when, now.astimezone(zone).date()}:
+    # The price only sizes the order; a quote newer than `now` is still valid.
+    if local.date() not in {when, now.astimezone(zone).date()}:
         raise FactsMissing("reference_price_unverified")
     price = decimal(snapshot.get("last_price"))
     lot = integer(basic.get("lot_size"))
@@ -682,174 +683,6 @@ def quotes(
         if snapshot.get("enable_short_sell") is not True or not borrow or borrow < lot:
             raise FactsMissing("short_capacity_unverified")
     return price, lot, expiry
-
-
-def _late_crypto_terms(broker, line, now):
-    try:
-        opens, closes = instant(line.get("opens_at")), instant(line.get("closes_at"))
-        zone = ZoneInfo(line["timezone"])
-        if (
-            opens is None or closes is None or not opens <= now < closes
-            or now.astimezone(zone).date().isoformat() != line.get("session_date")
-        ):
-            return None, "opening_unverified"
-        expected_step = step_size_for(line)
-        if (
-            line.get("currency") != "USDT"
-            or line.get("direction") not in {"long", "short"}
-            or type(line.get("leverage")) is not int
-            or line["leverage"] != 1
-            or decimal(line.get("multiplier")) != 1
-            or expected_step is None
-        ):
-            return None, "crypto_route_unverified"
-        try:
-            quote = broker.planning_quote(
-                "quote", code=line["code"], market="CRYPTO", product="crypto"
-            )
-        except BrokerUnavailable:
-            market_open = getattr(broker, "market_open", None)
-            if callable(market_open) and market_open(line) is False:
-                return None, "market_not_open"
-            return None, "execution_conditions_unverified"
-        if not isinstance(quote, dict):
-            return None, "crypto_route_unverified"
-        if quote.get("status") != "TRADING":
-            return None, "market_not_open"
-        if (
-            quote.get("contract_type") != "PERPETUAL"
-            or quote.get("code") != line["code"]
-            or quote.get("currency") != "USDT"
-            or quote.get("quote_asset") != "USDT"
-            or type(quote.get("leverage")) is not int
-            or quote["leverage"] != 1
-            or decimal(quote.get("multiplier")) != 1
-        ):
-            return None, "crypto_route_unverified"
-        price = decimal(quote.get("reference_price"))
-        mark = decimal(quote.get("mark_price"))
-        if price is None or price <= 0 or mark is None or mark <= 0:
-            return None, "reference_price_unverified"
-        step = quantity_decimal(quote.get("step_size"))
-        if step is None or step != expected_step:
-            return None, "reference_price_or_lot_unverified"
-        minimum = quantity_decimal(quote.get("min_qty"))
-        maximum = quantity_decimal(quote.get("max_qty"))
-        min_notional = decimal(quote.get("min_notional"))
-        if (
-            minimum is None or minimum <= 0
-            or maximum is None or maximum < 0 or (0 < maximum < minimum)
-            or min_notional is None or min_notional < 0
-        ):
-            return None, "crypto_route_unverified"
-        account = broker.planning_account("CRYPTO", "crypto", "USDT", line["code"], "1")
-        if account != line.get("account"):
-            return None, "simulate_account_unavailable"
-    except MissedOpening:
-        raise
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return None, "execution_conditions_unverified"
-    return (
-        line | {
-            "reference_price": str(price),
-            "mark_price": str(mark),
-            "min_qty": format_quantity(minimum),
-            "max_qty": format_quantity(maximum),
-            "min_notional": str(min_notional),
-        },
-        None,
-    )
-
-
-def late_execution_terms(broker, line, now):
-    """Recheck the frozen instrument and price the full approved quantity today."""
-    if line.get("product") == "crypto" and line.get("contract_type") == "PERPETUAL":
-        return _late_crypto_terms(broker, line, now)
-    code, product = line["code"], line["product"]
-    market = code.split(".", 1)[0]
-    trade_date = day(line["session_date"])
-    zone = ZoneInfo(line["timezone"])
-    normal_equity = (
-        line.get("action") == "exit-long" or hk_inverse_order(line) is not None
-    )
-    future = None
-    try:
-        if product == "future":
-            info = exact_row(
-                broker.planning_quote("get_future_info", code_list=[code]),
-                code,
-                "future_contract_unverified",
-            )
-            expected_owner = line.get("contract_owner") or (
-                "HK.800000" if market == "HK" else line["economic_instrument"]
-            )
-            size = decimal(info.get("size"))
-            if (
-                not isinstance(info.get("owner"), str)
-                or info["owner"].upper() != expected_owner.upper()
-                or size != decimal(line["multiplier"])
-            ):
-                raise FactsMissing("future_specification_unverified")
-            currency, zone_name, sittings, native_lot = future_session_terms(
-                info,
-                market,
-                "HSI" if market == "HK" and code.startswith("HK.HSI") else "",
-                size,
-            )
-            if currency != line["currency"] or zone_name != line["timezone"]:
-                raise FactsMissing("future_session_unverified")
-            future = {
-                "timezone": zone_name,
-                "currency": currency,
-                "sittings": sittings,
-                "native_lot": native_lot,
-                "last_trade_time": info.get("last_trade_time"),
-            }
-        session, currency = session_time(
-            broker,
-            code,
-            market,
-            trade_date,
-            day(line["signal_date"]),
-            now,
-            future=future,
-            allow_late=True,
-        )
-        price, lot, expiry = quotes(
-            broker,
-            code,
-            market,
-            product,
-            line["direction"],
-            trade_date,
-            zone,
-            now,
-            future=future,
-            live=not normal_equity,
-            bridge=normal_equity,
-        )
-        closes = instant(session["closes_at"])
-        if future and expiry == trade_date:
-            if market == "HK":
-                closes = min(closes, datetime.combine(trade_date, time(16), zone))
-            last = datetime.fromisoformat(future["last_trade_time"])
-            if now >= min(
-                closes, last.replace(tzinfo=zone) if last.tzinfo is None else last
-            ):
-                raise FactsMissing("future_expiry_unverified")
-        if (
-            currency != line["currency"]
-            or instant(session["opens_at"]) != instant(line["opens_at"])
-            or closes != instant(line["closes_at"])
-        ):
-            raise FactsMissing("opening_unverified")
-        if lot != line["lot"]:
-            raise FactsMissing("reference_price_or_lot_unverified")
-    except FactsMissing as error:
-        return None, str(error)
-    except (BrokerUnavailable, KeyError, OSError, TypeError, ValueError):
-        return None, "execution_conditions_unverified"
-    return line | {"reference_price": str(price)}, None
 
 
 def verify_future_quote(basic, snapshot, native_lot, future, report_day):
@@ -1154,6 +987,8 @@ def build_route(
         else:
             raise FactsMissing("route_unverified")
         extra["quote_market"] = quote_market
+    if market == "HK" and future is None and inverse is None:
+        symbol = hk_symbol(symbol)
     if inverse is not None:
         if (market, product, direction) != ("HK", "etf", "long"):
             raise FactsMissing("etf_exposure_unverified")
@@ -2354,6 +2189,8 @@ def closing_update_gap(
     symbol = row["code"]
     if market in {"CN", "SH", "SZ"}:
         market, symbol = a_share_symbol(market, symbol, explicit=True)
+    elif market == "HK":
+        symbol = hk_symbol(symbol)
     if market not in EQUITIES:
         return None  # Other products retain their existing verified route rules.
     timezone, _, _, closes, half_close = EQUITIES[market]

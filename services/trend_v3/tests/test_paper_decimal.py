@@ -610,7 +610,6 @@ def test_decimal_reply_quantities_round_trip_as_authorization(tmp_path):
 
 def test_canonical_late_reply_preserves_integer_authorization(tmp_path):
     service = decimal_service(tmp_path, Broker())
-    service.recheck_late = lambda line, now: (line, None)
     plan = service.plan(*report("STOCK"), now=PREOPEN)
     now = OPEN + timedelta(seconds=1)
     reply = approval(plan, now, late_timing_disclosed=True)

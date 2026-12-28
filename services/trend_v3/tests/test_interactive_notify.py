@@ -83,6 +83,59 @@ def inspection(state):
     }
 
 
+@pytest.mark.parametrize("expired_click", [False, True])
+def test_order_notice_retries_failed_post_with_same_uuid(tmp_path, expired_click):
+    from trend_v3.interactive_notify import NotificationError
+
+    class FlakyHTTP(FeishuHTTP):
+        def post(self, url, body, headers, timeout):
+            reply = super().post(url, body, headers, timeout)
+            if len(self.messages) == 1 and "uuid" in body:
+                return {"code": 1}
+            return reply
+
+    report = inspection("actionable" if expired_click else "blocked")
+    [item] = report["items"]
+    item["is_exit"] = True
+    reason = "同意已过期" if expired_click else "可卖持仓待核"
+    if not expired_click:
+        item.update(approved_at=NOW.isoformat(), reason_text=reason)
+    http = FlakyHTTP()
+    notifier = make_notifier(
+        tmp_path, http, post_json=http.post, inspect_report=lambda _: report,
+    )
+
+    with pytest.raises(NotificationError):
+        if expired_click:
+            notifier.notify_rejected_click(
+                {"report_date": DAY, "item_id": item["item_id"]}, NOW, reason,
+            )
+        else:
+            notifier.notify_orders(report, now=NOW)
+    for _ in range(2):
+        notifier.notify_orders(report, now=NOW)
+
+    first, retry = http.messages
+    assert first["uuid"] == retry["uuid"]
+    card = json.loads(retry["content"])
+    assert "没有下单成功" in card["header"]["title"]["content"]
+    assert card["elements"][0]["content"] == (
+        f"Bitcoin · CC.BTCUSDT · 平仓 · 数量 0.0022 · 原因 {reason}"
+    )
+    assert not (notifier.store.path.parent / "order-notices").exists()
+
+
+def test_rejected_click_notice_omits_unavailable_order_details(tmp_path):
+    http = FeishuHTTP()
+    notifier = make_notifier(tmp_path, http)
+    notifier.notify_rejected_click(
+        {"report_date": DAY, "item_id": "retired-item"}, NOW, "同意已过期",
+    )
+    [message] = http.messages
+    card = json.loads(message["content"])
+    assert card["elements"][0]["content"] == "原因 同意已过期"
+
+
 @pytest.mark.parametrize("failure", [None, "post", "confirm"])
 def test_daily_readonly_notice_via_supervisor_isolates_errors_retires_stale_and_maintains_yesterday_cards(  # noqa: E501
     tmp_path, monkeypatch, failure,
@@ -191,7 +244,7 @@ def test_evening_preview_never_posts(tmp_path):
     assert http.messages == []
 
 
-@pytest.mark.parametrize("dispatch_delay", [3, 30], ids=["within-slack", "deadline"])
+@pytest.mark.parametrize("dispatch_delay", [3, 600], ids=["within-slack", "deadline"])
 def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_phase_expiry(  # noqa: E501
     tmp_path, monkeypatch, dispatch_delay,
 ):
@@ -204,7 +257,6 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
-    from trend_v3.paper_approval import ApprovalAuthError
     from trend_v3.paper_entry import PaperEntry
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
@@ -230,12 +282,13 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
         pytest.fail("approved phase has no decision controls")
 
     prior = text_above_buttons(card, stock)
-    assert all(part in prior for part in ("排队", "2 秒", "30 秒", "撤回", "失效",
-                                           stock["opens_at"], stock["closes_at"]))
-    assert "即时" not in prior
+    assert all(part in prior for part in (
+        "立即发送", "10 分钟", stock["opens_at"], stock["closes_at"],
+    ))
+    assert "排队" not in prior
     assert datetime.fromisoformat(stock["expires_at"]) == opens
     assert all(part in text_above_buttons(card, crypto) for part in (
-        "7×24", "1x", "120 秒", crypto["closes_at"], crypto["expires_at"],
+        "1x", "立即发送", "10 分钟", crypto["closes_at"], crypto["expires_at"],
     ))
 
     clock.now = opens + timedelta(milliseconds=500)
@@ -247,7 +300,7 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
         assert handler.wait_idle(timeout=5)
     assert sdk.writes == []
     equity = text_above_buttons(http.patches[-1][1], stock)
-    assert "即时复核" in equity and "30 秒" in equity
+    assert "立即发送" in equity and "10 分钟" in equity
 
     record_reply = PaperEntry.record_reply
 
@@ -258,16 +311,14 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
         return result
 
     monkeypatch.setattr(PaperEntry, "record_reply", record_after_wake)
-    if dispatch_delay == 30:
-        with pytest.raises(ApprovalAuthError):
-            service.decide(
-                **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
-            )
-        assert sdk.writes == []
-        return
     result = service.decide(
         **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
     )
+    if dispatch_delay == 600:
+        assert result["item"]["state"] == "blocked"
+        assert result["item"]["reason"] == "late_dispatch_deadline"
+        assert sdk.writes == []
+        return
     assert result["item"]["state"] == "filled"
     assert len(sdk.writes) == 1 and sdk.writes[0]["code"] == "US.ABC"
 
@@ -356,7 +407,8 @@ def test_preopen_card_updates_at_each_market_open(tmp_path):
 
     assert notifier.notify_if_needed(inspect_at(NOW), now=NOW) == "om_1"
     [message] = http.messages
-    assert "盘前排队" in message["content"]
+    assert "立即发送" in message["content"]
+    assert "排队" not in message["content"]
     assert [
         button["value"]["item_id"]
         for button in decision_buttons(json.loads(message["content"]))
@@ -367,8 +419,11 @@ def test_preopen_card_updates_at_each_market_open(tmp_path):
     assert restarted.notify_if_needed(second_wave, now=second_open) is None
     assert len(http.messages) == 1
     assert [message_id for message_id, _ in http.patches] == ["om_1", "om_1"]
-    assert "盘前排队" in json.dumps(http.patches[0][1], ensure_ascii=False)
-    assert "盘前排队" not in json.dumps(http.patches[1][1], ensure_ascii=False)
+    first_patch, second_patch = (json.dumps(card, ensure_ascii=False)
+                                 for _, card in http.patches)
+    assert f"开盘 {second_open.isoformat()}" in first_patch
+    assert f"开盘 {first_open.isoformat()}" not in first_patch
+    assert "开盘" not in second_patch
 
 
 def test_later_eligible_item_same_plan(tmp_path):

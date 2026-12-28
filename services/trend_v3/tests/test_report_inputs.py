@@ -584,7 +584,7 @@ SCENARIOS = [
 
 
 @pytest.mark.parametrize(("scenario", "openable"), SCENARIOS)
-def test_scenario(capture_builder, scenario, openable):
+def test_scenario(capture_builder, scenario, openable, *, carry=False):
     from test_daily_tab_schedule import board
 
     _, _, run, build = capture_builder
@@ -741,7 +741,7 @@ def test_scenario(capture_builder, scenario, openable):
     assert [
         row["id"] for row in draft["instruments"] if row["selected_new_position"]
     ] == openable
-    if scenario == "withdrawn":
+    if scenario == "withdrawn" and not carry:
         assert not report["long"]
         assert report["collection"]["pending_classes"][name] == "board_withdrawn"
         return
@@ -799,7 +799,7 @@ def test_scenario(capture_builder, scenario, openable):
         assert {row["code"]: row["state"] for row in observations} == {
             "7376.HK": "qualified", "9999.HK": "unknown",
         }
-    if scenario in {"updating", "partial", "unknown"}:
+    if scenario in {"updating", "partial", "unknown"} and not carry:
         from trend_v3.paper_evidence import parent_class_entry_gap
 
         assert section["coverage"]["state"] == "pending"
@@ -815,6 +815,9 @@ def test_scenario(capture_builder, scenario, openable):
             )
             == "parent_market_data_unverified"
         )
+    if scenario in {"updating", "withdrawn"} and carry:
+        assert section["coverage"]["state"] == "complete"
+        assert name not in report["collection"]["pending_classes"]
     if scenario == "updating":
         [card] = section["direct"]
         assert (
@@ -824,7 +827,7 @@ def test_scenario(capture_builder, scenario, openable):
         ) == (
             "600999.SH",
             ["温转热"],
-            False,
+            carry,
         )
 
 
@@ -846,7 +849,11 @@ def test_scenario_with_late_calendar(capture_builder, scenario, openable):
     def with_calendar(**kwargs):
         return build(calendar=late, **kwargs)
 
-    test_scenario((reports, evidence, bare, with_calendar), scenario, openable)
+    carry = scenario in {"updating", "withdrawn"}
+    test_scenario(
+        (reports, evidence, bare, with_calendar), scenario,
+        ["600999.SH"] if carry else openable, carry=carry,
+    )
 
 
 @pytest.mark.parametrize("case", ["both", "cn-only", "withdrawn"])

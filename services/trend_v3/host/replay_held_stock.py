@@ -66,7 +66,7 @@ class StockSDK(FakeSDK):
         for order in self.order_list_query(code=code, **params)[1]:
             sign = 1 if order["trd_side"] == "BUY" else -1
             symbol = order["code"]
-            quantities[symbol] = quantities.get(symbol, 0) + sign * order["qty"]
+            quantities[symbol] = quantities.get(symbol, 0) + sign * order["dealt_qty"]
         return 0, [
             {"acc_id": 42, "code": symbol, "currency": "CNH", "qty": quantity,
              "can_sell_qty": quantity if self.sellable else 0,
@@ -85,6 +85,8 @@ class StockSDK(FakeSDK):
             assert position["can_sell_qty"] == order["qty"], "unexpected sale quantity"
         result, [filled] = super().place_order(**order)
         filled["dealt_avg_price"] = self.prices.get(order["code"], "10")
+        if order["trd_side"] == "SELL" and self.clock().time() < time(9, 30):
+            filled.update(order_status="SUBMITTED", dealt_qty=0, dealt_avg_price="0")
         return result, [filled]
 
 
@@ -256,7 +258,9 @@ def play(saved, pin, output):
     def check_no_exit_card(day):
         count = len(feishu.sent)
         maintenance_tick(supervisor)
-        assert not any(item.get("is_exit") for item in inspect(day)["items"])
+        visible = [item for item in inspect(day)["items"] if item.get("is_exit")]
+        assert all(item["state"] == "blocked" and not item.get("approve_token")
+                   for item in visible), visible
         assert not any(
             "【平仓/止盈】" in element.get("content", "")
             for _, card in feishu.sent[count:] for element in card["elements"]
@@ -360,7 +364,8 @@ def play(saved, pin, output):
         first = CODES[0]
         old_button = buttons[first, "approve"]
         approve(old_button)
-        assert any(item["code"] == first and item["state"] == "queued_preopen"
+        assert any(item["code"] == first and item["state"] == "blocked"
+                   and item["reason"] == "exit_inventory_unverified"
                    for item in inspect(CLOSE_DAY)["items"])
         check_orders("SELL", ())
         check(CLOSE_DAY, "approved-preopen")
@@ -392,15 +397,18 @@ def play(saved, pin, output):
         check_orders("SELL", ())
         check(CLOSE_DAY, "reissued-card")
 
-        approve(replacement)
-        assert any(item["code"] == first and item["state"] == "queued_preopen"
-                   for item in inspect(CLOSE_DAY)["items"])
-        check_orders("SELL", ())
-        check(CLOSE_DAY, "reapproved-preopen")
-
         sdk.sellable = True
         sdk.prices.update(zip(CODES[:3], ("9", "11", "10.5"), strict=True))
+        approve(replacement)
+        assert any(item["code"] == first and item["state"] == "active"
+                   for item in inspect(CLOSE_DAY)["items"])
+        check_orders("SELL", (first,))
+        check(CLOSE_DAY, "reapproved-preopen")
+
         now = datetime.fromisoformat(f"{CLOSE_DAY}T09:30:00+08:00")
+        [pending] = [order for order in sdk.orders if order["trd_side"] == "SELL"]
+        pending.update(order_status="FILLED_ALL", dealt_qty=pending["qty"],
+                       dealt_avg_price=sdk.prices[first])
         supervisor._dispatch(now)
         check_orders("SELL", (first,))
         maintenance_tick(supervisor)

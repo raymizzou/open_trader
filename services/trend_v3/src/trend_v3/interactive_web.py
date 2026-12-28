@@ -311,7 +311,7 @@ class Supervisor:
 
     def _dispatch(self, now):
         wake = None
-        dates = set(report_days(self.service, now)) | self.service.deferred_late_days()
+        dates = report_days(self.service, now)
         for date in sorted(dates):
             try:
                 due = self.service.next_opening_wake(
@@ -325,17 +325,6 @@ class Supervisor:
                         self.report_updates.put(date)
                         self.maintenance_wake.set()
                     due = self.service.next_opening_wake(date, now=self.service.clock())
-                deferred = self.service.dispatch_deferred_late(
-                    date, now=self.service.clock(),
-                )
-                if dispatch_mutated(deferred):
-                    self.report_updates.put(date)
-                    self.maintenance_wake.set()
-                deferred_wake = self.service.next_deferred_late_wake(
-                    date, now=self.service.clock(),
-                )
-                due = min((at for at in (due, deferred_wake) if at is not None),
-                          default=None)
             except (
                 BrokerUnavailable,
                 OSError,
@@ -460,6 +449,12 @@ class Supervisor:
             if self.notifier is not None:
                 for date, inspection in inspections.items():
                     try:
+                        self.notifier.notify_orders(inspection, now=now)
+                    except Exception:
+                        self._log_once("飞书委托消息", date)
+                    else:
+                        self.maintenance_errors.discard(("飞书委托消息", date))
+                    try:
                         self.notifier.notify_if_needed(inspection, now=now)
                     except Exception:
                         self._log_once("飞书审批卡维护", date)
@@ -498,8 +493,6 @@ class Supervisor:
             else:
                 self._log_once("报单后日报更新", date)
             self._sync_card(date, now)
-        for date, message_id in sorted(self.service.take_card_syncs()):
-            self._sync_card(date, self.service.clock(), message_id=message_id)
 
 
 def serve(service, *, startup_pin):

@@ -154,7 +154,11 @@ def ack_toast(ack):
 def test_feishu_posts_withdraw_for_prequeued_stock(
     tmp_path, monkeypatch, capsys, mode,
 ):
-    from test_paper_approval import seed_legacy_v01, service_wave_case
+    from test_paper_approval import (
+        seed_legacy_v01,
+        seed_scheduled_preopen,
+        service_wave_case,
+    )
     from test_paper_entry import OPEN
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
@@ -183,12 +187,17 @@ def test_feishu_posts_withdraw_for_prequeued_stock(
     with FeishuCardActionHandler(service, notifier) as handler:
         approve = case.decision("US.ABC")
         if legacy:
-            assert service.decide(**approve)["item"]["state"] == "queued_preopen"
+            assert (
+                seed_scheduled_preopen(service, approve)["item"]["state"]
+                == "queued_preopen"
+            )
             inspection = service.inspect_report(DAY)
         else:
             assert notifier.notify_if_needed(original, now=case.clock.now) == "om_1"
-            handler.handle(action_frame(approve), replies.append)
-            assert ack_toast(replies[-1])["type"] == "info" and handler.wait_idle()
+            seed_scheduled_preopen(service, approve)
+            assert notifier.sync_latest_card(
+                service.inspect_report(DAY), now=case.clock.now
+            )
             old_withdraw = case.decision("US.ABC", "withdraw")
             case.wave.classes.append("Short crypto")
             inspection = service.inspect_report(DAY)
@@ -347,7 +356,7 @@ def test_preopen_withdraw_persists_consistently_is_mutually_exclusive_and_surfac
     from pathlib import Path
     from types import SimpleNamespace
 
-    from test_paper_approval import seed_legacy_v01
+    from test_paper_approval import seed_legacy_v01, seed_scheduled_preopen
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3 import paper_cli
@@ -383,8 +392,8 @@ def test_preopen_withdraw_persists_consistently_is_mutually_exclusive_and_surfac
     assert notifier.notify_if_needed(plan, now=clock.now) == "om_1"
     ack = []
     with FeishuCardActionHandler(service, notifier) as handler:
-        handler.handle(action_frame(request_for(stock, plan)), ack.append)
-        assert ack_toast(ack[-1])["type"] == "info" and handler.wait_idle()
+        seed_scheduled_preopen(service, request_for(stock, plan))
+        assert notifier.sync_latest_card(service.inspect_report(DAY), now=clock.now)
         [button] = [
             button for button in decision_buttons(http.patches[-1][1])
             if button["value"]["action"] == "withdraw"
@@ -662,7 +671,7 @@ def test_worker_reconnects_and_stops_with_configured_endpoint(tmp_path):
     assert stopped.is_set() and not worker.is_alive()
 
 
-@pytest.mark.parametrize("delay", [1, 89])
+@pytest.mark.parametrize("delay", [1, 89, 600])
 def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path, delay):
     import sqlite3
     from datetime import datetime
@@ -702,7 +711,7 @@ def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path,
             "SELECT at FROM approvals WHERE plan=? AND item=?",
             (inspection["plan_id"], item["item_id"]),
         ).fetchone()
-    if delay == 1:
+    if delay < 600:
         assert approval and datetime.fromisoformat(approval[0]) == clicked
         assert len(sdk.writes) == 1
     else:

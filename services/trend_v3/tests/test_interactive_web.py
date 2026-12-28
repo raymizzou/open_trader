@@ -339,7 +339,7 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     from types import SimpleNamespace
 
     from test_interactive_notify import CardHTTP, make_notifier
-    from test_paper_approval import approval_case, request_for
+    from test_paper_approval import approval_case, request_for, seed_scheduled_preopen
     from test_paper_crypto_exec import FilledOpenD
     from test_paper_entry import DAY, RELEASE
 
@@ -367,7 +367,7 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     inspection = service.inspect_report(DAY)
     item = next(row for row in inspection["items"] if row["code"] == "US.ABC")
     assert (
-        service.decide(**request_for(item, inspection))["item"]["state"]
+        seed_scheduled_preopen(service, request_for(item, inspection))["item"]["state"]
         == "queued_preopen"
     )
 

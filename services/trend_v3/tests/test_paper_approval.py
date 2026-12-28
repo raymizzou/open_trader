@@ -63,6 +63,8 @@ def approval_case(
 def test_inspect_report_decouples_from_icloud_upload_and_projects_actionable_and_blocked_cards(  # noqa: E501
     tmp_path,
 ):
+    from datetime import timedelta
+
     def minimum(http):
         http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"][1] = market_rules(
             "ETH",
@@ -108,7 +110,9 @@ def test_inspect_report_decouples_from_icloud_upload_and_projects_actionable_and
     [blocked] = offline.inspect_report(DAY, now=NOW)["items"]
     assert blocked["state"] == "blocked" and blocked["reason_text"] == "券商连接中断"
     offline.broker_factory = connect
-    [restored] = offline.inspect_report(DAY, now=NOW)["items"]
+    [waiting] = offline.inspect_report(DAY, now=NOW + timedelta(seconds=59))["items"]
+    assert waiting["state"] == "blocked" and waiting.get("approve_token") is None
+    [restored] = offline.inspect_report(DAY, now=NOW + timedelta(minutes=1))["items"]
     assert restored["state"] == "actionable" and restored["code"] == "CC.BTCUSDT"
 
 
@@ -123,6 +127,29 @@ def request_for(item, inspection, action="approve"):
         "issued_at": item["issued_at"],
         "expires_at": item["expires_at"],
     }
+
+
+def seed_scheduled_preopen(service, request):
+    """Use the retained scheduled reply path for tests of old pending work."""
+    from uuid import uuid4
+
+    from trend_v3.paper_evidence import instant
+
+    date = request["report_date"]
+    plan, created = service._current(date)
+    [line] = [row for row in plan["lines"] if row["item"] == request["item_id"]]
+    now = (service.live_clock or service.clock)()
+    assert now < instant(line["opens_at"])
+    scope = service._plan_scope(date, plan, target_revision=plan["report_version"])
+    reply = test_paper_entry.approval(
+        plan, now, selection=[line], event_id="scheduled-" + uuid4().hex,
+        owner=scope["owner"], session=scope["id"], delivered_at=created.isoformat(),
+    )
+    entry = service._entry(scope, date, reply=reply)
+    assert entry.record_reply(plan["id"], reply, now=now)["recorded"]
+    return service._decision_result(
+        service.latest_report(date, source_only=True), plan, line["item"], now,
+    )
 
 
 def seed_legacy_v01(home, service, reader, now):
@@ -199,7 +226,7 @@ def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_an
     assert inspection["plan_id"] == old_plan["id"]
     stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
     btc = next(item for item in inspection["items"] if item["code"] == "CC.BTCUSDT")
-    approved = service.decide(**request_for(stock, inspection))
+    approved = seed_scheduled_preopen(service, request_for(stock, inspection))
     assert (approved["status"], approved["item"]["state"]) == ("ok", "queued_preopen")
     assert sdk.writes == []
 
@@ -381,7 +408,7 @@ def test_decide_approve_executes_crypto_1x_immediately_and_persists_kelly_compat
         assert snapshot.replies[0][2]["source"] == "user_reply"
 
 
-def test_decide_approve_queues_preopen_equity_and_dispatches_at_market_open(tmp_path):
+def test_decide_approve_submits_preopen_equity_once_before_market_open(tmp_path):
     from datetime import datetime, timedelta
     from types import SimpleNamespace
 
@@ -402,12 +429,12 @@ def test_decide_approve_queues_preopen_equity_and_dispatches_at_market_open(tmp_
     assert item["is_preopen"] and item["route_label"] == "Futu SIMULATE"
     assert (
         service.decide(**request_for(item, inspection))["item"]["state"]
-        == "queued_preopen"
+        == "filled"
     )
-    assert service.wake_event.is_set()
-    assert service.next_opening_wake(DAY) == opens
+    assert service.maintenance_wake.is_set()
+    assert service.next_opening_wake(DAY) is None
     assert service.dispatch_due_openings(DAY) == []
-    assert sdk.writes == []
+    assert len(sdk.writes) == 1
     clock.now = opens
     service.dispatch_due_openings(DAY)
     service.dispatch_due_openings(DAY)
@@ -464,6 +491,7 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
     )
 
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_futu import BrokerUnavailable
 
     for mode, position, trim_qty in (
         ("trim", "0.0019", "0.0006"),
@@ -508,9 +536,19 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
             trim_qty,
         )
         fill_reduction(opened.http, order_id=62103, remaining="0.0013")
-        assert (
-            service.decide(**request_for(item, inspection))["item"]["state"] == "filled"
-        )
+        def offline_quote(_params):
+            raise BrokerUnavailable("synthetic quote outage after approval plan")
+
+        quotes = [
+            ("GET", path) for path in ("/fapi/v1/ticker/price", "/fapi/v1/premiumIndex")
+        ]
+        with monkeypatch.context() as no_quotes:
+            for key in quotes:
+                no_quotes.setitem(opened.http.responses, key, offline_quote)
+            assert (
+                service.decide(**request_for(item, inspection))["item"]["state"]
+                == "filled"
+            )
         opened.clock.at += timedelta(minutes=1)
         publish_fixture(
             home,
@@ -526,10 +564,13 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
         assert (item["direction_label"], item["quantity"]) == ("平多（全平）", "0.0013")
         assert item["exit_trigger"] == "危险信号"
         fill_reduction(opened.http, order_id=62104, remaining="0")
-        assert (
-            service.decide(**request_for(item, inspection))["item"]["order_id"]
-            == "62104"
-        )
+        with monkeypatch.context() as no_quotes:
+            for key in quotes:
+                no_quotes.setitem(opened.http.responses, key, offline_quote)
+            assert (
+                service.decide(**request_for(item, inspection))["item"]["order_id"]
+                == "62104"
+            )
         orders = [
             params
             for endpoint, params in binance_writes(opened.http)
@@ -847,7 +888,7 @@ def test_preopen_dispatch_submits_while_approval_display_refresh_is_paused(
         finally:
             release_refresh.set()
         assert approved.result(timeout=5)["status"] == "ok"
-        assert dispatch.result(timeout=5)
+        assert dispatch.result(timeout=5) == []
     [order] = sdk.writes
     assert order["code"] == "US.ABC"
 
@@ -868,7 +909,7 @@ def test_unsubmitted_preopen_approval_shows_opening_progress_then_missed_window(
     )
     inspection = service.inspect_report(DAY)
     stock = next(row for row in inspection["items"] if row["code"] == "US.ABC")
-    service.decide(**request_for(stock, inspection))
+    seed_scheduled_preopen(service, request_for(stock, inspection))
     clock.now = opens
     at_open = next(
         row for row in service.inspect_report(DAY)["items"] if row["code"] == "US.ABC"
@@ -1035,7 +1076,7 @@ def test_service_never_scans_transcript_archive_even_after_restart(
     assert scans == []
 
     assert (
-        service.decide(**request_for(stock, inspection))["item"]["state"]
+        seed_scheduled_preopen(service, request_for(stock, inspection))["item"]["state"]
         == "queued_preopen"
     )
     assert service.next_opening_wake(DAY) == opens
@@ -1116,8 +1157,8 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     )
     attempt = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
     assert attempt == {
-        "wave_ready": False,
-        "openings_ready": False,
+        "wave_ready": True,
+        "openings_ready": True,
         "ready_classes": ["A股"],
         "waiting_classes": [],
         "pending_drill_classes": ["港股"],
@@ -1142,7 +1183,7 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
         "pending_drill_classes": [],
     }
     projection["board_version"] = f"{DATA_DAY}T15:50:00+08:00"
-    assert not service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)[
+    assert service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)[
         "wave_ready"
     ]
     projection["board_version"] = cutoff.isoformat()
@@ -1442,7 +1483,7 @@ def test_wave_uses_latest_board_indicator_at_frozen_cutoff(tmp_path, latest_indi
 
     report = service.evaluate_wave_readiness(DAY, (projection, {}, info), None, cutoff)
     assert report["ready_classes"] == ["A股"]
-    assert report["wave_ready"] is (latest_indicator == "green")
+    assert report["wave_ready"] is True
 
 
 def test_malformed_held_exit_evidence_cannot_unlock_waiting_wave(tmp_path):
@@ -1461,7 +1502,7 @@ def test_malformed_held_exit_evidence_cannot_unlock_waiting_wave(tmp_path):
     assert report["wave_ready"] is False
 
 
-def test_archived_flashing_board_waits_until_green_observation(tmp_path):
+def test_archived_flashing_board_keeps_ready_class_plan(tmp_path):
     import os
     import subprocess
     import sys
@@ -1513,8 +1554,8 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     archive(17, "flashing_yellow", complete=False)
     waiting = service.inspect_report(DAY)
     assert waiting["ready_classes"] == ["A股"]
-    assert waiting["wave_ready"] is False and waiting["plan_id"] is None
-    assert not service.database.exists() and not broker.calls
+    assert waiting["wave_ready"] and waiting["plan_id"]
+    assert service.database.exists() and not broker.calls
     flashing = load_daily_pool(pool, DAY)["board_observations"][-1]
     assert flashing["page_indicator"] == "flashing_yellow"
 
@@ -1635,7 +1676,7 @@ def test_approval_uses_frozen_equity_class_completion(tmp_path, coverage):
     assert (item["code"], item["state"]) == ("US.ABC", "actionable"), item
     assert item["approve_token"]
     receipt = service.decide(**request_for(item, inspection))
-    assert (receipt["status"], receipt["item"]["state"]) == ("ok", "queued_preopen")
+    assert (receipt["status"], receipt["item"]["state"]) == ("ok", "active")
     now += timedelta(minutes=1)
     refreshed_at = now.isoformat()
     refresh = reading | {"observed_at": refreshed_at, "page_timestamp": refreshed_at}
@@ -1668,9 +1709,9 @@ def test_revised_report_rejects_old_click_and_does_not_dispatch_queued_order(tmp
     )
     first = service.inspect_report(DAY)
     items = {item["code"]: item for item in first["items"]}
-    assert service.decide(**request_for(items["US.ABC"], first))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(service, request_for(items["US.ABC"], first))["item"][
+        "state"
+    ] == ("queued_preopen")
     old_click = request_for(items["CC.ETHUSDT"], first)
 
     now += timedelta(minutes=2)
@@ -1706,7 +1747,7 @@ def test_revised_report_rejects_old_click_and_does_not_dispatch_queued_order(tmp
     assert not sdk.writes and not binance_writes(http)
 
 
-def test_neutral_class_cannot_create_empty_waiting_wave_plan(tmp_path):
+def test_neutral_class_can_create_plan_without_actionable_items(tmp_path):
     from test_paper_entry import save_bridge_fixture
 
     service, _, _ = _wave_report(tmp_path, unfinished=True, partial_note=False)
@@ -1725,8 +1766,9 @@ def test_neutral_class_cannot_create_empty_waiting_wave_plan(tmp_path):
     waiting = service.inspect_report(DAY, now=NOW)
     assert waiting["ready_classes"] == ["A股"]
     assert waiting["pending_drill_classes"] == [candidate["name"]]
-    assert waiting["plan_id"] is None and waiting["items"] == []
-    assert not service.database.exists()
+    assert waiting["plan_id"] and not any(
+        item.get("approve_token") for item in waiting["items"]
+    )
 
     _wave_pool(service, member_observations=[scan | {"complete": True}])
     ready = service.inspect_report(DAY, now=NOW)
@@ -1764,11 +1806,10 @@ def test_waiting_wave_hides_old_approval_and_refuses_old_signed_click(tmp_path):
     assert not binance_writes(broker)
 
 
-def test_verified_due_exit_does_not_unlock_opening_on_flashing_board(
+def test_verified_due_exit_and_ready_opening_are_independent_on_flashing_board(
     tmp_path, monkeypatch
 ):
     from trend_v3 import paper_approval
-    from trend_v3.paper_approval import ApprovalWindowError
 
     service, _, broker = _wave_report(tmp_path)
     initial = service.inspect_report(DAY)
@@ -1803,19 +1844,18 @@ def test_verified_due_exit_does_not_unlock_opening_on_flashing_board(
 
     waiting = service.inspect_report(DAY)
     assert waiting["wave_ready"] and waiting["ready_classes"] == ["A股"]
-    assert not waiting["openings_ready"]
-    [blocked] = [item for item in waiting["items"] if not item.get("is_exit")]
-    assert blocked["state"] == "blocked"
-    assert "approve_token" not in blocked and "deny_token" not in blocked
-    with pytest.raises(ApprovalWindowError):
-        service.decide(**request_for(opening, initial))
+    assert waiting["openings_ready"]
+    [ready] = [item for item in waiting["items"] if not item.get("is_exit")]
+    assert ready["state"] == "actionable"
+    assert ready.get("approve_token") and ready.get("deny_token")
+    assert ready["item_id"] == opening["item_id"]
 
     from test_paper_crypto_exec import binance_writes
 
     assert not binance_writes(broker)
 
 
-def test_service_withholds_execution_on_waiting_wave(tmp_path):
+def test_service_keeps_ready_class_actionable_on_flashing_board(tmp_path):
     service, _, _ = _wave_report(tmp_path)
     initial = service.inspect_report(DAY, now=NOW)
     assert initial["wave_ready"] and initial["plan_id"]
@@ -1829,8 +1869,8 @@ def test_service_withholds_execution_on_waiting_wave(tmp_path):
         ],
     )
     waiting = service.inspect_report(DAY, now=NOW)
-    assert not waiting["wave_ready"]
-    assert not any(item.get("approve_token") for item in waiting["items"])
+    assert waiting["wave_ready"]
+    assert any(item.get("approve_token") for item in waiting["items"])
     assert service.dispatch_due_openings(DAY, now=NOW) == []
 
 
@@ -1921,17 +1961,19 @@ def test_partial_archived_parent_reread_preserves_completed_scan(tmp_path):
 
 
 @pytest.mark.parametrize("board_time", ["11/23 15:50", "11-23 15:50", "unstamped"])
-def test_unsettled_display_timestamp_holds_wave(tmp_path, board_time):
+def test_unsettled_display_timestamp_keeps_ready_classes_available(
+    tmp_path, board_time
+):
     service, _, _ = _wave_report(tmp_path)
     projection, selection, info = service.latest_report(DAY)
     projection["board_version"] = board_time
     _wave_pool(service)
-    assert not service.evaluate_wave_readiness(
+    assert service.evaluate_wave_readiness(
         DAY, (projection, selection, info), None, NOW
     )["wave_ready"]
 
 
-def test_pending_held_exit_holds_wave_until_fallback(tmp_path):
+def test_pending_held_exit_does_not_delay_ready_classes(tmp_path):
     from datetime import timedelta
 
     from trend_v3.paper_exit import SCHEMA
@@ -1949,7 +1991,7 @@ def test_pending_held_exit_holds_wave_until_fallback(tmp_path):
     _wave_pool(service)
     artifacts = (projection, selection, info)
     result = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
-    assert not result["wave_ready"] and result["pending_exit_codes"] == ["HK.TEST"]
+    assert result["wave_ready"] and result["pending_exit_codes"] == ["HK.TEST"]
     assert service.evaluate_wave_readiness(
         DAY, artifacts, None, NOW + timedelta(minutes=45)
     )["wave_ready"]
@@ -2108,10 +2150,8 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path,
         "observed_at": NOW.isoformat(), "page_indicator": "flashing_yellow",
     }])
     waiting = service.inspect_report(DAY)
-    assert not waiting["wave_ready"]
-    _wave_pool(service)
-
-    result = service.inspect_report(DAY, now=NOW + timedelta(minutes=45))
+    assert waiting["wave_ready"]
+    result = waiting
     assert result["wave_ready"]
     [exit_item] = [item for item in result["items"] if item.get("is_exit")]
     assert exit_item["code"] == "HK.TEST" and exit_item["state"] == "blocked"
@@ -2261,7 +2301,12 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         initial = service.inspect_report(DAY)
         [exit_item] = [item for item in initial["items"] if item.get("is_exit")]
         action = "deny" if exit_state == "denied" else "approve"
-        receipt = service.decide(**request_for(exit_item, initial, action))
+        request = request_for(exit_item, initial, action)
+        receipt = (
+            seed_scheduled_preopen(service, request)
+            if exit_state == "queued_preopen"
+            else service.decide(**request)
+        )
         assert receipt["item"]["state"] == exit_state
 
     http = CardHTTP()
@@ -2467,7 +2512,7 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
     case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
     [stock] = [item for item in initial["items"] if item["code"] == "US.ABC"]
-    approved = case.service.decide(**request_for(stock, initial))
+    approved = seed_scheduled_preopen(case.service, request_for(stock, initial))
     assert approved["item"]["state"] == "queued_preopen"
     case.wave.ready = False
     case.clock.now = test_paper_entry.OPEN
@@ -2493,7 +2538,9 @@ def test_service_rejects_waiting_class_without_skipping_approved_opening(
     case.wave.classes.append("Short crypto")
     waiting = case.decision("CC.ETHUSDT")
     stock = case.decision("US.ABC")
-    assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
+    assert (
+        seed_scheduled_preopen(case.service, stock)["item"]["state"] == "queued_preopen"
+    )
     case.wave.classes.remove("Short crypto")
     with pytest.raises(ApprovalWindowError):
         case.service.decide(**waiting)
@@ -2541,7 +2588,7 @@ def test_initial_wave_lookup_does_not_publish_a_waiting_plan(
             assert store.execute("SELECT count(*) FROM plans").fetchone() == (0,)
 
 
-def new_hk_wave_edition(home, service, at):
+def new_hk_wave_edition(home, service, at, *, code="00005", currency="HKD"):
     import json
     from hashlib import sha256
 
@@ -2557,7 +2604,7 @@ def new_hk_wave_edition(home, service, at):
     )
     projection = json.loads((source / "reader-projection.json").read_bytes())
     [asset] = projection["long"][0]["direct"]
-    asset.update(market="HK", currency="HKD", code="00005")
+    asset.update(market="HK", currency=currency, code=code)
     collection = projection["collection"]
     parent = collection["parent_board"]["groups"][0]
     parent.update(market="HK", row_date=builtin_applicability(DAY)["targets"]["HK"])
@@ -2566,13 +2613,13 @@ def new_hk_wave_edition(home, service, at):
     selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
     selection["revision"] = selection["daily_bridge"]["revision"] = "v03"
     [observation] = selection["daily_bridge"]["observations"]
-    observation.update(market="HK", currency="HKD", code="00005")
+    observation.update(market="HK", currency=currency, code=code)
     directory = service.evidence / DAY / "v03"
     directory.mkdir(mode=0o700)
     native = "bridge-fixture-native.json"
     document = json.loads((source / native).read_bytes())
     [record] = document["data"]
-    record.update(asset="HK", tickerSymbol="00005")
+    record.update(asset="HK", tickerSymbol=code)
     observation["sources"][0]["sha256"] = sha256(
         private_input(directory, native, document).read_bytes()
     ).hexdigest()
@@ -2629,7 +2676,10 @@ def test_service_waiting_wave_blocks_replies_and_order_submission(
     stock = case.decision("US.ABC")
     plan_id = case.plan["id"]
     if command in {"retry", "already-approved", "before-send"}:
-        assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
+        assert (
+            seed_scheduled_preopen(case.service, stock)["item"]["state"]
+            == "queued_preopen"
+        )
         case.clock.now = test_paper_entry.OPEN
     if command == "retry":
         place = case.sdk.place_order
@@ -2697,9 +2747,9 @@ def test_service_waiting_wave_preserves_withdrawal_through_expansion(
 
     case = service_wave_case(tmp_path, monkeypatch, capsys)
     plan_id = case.plan["id"]
-    assert case.service.decide(**case.decision("US.ABC"))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(case.service, case.decision("US.ABC"))["item"][
+        "state"
+    ] == ("queued_preopen")
     withdraw = case.decision("US.ABC", "withdraw")
     case.wave.ready = False
     result = case.service.decide(**withdraw)
@@ -2843,9 +2893,9 @@ def test_wave_lookup_does_not_take_the_opening_dispatch_window(
     monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
-    assert service.decide(**request_for(stock, initial))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(service, request_for(stock, initial))["item"][
+        "state"
+    ] == ("queued_preopen")
     ready.append("Short crypto")
     clock.now = opens if start == "at-open" else opens - timedelta(seconds=1)
     lookup_started = Event()
@@ -3011,9 +3061,9 @@ def test_transient_opening_dispatch_leaves_display_lock_free(
     case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
-    assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(case.service, request_for(stock, initial))["item"][
+        "state"
+    ] == ("queued_preopen")
     opens = test_paper_entry.OPEN
     case.clock.now = opens
     case.wave.ready = False
@@ -3047,9 +3097,9 @@ def test_supervisor_dispatches_through_display_lock_and_flushes_on_shutdown(
     service = case.service
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
-    assert service.decide(**request_for(stock, initial))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(service, request_for(stock, initial))["item"][
+        "state"
+    ] == ("queued_preopen")
     reader = service.config.data_root / "reports" / f"{DAY}.html"
     before = reader.read_bytes()
     supervisor = Supervisor(service, startup_pin=RELEASE)
@@ -3074,7 +3124,7 @@ def test_supervisor_dispatches_through_display_lock_and_flushes_on_shutdown(
     assert (stock["state"], stock["order_id"]) == ("filled", "paper-a")
 
 
-def test_preopen_click_crossing_open_wakes_dispatch_after_wave_skip(
+def test_preopen_click_crossing_open_keeps_wave_rejection_without_replay(
     tmp_path, monkeypatch, capsys,
 ):
     from datetime import timedelta
@@ -3099,17 +3149,16 @@ def test_preopen_click_crossing_open_wakes_dispatch_after_wave_skip(
         result = service.decide(
             **request_for(stock, initial), now=opens - timedelta(seconds=1),
         )
-    assert result["item"]["state"] == "queued_preopen"
+    assert result["item"]["state"] == "blocked"
     assert not case.sdk.writes
-    assert service.wake_event.is_set()
+    assert service.maintenance_wake.is_set()
     with readonly_store(service.database) as store:
         assert store.execute("SELECT count(*) FROM attempts").fetchone() == (0,)
-        assert store.execute("SELECT count(*) FROM decisions").fetchone() == (0,)
+        assert store.execute("SELECT count(*) FROM decisions").fetchone() == (1,)
     case.wave.ready = True
     case.clock.now = opens + timedelta(seconds=1)
-    [sent] = service.dispatch_due_openings(DAY)
-    assert sent["state"] == "filled"
-    assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+    assert service.dispatch_due_openings(DAY) == []
+    assert not case.sdk.writes
 
 
 def test_late_wave_preflight_records_known_unsent_receipt(
@@ -3334,9 +3383,9 @@ def test_supervisor_retries_failed_post_fill_display_refresh(
     service = case.service
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
-    assert service.decide(**request_for(stock, initial))["item"]["state"] == (
-        "queued_preopen"
-    )
+    assert seed_scheduled_preopen(service, request_for(stock, initial))["item"][
+        "state"
+    ] == ("queued_preopen")
     path = service.config.data_root / "reports" / f"{DAY}.html"
     queued_html = path.read_bytes()
     clock = case.clock
@@ -3385,7 +3434,9 @@ def test_service_expands_after_pending_opening_without_losing_fill(
     case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
     stock = case.decision("US.ABC")
-    assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
+    assert (
+        seed_scheduled_preopen(case.service, stock)["item"]["state"] == "queued_preopen"
+    )
     case.wave.classes.append("Short crypto")
     case.clock.now = test_paper_entry.OPEN
     before_fill = case.service.inspect_report(DAY)

@@ -8,7 +8,6 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
-from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -51,7 +50,6 @@ from trend_v3 import paper_binance, paper_cli
 from trend_v3.paper_authority import scheduled_scope
 from trend_v3.paper_broker import CompositePaperBroker
 from trend_v3.paper_entry import PaperEntry, late_deadline
-from trend_v3.paper_facts import late_execution_terms
 from trend_v3.paper_futu import BrokerUnavailable
 from trend_v3.paper_public import render_holdings
 from trend_v3.paper_report import (
@@ -66,20 +64,17 @@ from trend_v3.paper_store import transaction
     "finish",
     ["withdraw", "opening", "expire", "expire-during-setup", "revision", "restart"],
 )
-def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_one_time_late_auth(  # noqa: E501
+def test_feishu_sends_crypto_once_without_waiting_for_a_scheduled_stock(
     tmp_path, monkeypatch, finish,
 ):
-    from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
 
     from test_feishu_ws import ack_toast, action_frame
-    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
-    from test_paper_approval import approval_case
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_approval import approval_case, request_for, seed_scheduled_preopen
     from test_paper_crypto_exit import prepare_exits, publish_fixture
 
-    from trend_v3 import paper_cli
     from trend_v3.feishu_ws import FeishuCardActionHandler
-    from trend_v3.interactive_web import Supervisor
     from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_store import readonly_store
 
@@ -89,208 +84,81 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
     service, _, broker = approval_case(tmp_path, stock=True, sdk=sdk, cutoff=clock.now,
                                        clock=lambda: clock.now)
     service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
-    fill_orders(broker, {"BTCUSDT": (62101, "0.0022", "198")})
-    patch_started, release_patch, withdrawn = Event(), Event(), Event()
-
-    class SlowPatch(CardHTTP):
-        hold = False
-
-        def request(self, url, body, headers, timeout, *, method="POST"):
-            if method == "PATCH" and self.hold:
-                patch_started.set()
-                assert release_patch.wait(15), "blocked PATCH watchdog"
-            return super().request(url, body, headers, timeout, method=method)
-
-    http = SlowPatch()
-    notifier = make_notifier(tmp_path, http, request_json=http.request)
-    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
-    supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
-    adoption = PaperEntry.adopt_late_authorization
-    adopted = []
-
-    def adopt(entry, token):
-        adopted.append((entry, token))
-        return adoption(entry, token)
-
-    monkeypatch.setattr(PaperEntry, "adopt_late_authorization", adopt)
-    decide = service.decide
-    crypto_results = []
-
-    def observe(**request):
-        result = decide(**request)
-        if request["action"] == "withdraw":
-            assert result["item"]["state"] == "withdrawn"
-            withdrawn.set()
-        elif result["item"]["code"] == "CC.BTCUSDT":
-            crypto_results.append(result)
-        return result
-
-    monkeypatch.setattr(service, "decide", observe)
     inspection = service.inspect_report(DAY)
+    items = {item["code"]: item for item in inspection["items"]}
+    stock = items["US.ABC"]
+    bitcoin = items["CC.BTCUSDT"]
+    seed_scheduled_preopen(service, request_for(stock, inspection))
+    inspection = service.inspect_report(DAY)
+    stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
+    request = request_for(bitcoin, inspection)
+    fill_orders(broker, {"BTCUSDT": (62101, bitcoin["quantity"], "198")})
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path,
+        http,
+        request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
     assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
 
-    def action(card, code, verb):
-        item = next(item for item in service.inspect_report(DAY)["items"]
-                    if item["code"] == code)
-        [button] = [button for button in decision_buttons(card)
-                    if (button["value"]["item_id"], button["value"]["action"])
-                    == (item["item_id"], verb)]
-        return button["value"]
-
-    responses = []
-    with (
-        FeishuCardActionHandler(service, notifier) as handler,
-        ThreadPoolExecutor() as pool,
-    ):
-        initial = json.loads(http.messages[0]["content"])
-        stock = action(initial, "US.ABC", "approve")
-        handler.handle(action_frame(stock), responses.append)
-        assert handler.wait_idle()
-        _, current = http.patches[-1]
-        crypto = action(current, "CC.BTCUSDT", "approve")
-        deny_crypto = action(current, "CC.BTCUSDT", "deny")
-        withdraw = action(current, "US.ABC", "withdraw")
-        clock.now = opens - timedelta(seconds=20)
-        http.hold = True
-        try:
-            handler.handle(action_frame(crypto), responses.append)
-            assert ack_toast(responses[-1])["type"] == "info"
-            assert handler.wait_idle(timeout=1)
-            assert crypto_results[-1]["deferred_late"] is True
-            assert binance_writes(broker) == []
-            if finish == "withdraw":
-                maintenance = pool.submit(supervisor._maintain)
-                assert patch_started.wait(5)
-                clock.now = opens - timedelta(seconds=10)
-                handler.handle(action_frame(crypto), responses.append)
-                assert ack_toast(responses[-1])["type"] == "info"
-                handler.handle(action_frame(deny_crypto), responses.append)
-                assert ack_toast(responses[-1])["type"] == "info"
-                handler.handle(action_frame(withdraw), responses.append)
-                assert ack_toast(responses[-1])["type"] == "info"
-                assert withdrawn.wait(5)
-                duplicate, denied = crypto_results[-2:]
-                assert duplicate["status"] == "ok"
-                assert denied["status"] == "already_decided"
-                assert all(
-                    result["idempotent"] and result["deferred_late"]
-                    for result in (duplicate, denied)
-                )
-                assert sdk.writes == [] and binance_writes(broker) == []
-        finally:
-            release_patch.set()
-        if finish == "withdraw":
-            maintenance.result(timeout=5)
-        assert handler.wait_idle()
-
-    [pending] = service._late_for_day(DAY)
-    if finish == "opening":
-        assert supervisor._dispatch(clock.now) == opens
-        assert binance_writes(broker) == []
-        reserved, release_opening = Event(), Event()
-        send = PaperEntry.send
-
-        def await_receipt(entry, plan_id, line, *args, **kwargs):
-            if line["code"] == "US.ABC":
-                reserved.set()
-                assert release_opening.wait(10), "opening receipt watchdog"
-            return send(entry, plan_id, line, *args, **kwargs)
-
-        monkeypatch.setattr(PaperEntry, "send", await_receipt)
-        clock.now = opens
-        with ThreadPoolExecutor(max_workers=1) as dispatch:
-            future = dispatch.submit(supervisor._dispatch, clock.now)
-            try:
-                assert reserved.wait(5)
-                clock.now = opens + timedelta(seconds=3)
-                assert service.next_deferred_late_wake(DAY, now=clock.now) == (
-                    opens + timedelta(seconds=30)
-                )
-                assert binance_writes(broker) == [] and sdk.writes == []
-            finally:
-                release_opening.set()
-            future.result(timeout=5)
-    elif finish == "expire":
-        clock.now += timedelta(seconds=120)
-    elif finish == "expire-during-setup":
-        clock.now = pending.deadline - timedelta(microseconds=1)
+    if finish == "expire-during-setup":
         connect = service.broker_factory
 
-        def slow_connect():
-            assert clock.now < pending.deadline
-            clock.now = pending.deadline
+        def delayed_connection():
+            clock.now += timedelta(minutes=10)
             return connect()
 
-        monkeypatch.setattr(service, "broker_factory", slow_connect)
-    elif finish == "revision":
-        clock.now += timedelta(seconds=1)
-        publish_fixture(tmp_path, prepare_exits(
-            service.config.data_root, clock.now, "v03", [],
-        ))
-    elif finish == "restart":
-        restarted = ApprovalService(service.config, service.signer,
-                                    broker_factory=service.broker_factory,
-                                    clock=service.clock)
-        supervisor = Supervisor(restarted, startup_pin="test", notifier=notifier)
+        monkeypatch.setattr(service, "broker_factory", delayed_connection)
 
-    if finish == "expire":
-        guard_wake = service._late_wake(
-            pending, opens, opens + timedelta(seconds=3),
-        )
-    service.take_card_syncs()
-    supervisor._dispatch(clock.now)
-    supervisor._dispatch(clock.now)
-    if finish == "opening":
-        [order] = sdk.writes
-        assert order["code"] == "US.ABC"
-    else:
-        assert sdk.writes == []
-    if finish in {"expire", "expire-during-setup", "revision", "restart"}:
-        assert binance_writes(broker) == []
-        if finish == "expire-during-setup":
-            assert clock.now == pending.deadline
-            [(entry, token)] = adopted
-            assert not adoption(entry, token)
-        else:
-            assert adopted == []
+    def after_ack(ack):
+        assert ack_toast(ack)["type"] == "info"
+        if finish == "expire":
+            clock.now += timedelta(minutes=10)
         if finish == "revision":
-            assert pending.authorization.consumed is True
-            with readonly_store(service.database) as db:
-                assert db.execute(
-                    "SELECT 1 FROM decisions WHERE item=?", (pending.item_id,),
-                ).fetchall() == []
-        if finish in {"expire", "expire-during-setup"}:
-            assert pending.authorization.consumed is True
-            if finish == "expire":
-                assert guard_wake == opens + timedelta(seconds=30)
-            with readonly_store(service.database) as db:
-                assert db.execute(
-                    "SELECT state, reason FROM decisions WHERE plan=? AND item=?",
-                    (pending.plan_id, pending.item_id),
-                ).fetchall() == [("skipped", "late_dispatch_deadline")]
-            monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
-            monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
-            receipt = next(item for item in paper_cli.read_cli_status(DAY)["results"]
-                           if item["code"] == "CC.BTCUSDT")
-            assert (receipt["state"], receipt["reason"]) == (
-                "skipped", "late_dispatch_deadline",
-            )
-            inspection = service.inspect_report(DAY)
-            [crypto] = [item for item in inspection["items"]
-                        if item["item_id"] == pending.item_id]
-            assert crypto["reason"] == "late_dispatch_deadline"
-            supervisor._flush_dispatch_updates()
-            assert http.patches[-1][0] == "om_1"
-            assert crypto["reason_text"] in json.dumps(
-                http.patches[-1][1], ensure_ascii=False,
-            )
+            clock.now += timedelta(seconds=1)
+            publish_fixture(tmp_path, prepare_exits(
+                service.config.data_root, clock.now, "v03", [],
+            ))
+
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request), after_ack)
+        assert handler.wait_idle()
+        assert sdk.writes == []
+        if finish == "withdraw":
+            withdraw = request_for(stock, inspection, "withdraw")
+            handler.handle(action_frame(withdraw), after_ack)
+            assert handler.wait_idle()
+            stock = next(item for item in service.inspect_report(DAY)["items"]
+                         if item["code"] == "US.ABC")
+            assert stock["state"] == "withdrawn"
+
+    if finish in {"expire", "expire-during-setup", "revision"}:
+        assert binance_writes(broker) == []
+        with readonly_store(service.database) as db:
+            assert not db.execute("SELECT 1 FROM attempts").fetchall()
         return
+
     assert [path for path, _ in binance_writes(broker)] == [
         "/fapi/v1/leverage", "/fapi/v1/order",
     ]
-    [(entry, token)] = adopted
-    assert not adoption(entry, token)
-    assert not entry.late_authorizations
+    if finish == "restart":
+        service = ApprovalService(
+            service.config,
+            service.signer,
+            broker_factory=service.broker_factory,
+            clock=service.clock,
+        )
+    duplicate = service.decide(**request)
+    assert duplicate["idempotent"] and duplicate["item"]["order_id"] == "62101"
+    assert service.decide(**(request_for(bitcoin, inspection, "deny")))["idempotent"]
+    clock.now = opens
+    service.dispatch_due_openings(DAY)
+    service.dispatch_due_openings(DAY)
+    assert [order["code"] for order in sdk.writes] == (
+        [] if finish == "withdraw" else ["US.ABC"]
+    )
+    assert [path for path, _ in binance_writes(broker)].count("/fapi/v1/order") == 1
 
 
 def binance_writes(http):
@@ -420,8 +288,8 @@ def positions_on_fill(http, positions):
 
 
 class FilledOpenD(PlanningOpenD):
-    def __init__(self, on_order=None):
-        super().__init__()
+    def __init__(self, on_order=None, **options):
+        super().__init__(**options)
         self.on_order = on_order
 
     def place_order(self, **params):
@@ -502,7 +370,7 @@ def test_unapproved_denied_and_expired_crypto_never_write_leverage_or_order(
         closes = datetime.fromisoformat(line["closes_at"])
         if case == "slack":
             reply_at = NOW + timedelta(seconds=2)
-            expires = reply_at + timedelta(seconds=120)
+            expires = reply_at + timedelta(minutes=10)
         else:
             reply_at = closes + timedelta(seconds=1)
             expires = reply_at
@@ -648,7 +516,7 @@ def test_crypto_leverage_preparation_rechecks_deadline_before_writing(
     reply_at = clock.at
 
     def delayed_risk(params):
-        clock.at = reply_at + timedelta(seconds=121)
+        clock.at = reply_at + timedelta(minutes=10, seconds=1)
         return position_risk(params)
 
     http.responses[risk_path] = delayed_risk
@@ -703,10 +571,9 @@ def test_crypto_order_admission_distinguishes_step_change_from_post_timeout(
         attempts = store.execute(
             "SELECT state, reason, reconciled FROM attempts"
         ).fetchall()
-    if failure != "order-timeout":
+    if failure not in {"order-timeout", "halt"}:
         reason = {
             "changed-step": "approved_size_unavailable",
-            "halt": "market_not_open",
             "hedge-mode": "execution_conditions_unverified",
         }[failure]
         assert (outcome["state"], outcome["reason"]) == ("skipped", reason)
@@ -867,13 +734,13 @@ def test_crypto_preparation_does_not_change_leverage_for_short_exit(tmp_path, se
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ("price", "approved_size_exceeds_entry_budget"),
-        ("funds", "approved_size_exceeds_available_funds"),
-        ("step", "reference_price_or_lot_unverified"),
-        ("halt", "market_not_open"),
+        ("price", None),
+        ("funds", None),
+        ("step", "approved_size_unavailable"),
+        ("halt", None),
     ],
 )
-def test_crypto_late_recheck_blocks_budget_funds_step_or_halt_before_writes(
+def test_crypto_approval_uses_frozen_size_and_keeps_quantity_step_check(
     tmp_path, monkeypatch, capsys, change, reason
 ):
     http = demo_execution_http()
@@ -882,6 +749,7 @@ def test_crypto_late_recheck_blocks_budget_funds_step_or_halt_before_writes(
     )
     [line] = plan["lines"]
     assert line["quantity"] == "0.0022"
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
     if change == "price":
         http.responses["GET", "/fapi/v1/ticker/price"] = {
             "symbol": "BTCUSDT",
@@ -899,13 +767,25 @@ def test_crypto_late_recheck_blocks_budget_funds_step_or_halt_before_writes(
         )
         http.responses["GET", "/fapi/v1/exchangeInfo"] = {"symbols": [row]}
     tab_record(tmp_path, "user", "确认全部", clock.at)
+    initial_calls = len(http.calls)
     assert tab_command("approve", plan["id"]) == 0
     outputs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     [outcome] = next(output["results"] for output in outputs if "results" in output)
-    assert (outcome["state"], outcome["reason"]) == ("skipped", reason)
-    assert binance_writes(http) == []
+    assert (outcome["state"], outcome["reason"]) == (
+        "skipped" if reason else "filled", reason,
+    )
+    order_calls = [
+        params for path, params in binance_writes(http) if path == "/fapi/v1/order"
+    ]
+    assert [order["quantity"] for order in order_calls] == (
+        [] if reason else ["0.0022"]
+    )
+    assert not any(path in {"/fapi/v1/premiumIndex", "/fapi/v1/ticker/price"}
+                   for _, path, *_ in http.calls[initial_calls:])
     with transaction(database) as store:
-        assert store.execute("SELECT 1 FROM attempts").fetchall() == []
+        assert [row[0] for row in store.execute("SELECT state FROM attempts")] == (
+            [] if reason else ["filled"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -913,6 +793,7 @@ def test_crypto_late_recheck_blocks_budget_funds_step_or_halt_before_writes(
     [
         "below-minimum",
         "mark-race",
+        "quote-unavailable",
         "valid",
         "order-timeout",
         "price-rise",
@@ -930,7 +811,14 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
     )
     known = {}
     retry_price = {"price-rise": "100000", "budget-drop": "88000"}.get(case, "90000")
-    retry_cost = {"price-rise": "120", "budget-drop": "105.60"}.get(case, "108")
+    retry_cost = {
+        "price-rise": "120",
+        "budget-drop": "105.60",
+        "below-minimum": "18",
+    }.get(
+        case,
+        "108",
+    )
 
     def order(params):
         token = params["newClientOrderId"]
@@ -948,13 +836,13 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
                 avgPrice="90000",
             )
         else:
-            assert Decimal(params["quantity"]) == Decimal("0.0012")
+            assert Decimal(params["quantity"]) == Decimal(remainder)
             assert token not in known
             known[token] = order_receipt(
                 orderId=62002,
                 clientOrderId=token,
-                origQty="0.0012",
-                executedQty="0.0012",
+                origQty=remainder,
+                executedQty=remainder,
                 cumQuote=retry_cost,
                 avgPrice=retry_price,
             )
@@ -1003,33 +891,18 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
         "symbol": params["symbol"],
         "markPrice": next(marks),
     }
+    if case == "quote-unavailable":
+        def unavailable(_params):
+            raise BrokerUnavailable("synthetic quote outage after approval plan")
+
+        for endpoint in ("/fapi/v1/premiumIndex", "/fapi/v1/ticker/price"):
+            http.responses["GET", endpoint] = unavailable
     first_retry_call = len(http.calls)
     assert tab_command("submit", plan["id"], "--retry-item", line["item"]) == 0
     [retry] = tab_results(capsys)
-    if case in {"price-rise", "budget-drop"}:
-        assert (retry["state"], retry["reason"]) == (
-            "skipped",
-            "approved_size_exceeds_entry_budget",
-        )
-        assert [path for path, _ in binance_writes(http)] == [
-            "/fapi/v1/leverage",
-            "/fapi/v1/order",
-        ]
-    elif case in {"below-minimum", "mark-race"}:
-        assert (retry["state"], retry["reason"]) == (
-            "skipped",
-            "approved_size_unavailable",
-        )
-        assert len(known) == 1
-        assert [path for path, _ in binance_writes(http)] == [
-            "/fapi/v1/leverage",
-            "/fapi/v1/order",
-        ]
-        assert sum(
-            path == "/fapi/v1/premiumIndex"
-            for _, path, *_ in http.calls[first_retry_call:]
-        ) == (2 if case == "below-minimum" else 3)
-    elif case == "order-timeout":
+    assert not any(path in {"/fapi/v1/premiumIndex", "/fapi/v1/ticker/price"}
+                   for _, path, *_ in http.calls[first_retry_call:])
+    if case == "order-timeout":
         assert (retry["state"], retry["reason"]) == ("unknown", "broker_timeout")
         with transaction(database) as store:
             [attempt] = store.execute(
@@ -1056,16 +929,11 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
         first, *rest = attempts
         assert tuple(first)[:3] == (1, original_token, "cancelled")
         assert Decimal(first["filled"]) == Decimal(partial)
-        if case in {"below-minimum", "mark-race", "price-rise", "budget-drop"}:
-            assert rest == []
-        else:
-            [second] = rest
-            assert (second["number"], second["state"]) == (2, "filled")
-            assert second["token"] in known and second["token"] != original_token
-            assert re.fullmatch(r"TV3[0-9a-f]{25}", second["token"])
-            assert Decimal(first["filled"]) + Decimal(second["filled"]) == Decimal(
-                "0.0022"
-            )
+        [second] = rest
+        assert (second["number"], second["state"]) == (2, "filled")
+        assert second["token"] in known and second["token"] != original_token
+        assert re.fullmatch(r"TV3[0-9a-f]{25}", second["token"])
+        assert Decimal(first["filled"]) + Decimal(second["filled"]) == Decimal("0.0022")
 
 
 @pytest.mark.parametrize("case", ["mixed", "weekend", "weekend-deadline"])
@@ -1155,7 +1023,6 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
         session() | {"date": projection["date"]},
         verify_reply=offline_reply,
         clock=lambda: clock.at,
-        recheck_late=lambda line, at: late_execution_terms(broker, line, at),
     )
     plan = service.plan(projection, facts, now=saturday)
     assert [line["code"] for line in plan["lines"]] == ["CC.BTCUSDT"]
@@ -1217,7 +1084,7 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
 @pytest.mark.parametrize(
     ("lead_seconds", "http_latency"),
     [(40, 3), (180, 3), (121, 7)],
-    ids=["imminent", "later", "slow-before-cap"],
+    ids=["imminent", "later", "slow-within-ten-minutes"],
 )
 def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
     tmp_path, monkeypatch, capsys, lead_seconds, http_latency
@@ -1262,21 +1129,12 @@ def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
         row["code"] == "US.ABC" and row["reason"] == "missed_open" for row in outcomes
     )
     assert writes["US.ABC"] == opens
-    if lead_seconds == 121:
-        assert writes == {"US.ABC": opens}
-        assert binance_writes(http) == []
-        assert any(
-            (row["code"], row["state"], row["reason"])
-            == ("CC.BTCUSDT", "skipped", "late_dispatch_deadline")
-            for row in outcomes
-        )
-        return
     crypto_at = writes["CC.BTCUSDT"]
     assert any(
         row["code"] == "CC.BTCUSDT" and row["state"] == "filled" for row in outcomes
     )
     if lead_seconds == 40:
-        assert opens < crypto_at < reply_at + timedelta(seconds=120)
+        assert opens < crypto_at < reply_at + timedelta(minutes=10)
     else:
         assert reply_at < crypto_at < opens
 
@@ -1354,7 +1212,6 @@ def open_scheduled_entry(home, root, database, clock, *, verify_reply=None):
         scope,
         clock=lambda: clock.at,
         verify_reply=verify_reply,
-        recheck_late=lambda line, at: late_execution_terms(broker, line, at),
     )
 
 
@@ -1669,9 +1526,9 @@ def test_cycle_starting_after_open_services_eligible_stock_and_late_crypto(
 def test_standalone_approve_reports_crypto_expiry_while_stock_opening_is_protected(
     tmp_path, monkeypatch, capsys
 ):
-    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=132)
-    reply_at = tab.opens - timedelta(seconds=125)
-    expires = reply_at + timedelta(seconds=120)
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=612)
+    reply_at = tab.opens - timedelta(seconds=605)
+    expires = reply_at + timedelta(minutes=10)
     tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", reply_at)
     tab.clock.at = tab.opens - timedelta(seconds=10)
     tab.http.calls.clear()
@@ -1765,8 +1622,8 @@ def test_standalone_approve_records_eth_withdrawal_during_btc_execution(
 def test_standalone_approve_reports_expiry_with_sqlite_writer_lock(
     tmp_path, monkeypatch, capsys
 ):
-    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=132)
-    reply_at = tab.opens - timedelta(seconds=125)
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=612)
+    reply_at = tab.opens - timedelta(seconds=605)
     expires = tab.opens - timedelta(seconds=5)
     tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", reply_at)
     tab.clock.at = tab.opens - timedelta(seconds=10)

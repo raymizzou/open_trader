@@ -1,11 +1,15 @@
 """Futu OpenD adapter for the configured simulation accounts only."""
 
 import importlib
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from threading import Event, Lock, Thread
+from time import monotonic
+from zoneinfo import ZoneInfo
 
-from .paper_evidence import decimal, instant, text
+from .paper_evidence import day, decimal, instant, text
 
 SIMULATE = "SIMULATE"
 STOCK_PRODUCTS = {"STOCK": ["stock", "etf"], "STOCK_AND_OPTION": ["stock", "etf"]}
@@ -52,6 +56,13 @@ FUTURE_OPEN_STATES = {
     "FUTURE_BREAK_OVER",
     "NIGHT_OPEN",
 }
+CONNECT_TIMEOUT = 20
+MARKET_ORDER_UNSUPPORTED = re.compile(
+    r"(?:不支持|不接受)(?:使用)?市价(?:委托|单)|市价(?:委托|单).{0,16}(?:不支持|不接受)"
+    r"|market orders?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported)"
+    r"|(?:does not support|doesn't support|unsupported)\s+market orders?",
+    re.IGNORECASE,
+)
 
 
 class BrokerUnavailable(RuntimeError):
@@ -68,6 +79,10 @@ class OrderPreflightRejected(BrokerUnavailable):
 
 class MissedOpening(RuntimeError):
     """The admission deadline expired before any broker write."""
+
+
+class FutuFallbackExpired(MissedOpening):
+    """Futu rejected the market order and the limit order has expired."""
 
 
 def integer(value):
@@ -110,6 +125,7 @@ class FutuPaperBroker:
         self.clock = clock
         self.contexts = {}
         self.quote = None
+        self.connect_timed_out = False
 
     def receipt_reader(self):
         """Use separate SDK contexts and expose no placement interface."""
@@ -144,24 +160,61 @@ class FutuPaperBroker:
     @staticmethod
     def checked(call, **parameters):
         status, result = call(**parameters)
+        return FutuPaperBroker.records(status, result)
+
+    @staticmethod
+    def records(status, result):
         if status != 0:
             # OpenD error text can contain broker account details.
             raise BrokerUnavailable("OpenD request failed")
         return result if isinstance(result, list) else result.to_dict(orient="records")
 
+    def open_context(self, constructor, **parameters):
+        if self.connect_timed_out:
+            raise BrokerUnavailable("OpenD connection timed out")
+        create = getattr(self.open_sdk(), constructor)
+        connect_by = monotonic() + CONNECT_TIMEOUT
+        done, lock = Event(), Lock()
+        result = []
+        abandoned = False
+
+        def connect():
+            try:
+                outcome = create(**parameters, **self.address), None
+            except BaseException as error:
+                outcome = None, error
+            with lock:
+                if not abandoned:
+                    result.append(outcome)
+                    done.set()
+                    return
+            if outcome[0] is not None:
+                outcome[0].close()
+
+        Thread(target=connect, daemon=True).start()
+        done.wait(max(0, connect_by - monotonic()))
+        with lock:
+            if not result:
+                abandoned = True
+                self.connect_timed_out = True
+                raise BrokerUnavailable("OpenD connection timed out")
+            context, error = result[0]
+        if error is not None:
+            raise error
+        return context
+
     def context(self, account):
         category, market = account["category"], account["trade_market"]
         key = (category, market)
         if key not in self.contexts:
-            sdk = self.open_sdk()
             if category == "securities" and market in {*SECURITIES_MARKETS, "N/A"}:
-                context = sdk.OpenSecTradeContext(
-                    filter_trdmarket=market, **self.address
+                context = self.open_context(
+                    "OpenSecTradeContext", filter_trdmarket=market
                 )
             elif category == "futures" and market in FUTURES_MARKETS:
-                context = sdk.OpenFutureTradeContext(**self.address)
+                context = self.open_context("OpenFutureTradeContext")
             elif category == "crypto" and market == "CRYPTO":
-                context = sdk.OpenCryptoTradeContext(**self.address)
+                context = self.open_context("OpenCryptoTradeContext")
             else:
                 raise BrokerUnavailable("unsupported simulation account category")
             self.contexts[key] = context
@@ -169,7 +222,7 @@ class FutuPaperBroker:
 
     def planning_quote(self, method, **parameters):
         if self.quote is None:
-            self.quote = self.open_sdk().OpenQuoteContext(**self.address)
+            self.quote = self.open_context("OpenQuoteContext")
         return self.checked(getattr(self.quote, method), **parameters)
 
     @staticmethod
@@ -619,28 +672,53 @@ class FutuPaperBroker:
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
         ctx, account, _ = self.route(line)
-        now = self.clock() if self.clock is not None else datetime.now(UTC)
-        if deadline is not None and now >= deadline:
-            raise MissedOpening
-        if on_submit is not None:
-            on_submit(now)
-        rows = self.checked(
-            ctx.place_order,
-            **self.parameters(account),
-            price=0.0,
-            qty=float(quantity),
-            code=line["code"],
-            trd_side=(
-                "BUY"
-                if line["direction"] == "long" and line.get("action") != "exit-long"
-                else "SELL"
-            ),
-            order_type="MARKET",
-            remark=token,
-            time_in_force="DAY",
-            fill_outside_rth=False,
-            session="RTH",
-        )
+        buying = line["direction"] == "long" and line.get("action") != "exit-long"
+        order = self.parameters(account) | {
+            "price": 0.0, "qty": float(quantity), "code": line["code"],
+            "trd_side": "BUY" if buying else "SELL", "order_type": "MARKET",
+            "remark": token, "time_in_force": "DAY", "fill_outside_rth": False,
+            "session": "RTH",
+        }
+
+        def dispatch_time():
+            now = self.clock() if self.clock is not None else datetime.now(UTC)
+            if deadline is not None and now >= deadline:
+                raise MissedOpening
+            return now
+
+        def place(parameters):
+            now = dispatch_time()
+            if on_submit is not None:
+                on_submit(now)
+            return ctx.place_order(**parameters)
+
+        status, result = place(order)
+        if (
+            status != 0 and isinstance(result, str)
+            and MARKET_ORDER_UNSUPPORTED.search(result)
+        ):
+            # This response proves that no market order exists.
+            try:
+                dispatch_time()
+                (quote,) = self.planning_quote(
+                    "get_market_snapshot", code_list=[line["code"]],
+                )
+                price = decimal(quote.get("ask_price" if buying else "bid_price"))
+                if quote.get("code") != line["code"] or price is None or price <= 0:
+                    raise ValueError("unverified opposite quote")
+            except MissedOpening:
+                raise FutuFallbackExpired from None
+            except (BrokerUnavailable, OSError, ValueError):
+                raise OrderPreflightRejected(
+                    reason="execution_conditions_unverified",
+                ) from None
+            try:
+                status, result = place(
+                    order | {"order_type": "NORMAL", "price": float(price)},
+                )
+            except MissedOpening:
+                raise FutuFallbackExpired from None
+        rows = self.records(status, result)
         if len(rows) != 1:
             return None
         (row,) = rows
@@ -673,11 +751,16 @@ class FutuPaperBroker:
         ctx, account, _ = self.route(line)
         params = {**self.parameters(account), "code": line["code"]}
         current = self.checked(ctx.order_list_query, **params, refresh_cache=True)
+        start = day(line["session_date"])
+        closes = instant(line["closes_at"])
+        zone = ZoneInfo(line["timezone"]) if line.get("timezone") else closes.tzinfo
+        if submitted := instant(line.get("submitted_at")):
+            start = min(start, submitted.astimezone(zone).date())
         history = self.checked(
             ctx.history_order_list_query,
             **params,
-            start=line["session_date"],
-            end=instant(line["closes_at"]).date().isoformat(),
+            start=start.isoformat(),
+            end=closes.astimezone(zone).date().isoformat(),
         )
         matches = []
         for row in current + history:
@@ -709,7 +792,7 @@ class FutuPaperBroker:
             or row.get("remark") != token
             or row.get("code") != line["code"]
             or row.get("trd_side") not in sides
-            or row.get("order_type") != "MARKET"
+            or row.get("order_type") not in {"MARKET", "NORMAL"}
             or integer(row.get("qty")) != quantity
         ):
             return None
