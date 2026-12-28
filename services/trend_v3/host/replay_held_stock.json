@@ -1,0 +1,3843 @@
+{
+ "source": "Public board text cropped from the 12-24 repository fixture and the 12-25 export before 08:05. Original stock currency fields are untouched.",
+ "synthetic": "Held detail readings, placeholder frames, simulation account, orders, positions and prices are synthetic.",
+ "days": [
+  {
+   "day": "2026-12-24",
+   "submissions": [
+    {
+     "observed_at": "2026-12-23T16:02:38.405000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png": {
+       "id": "53c392b8d9dbcffa83e2d8be",
+       "suffix": ".png",
+       "observed_at": "2026-12-23T16:02:37.151+08:00"
+      },
+      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png": {
+       "id": "3384d775b946768884c7d490",
+       "suffix": ".png",
+       "observed_at": "2026-12-23T16:02:37.574+08:00"
+      },
+      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png": {
+       "id": "16671aa92d4e3eccda3eb953",
+       "suffix": ".png",
+       "observed_at": "2026-12-23T16:02:38.405+08:00"
+      },
+      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png": {
+       "id": "d2d469612365763a04bc5ff1",
+       "suffix": ".png",
+       "observed_at": "2026-12-23T16:02:37.989+08:00"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-23T16:02:38.405+08:00",
+      "page_timestamp": "12/23 16:00",
+      "page_time_iso": "2026-12-23T16:00:00+08:00",
+      "page_indicator": "green",
+      "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png",
+      "head_evidence": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#金融资产(23)",
+      "header_count": 23,
+      "tail_seen": true,
+      "tail_evidence": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#BTC后为全国房产(8)",
+      "rows": [
+       {
+        "name": "美元",
+        "market": null,
+        "strength": 100,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#美元"
+       },
+       {
+        "name": "在岸人民币",
+        "market": null,
+        "strength": 97,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#在岸人民币"
+       },
+       {
+        "name": "中国国债期货",
+        "market": "CFFEX",
+        "strength": 90,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#中国国债期货"
+       },
+       {
+        "name": "未上市公司",
+        "market": null,
+        "strength": 87,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-07",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#未上市公司"
+       },
+       {
+        "name": "金融期货",
+        "market": null,
+        "strength": 83,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#金融期货"
+       },
+       {
+        "name": "美股",
+        "market": "US",
+        "strength": 80,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#美股"
+       },
+       {
+        "name": "老登资产代表",
+        "market": null,
+        "strength": 77,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#老登资产代表"
+       },
+       {
+        "name": "现金",
+        "market": null,
+        "strength": 73,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#现金"
+       },
+       {
+        "name": "美国ETF",
+        "market": "US",
+        "strength": 70,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#美国ETF"
+       },
+       {
+        "name": "原油",
+        "market": null,
+        "strength": 67,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#原油"
+       },
+       {
+        "name": "全球股指",
+        "market": null,
+        "strength": 63,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#全球股指"
+       },
+       {
+        "name": "美国国债",
+        "market": "US",
+        "strength": 60,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#美国国债"
+       },
+       {
+        "name": "韩国KOSPI200",
+        "market": "KR",
+        "strength": 57,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#韩国KOSPI200"
+       },
+       {
+        "name": "A股",
+        "market": "CN",
+        "strength": 50,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#A股"
+       },
+       {
+        "name": "ETF基金",
+        "market": "CN",
+        "strength": 47,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#ETF基金"
+       },
+       {
+        "name": "股指期权",
+        "market": null,
+        "strength": 43,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#股指期权"
+       },
+       {
+        "name": "REITs",
+        "market": null,
+        "strength": 37,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#REITs"
+       },
+       {
+        "name": "商品期货",
+        "market": null,
+        "strength": 33,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#商品期货"
+       },
+       {
+        "name": "港股",
+        "market": "HK",
+        "strength": 30,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#港股"
+       },
+       {
+        "name": "可转债",
+        "market": "CN",
+        "strength": 27,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#可转债"
+       },
+       {
+        "name": "香港ETF",
+        "market": "HK",
+        "strength": 20,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#香港ETF"
+       },
+       {
+        "name": "黄金",
+        "market": "SHFE",
+        "strength": 17,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#黄金"
+       },
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 7,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-22",
+        "indicator": null,
+        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#BTC"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-24T13:02:23.426000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png": {
+       "id": "e4fa0d25161461b17c439dd9",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:01:46.068+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png": {
+       "id": "45e2eeae073e73d99de9cf8c",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:02:17.577+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png": {
+       "id": "263c949be1124924b0eb321b",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:02:23.426+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png": {
+       "id": "8125cb89ed9128312d1a3f1d",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:02:18.249+08:00"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-24T13:02:23.426+08:00",
+      "page_timestamp": "12/24 09:30",
+      "page_time_iso": "2026-12-24T09:30:00+08:00",
+      "page_indicator": "green",
+      "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png",
+      "header_count": 23,
+      "rows": [
+       {
+        "name": "美元",
+        "strength": 100,
+        "temperature": "热",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [
+         "温转热"
+        ],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-1"
+       },
+       {
+        "name": "在岸人民币",
+        "strength": 97,
+        "temperature": "温",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-2"
+       },
+       {
+        "name": "中国国债期货",
+        "strength": 90,
+        "temperature": "温",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": "CFFEX",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-3"
+       },
+       {
+        "name": "美股",
+        "strength": 87,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": "US",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-4"
+       },
+       {
+        "name": "老登资产代表",
+        "strength": 83,
+        "temperature": "温",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-5"
+       },
+       {
+        "name": "未上市公司",
+        "strength": 80,
+        "temperature": "温",
+        "row_date": "2026-12-07",
+        "indicator": null,
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-6"
+       },
+       {
+        "name": "美国ETF",
+        "strength": 77,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": "US",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-7"
+       },
+       {
+        "name": "现金",
+        "strength": 73,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-8"
+       },
+       {
+        "name": "金融期货",
+        "strength": 70,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-9"
+       },
+       {
+        "name": "原油",
+        "strength": 67,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "INE",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-10"
+       },
+       {
+        "name": "韩国KOSPI200",
+        "strength": 63,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "KR",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-11"
+       },
+       {
+        "name": "美国国债",
+        "strength": 60,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": "US",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-12"
+       },
+       {
+        "name": "全球股指",
+        "strength": 53,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-13"
+       },
+       {
+        "name": "港股",
+        "strength": 50,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "HK",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-14"
+       },
+       {
+        "name": "股指期权",
+        "strength": 47,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-15"
+       },
+       {
+        "name": "A股",
+        "strength": 43,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [],
+        "market": "CN",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-16"
+       },
+       {
+        "name": "ETF基金",
+        "strength": 40,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "CN",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-17"
+       },
+       {
+        "name": "商品期货",
+        "strength": 33,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-18"
+       },
+       {
+        "name": "REITs",
+        "strength": 30,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": null,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-19"
+       },
+       {
+        "name": "香港ETF",
+        "strength": 27,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "HK",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-20"
+       },
+       {
+        "name": "可转债",
+        "strength": 20,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "CN",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-21"
+       },
+       {
+        "name": "黄金",
+        "strength": 17,
+        "temperature": "凉",
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "signals": [],
+        "market": "SHFE",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-22"
+       },
+       {
+        "name": "BTC",
+        "strength": 7,
+        "temperature": "平",
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "signals": [
+         "龙头已死"
+        ],
+        "market": "CRYPTO",
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-23"
+       }
+      ],
+      "tail_seen": true,
+      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#BTC-before-next-group"
+     }
+    },
+    {
+     "observed_at": "2026-12-24T13:06:02.230000+08:00",
+     "kind": "member_observations",
+     "group": "老登资产代表",
+     "options": [],
+     "frames": {
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png": {
+       "id": "f0fc282251c9436a236ffef8",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:20.099+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png": {
+       "id": "9b59be01cb07f6d70e35664d",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:43.841+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png": {
+       "id": "f5e46f9a2fab8761cce3832e",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:55.666+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png": {
+       "id": "c280a84d996dbe12e7861a06",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:12.456+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png": {
+       "id": "ba2e411c16aa96b82c341839",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:55.014+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png": {
+       "id": "73e0efbe9a19b6d1d672f16a",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:49.622+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png": {
+       "id": "01be007eb8f16142bbfd2b82",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:25.811+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png": {
+       "id": "aabd8766c11d731bc81380be",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:08.544+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png": {
+       "id": "67fece8adb9e693ff31c1874",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:15.229+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png": {
+       "id": "a386581491be2e64d839281b",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:03.844+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-430af35a4b4c4002a149fb0d77e3bf64.png": {
+       "id": "1ea089610c4718c3f64dd74f",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:23.229+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png": {
+       "id": "81bd9c9a7d821de86652255d",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:32.081+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-62232699736a4c279ef6751f8f74da5a.png": {
+       "id": "8dd4baa55e4e474e9d64f3e0",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:50.727+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-719e79b6fbce4c269869ad133f5eba29.png": {
+       "id": "0f9734140b58511aa774ad32",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:13.642+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png": {
+       "id": "53d71655dbb9ba5a9000ebc6",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:27.136+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png": {
+       "id": "c81efacc408ca99e4907b9d6",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:30.928+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png": {
+       "id": "14dd91817485fb0052f6d500",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:37.394+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png": {
+       "id": "74f4cf910a6d3b78783427ed",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:26.476+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png": {
+       "id": "a053e9ef914ed4636c8b50e0",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:06:01.597+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png": {
+       "id": "0e17a7ee455d6aa5f982dbc7",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:06:02.230+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png": {
+       "id": "ebc04123b8c6f7da5e4fd023",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:16.229+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png": {
+       "id": "96fe18916011bd002d0e805d",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:53.370+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png": {
+       "id": "af6a807be870a1a251691efb",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:32.674+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png": {
+       "id": "fa3c92dbc0ca459ca93414f0",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:38.053+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png": {
+       "id": "02ac94905a7c6863cdde8ecb",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:50.274+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png": {
+       "id": "4925497ffaf333d5a43b3106",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:14.553+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png": {
+       "id": "b5cfe6aed7340c43d2d143f0",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:44.509+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b73e46744d0b43aa80ca5a8aaa0eecde.png": {
+       "id": "230721d90f74487204e3d028",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:26.169+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c029268973fe44baafd93d8223bd7604.png": {
+       "id": "5aace39f442efe4f90cf672a",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:55.613+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png": {
+       "id": "4afd9194a8d7e16234d027fc",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:09.200+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-db2edc3443fc4873936de243e9ffcd7d.png": {
+       "id": "c1be99c9d75e039a6084644b",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:37.700+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png": {
+       "id": "829af64d12ca7855ed169ec2",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:04:40.303+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png": {
+       "id": "8ce19854393cffc397ca01fd",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:20.765+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png": {
+       "id": "31ce6f0e36bd8ddedf0eb7e2",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:05:03.181+08:00"
+      },
+      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png": {
+       "id": "dec1b8b899ef98272477e93e",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T13:03:43.882+08:00"
+      }
+     },
+     "payload": {
+      "page": "class_components",
+      "group": "老登资产代表",
+      "page_timestamp": "12/24 07:30",
+      "page_time_iso": "2026-12-24T07:30:00+08:00",
+      "observed_at": "2026-12-24T13:06:02.230+08:00",
+      "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#section-head",
+      "member_count": 150,
+      "tail_seen": true,
+      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#A-share-tail-and-HK-head + capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#HK-tail",
+      "section_groups": [
+       {
+        "name": "A股",
+        "count": 136
+       },
+       {
+        "name": "港股",
+        "count": 14
+       }
+      ],
+      "subpool_directory": false,
+      "members": [
+       {
+        "instrument_id": "002032.SZ",
+        "code": "002032.SZ",
+        "name": "苏泊尔",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 100,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#002032.SZ"
+       },
+       {
+        "instrument_id": "600323.SH",
+        "code": "600323.SH",
+        "name": "瀚蓝环境",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 99,
+        "signals": [
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#600323.SH"
+       },
+       {
+        "instrument_id": "601298.SH",
+        "code": "601298.SH",
+        "name": "青岛港",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 99,
+        "signals": [
+         "温转热",
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#601298.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-430af35a4b4c4002a149fb0d77e3bf64.png#data-date"
+       },
+       {
+        "instrument_id": "600519.SH",
+        "code": "600519.SH",
+        "name": "贵州茅台",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 97,
+        "signals": [
+         "成交主力",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#600519.SH"
+       },
+       {
+        "instrument_id": "603766.SH",
+        "code": "603766.SH",
+        "name": "隆鑫通用",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 97,
+        "signals": [
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603766.SH"
+       },
+       {
+        "instrument_id": "603658.SH",
+        "code": "603658.SH",
+        "name": "安图生物",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 96,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603658.SH"
+       },
+       {
+        "instrument_id": "300628.SZ",
+        "code": "300628.SZ",
+        "name": "亿联网络",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 95,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#300628.SZ"
+       },
+       {
+        "instrument_id": "000598.SZ",
+        "code": "000598.SZ",
+        "name": "兴蓉环境",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 94,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#000598.SZ"
+       },
+       {
+        "instrument_id": "603233.SH",
+        "code": "603233.SH",
+        "name": "大参林",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 93,
+        "signals": [
+         "成交主力",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603233.SH"
+       },
+       {
+        "instrument_id": "601928.SH",
+        "code": "601928.SH",
+        "name": "凤凰传媒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 93,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#601928.SH"
+       },
+       {
+        "instrument_id": "601156.SH",
+        "code": "601156.SH",
+        "name": "东航物流",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 92,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#601156.SH"
+       },
+       {
+        "instrument_id": "600704.SH",
+        "code": "600704.SH",
+        "name": "物产中大",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 91,
+        "signals": [
+         "温转热"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#600704.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-719e79b6fbce4c269869ad133f5eba29.png#data-date"
+       },
+       {
+        "instrument_id": "000538.SZ",
+        "code": "000538.SZ",
+        "name": "云南白药",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 91,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#000538.SZ"
+       },
+       {
+        "instrument_id": "300979.SZ",
+        "code": "300979.SZ",
+        "name": "华利集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 90,
+        "signals": [
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#300979.SZ"
+       },
+       {
+        "instrument_id": "000568.SZ",
+        "code": "000568.SZ",
+        "name": "泸州老窖",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 89,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#000568.SZ"
+       },
+       {
+        "instrument_id": "600887.SH",
+        "code": "600887.SH",
+        "name": "伊利股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 89,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600887.SH"
+       },
+       {
+        "instrument_id": "600060.SH",
+        "code": "600060.SH",
+        "name": "海信视像",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 88,
+        "signals": [
+         "温转热",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600060.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c029268973fe44baafd93d8223bd7604.png#data-date"
+       },
+       {
+        "instrument_id": "600642.SH",
+        "code": "600642.SH",
+        "name": "申能股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 87,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600642.SH"
+       },
+       {
+        "instrument_id": "601018.SH",
+        "code": "601018.SH",
+        "name": "宁波港",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 87,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#601018.SH"
+       },
+       {
+        "instrument_id": "000683.SZ",
+        "code": "000683.SZ",
+        "name": "博源化工",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 86,
+        "signals": [
+         "温转热",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#000683.SZ",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b73e46744d0b43aa80ca5a8aaa0eecde.png#data-date"
+       },
+       {
+        "instrument_id": "600000.SH",
+        "code": "600000.SH",
+        "name": "浦发银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 85,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600000.SH"
+       },
+       {
+        "instrument_id": "601816.SH",
+        "code": "601816.SH",
+        "name": "京沪高铁",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 85,
+        "signals": [
+         "温转热",
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#601816.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-db2edc3443fc4873936de243e9ffcd7d.png#data-date"
+       },
+       {
+        "instrument_id": "600901.SH",
+        "code": "600901.SH",
+        "name": "江苏金租",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 84,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600901.SH"
+       },
+       {
+        "instrument_id": "600600.SH",
+        "code": "600600.SH",
+        "name": "青岛啤酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 83,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600600.SH"
+       },
+       {
+        "instrument_id": "603195.SH",
+        "code": "603195.SH",
+        "name": "公牛集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 83,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#603195.SH"
+       },
+       {
+        "instrument_id": "600809.SH",
+        "code": "600809.SH",
+        "name": "山西汾酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 82,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#600809.SH"
+       },
+       {
+        "instrument_id": "000333.SZ",
+        "code": "000333.SZ",
+        "name": "美的集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 81,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#000333.SZ"
+       },
+       {
+        "instrument_id": "601216.SH",
+        "code": "601216.SH",
+        "name": "君正集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 81,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#601216.SH"
+       },
+       {
+        "instrument_id": "601098.SH",
+        "code": "601098.SH",
+        "name": "中南传媒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": "2026-12-23",
+        "temperature": "热",
+        "strength": 80,
+        "signals": [
+         "温转热",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#601098.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-62232699736a4c279ef6751f8f74da5a.png#data-date"
+       },
+       {
+        "instrument_id": "600018.SH",
+        "code": "600018.SH",
+        "name": "上港集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 79,
+        "signals": [
+         "温转热",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600018.SH"
+       },
+       {
+        "instrument_id": "002415.SZ",
+        "code": "002415.SZ",
+        "name": "海康威视",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 79,
+        "signals": [
+         "温转热",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#002415.SZ"
+       },
+       {
+        "instrument_id": "600968.SH",
+        "code": "600968.SH",
+        "name": "海油发展",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 78,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600968.SH"
+       },
+       {
+        "instrument_id": "601825.SH",
+        "code": "601825.SH",
+        "name": "沪农商行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 77,
+        "signals": [
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#601825.SH"
+       },
+       {
+        "instrument_id": "600066.SH",
+        "code": "600066.SH",
+        "name": "宇通客车",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 77,
+        "signals": [
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600066.SH"
+       },
+       {
+        "instrument_id": "601225.SH",
+        "code": "601225.SH",
+        "name": "陕西煤业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 76,
+        "signals": [
+         "温转热",
+         "成交主力",
+         "趋势龙头",
+         "市值龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#601225.SH"
+       },
+       {
+        "instrument_id": "601919.SH",
+        "code": "601919.SH",
+        "name": "中远海控",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 75,
+        "signals": [
+         "温转热",
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#601919.SH"
+       },
+       {
+        "instrument_id": "002304.SZ",
+        "code": "002304.SZ",
+        "name": "洋河股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 75,
+        "signals": [
+         "活跃",
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#002304.SZ"
+       },
+       {
+        "instrument_id": "600415.SH",
+        "code": "600415.SH",
+        "name": "小商品城",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 74,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#600415.SH"
+       },
+       {
+        "instrument_id": "603198.SH",
+        "code": "603198.SH",
+        "name": "迎驾贡酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 73,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#603198.SH"
+       },
+       {
+        "instrument_id": "000423.SZ",
+        "code": "000423.SZ",
+        "name": "东阿阿胶",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 73,
+        "signals": [
+         "成交主力",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#000423.SZ"
+       },
+       {
+        "instrument_id": "601577.SH",
+        "code": "601577.SH",
+        "name": "长沙银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 72,
+        "signals": [
+         "温转热",
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#601577.SH"
+       },
+       {
+        "instrument_id": "600926.SH",
+        "code": "600926.SH",
+        "name": "杭州银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "热",
+        "strength": 71,
+        "signals": [
+         "温转热",
+         "趋势龙头",
+         "历史新高"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#600926.SH"
+       },
+       {
+        "instrument_id": "601000.SH",
+        "code": "601000.SH",
+        "name": "唐山港",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 71,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#601000.SH"
+       },
+       {
+        "instrument_id": "600036.SH",
+        "code": "600036.SH",
+        "name": "招商银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 70,
+        "signals": [
+         "成交主力"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#600036.SH"
+       },
+       {
+        "instrument_id": "601838.SH",
+        "code": "601838.SH",
+        "name": "成都银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 69,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#601838.SH"
+       },
+       {
+        "instrument_id": "600803.SH",
+        "code": "600803.SH",
+        "name": "新奥股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 69,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600803.SH"
+       },
+       {
+        "instrument_id": "600177.SH",
+        "code": "600177.SH",
+        "name": "雅戈尔",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 68,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600177.SH"
+       },
+       {
+        "instrument_id": "601328.SH",
+        "code": "601328.SH",
+        "name": "交通银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 67,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#601328.SH"
+       },
+       {
+        "instrument_id": "600690.SH",
+        "code": "600690.SH",
+        "name": "海尔智家",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 67,
+        "signals": [
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600690.SH"
+       },
+       {
+        "instrument_id": "002027.SZ",
+        "code": "002027.SZ",
+        "name": "分众传媒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 66,
+        "signals": [
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#002027.SZ"
+       },
+       {
+        "instrument_id": "600132.SH",
+        "code": "600132.SH",
+        "name": "重庆啤酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 65,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#600132.SH"
+       },
+       {
+        "instrument_id": "000999.SZ",
+        "code": "000999.SZ",
+        "name": "华润三九",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 65,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#000999.SZ"
+       },
+       {
+        "instrument_id": "001872.SZ",
+        "code": "001872.SZ",
+        "name": "招商港口",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 63,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#001872.SZ"
+       },
+       {
+        "instrument_id": "600660.SH",
+        "code": "600660.SH",
+        "name": "福耀玻璃",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 63,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#600660.SH"
+       },
+       {
+        "instrument_id": "300832.SZ",
+        "code": "300832.SZ",
+        "name": "新产业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 62,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#300832.SZ"
+       },
+       {
+        "instrument_id": "601998.SH",
+        "code": "601998.SH",
+        "name": "中信银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 61,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601998.SH"
+       },
+       {
+        "instrument_id": "600566.SH",
+        "code": "600566.SH",
+        "name": "济川药业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 61,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#600566.SH"
+       },
+       {
+        "instrument_id": "603816.SH",
+        "code": "603816.SH",
+        "name": "顾家家居",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 60,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#603816.SH"
+       },
+       {
+        "instrument_id": "601668.SH",
+        "code": "601668.SH",
+        "name": "中国建筑",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 59,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601668.SH"
+       },
+       {
+        "instrument_id": "601658.SH",
+        "code": "601658.SH",
+        "name": "邮储银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 59,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601658.SH"
+       },
+       {
+        "instrument_id": "000729.SZ",
+        "code": "000729.SZ",
+        "name": "燕京啤酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 57,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#000729.SZ"
+       },
+       {
+        "instrument_id": "601598.SH",
+        "code": "601598.SH",
+        "name": "中国外运",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 57,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601598.SH"
+       },
+       {
+        "instrument_id": "601088.SH",
+        "code": "601088.SH",
+        "name": "中国神华",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 56,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601088.SH"
+       },
+       {
+        "instrument_id": "601166.SH",
+        "code": "601166.SH",
+        "name": "兴业银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 55,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601166.SH"
+       },
+       {
+        "instrument_id": "603529.SH",
+        "code": "603529.SH",
+        "name": "爱玛科技",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 55,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#603529.SH"
+       },
+       {
+        "instrument_id": "601009.SH",
+        "code": "601009.SH",
+        "name": "南京银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 54,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601009.SH"
+       },
+       {
+        "instrument_id": "601766.SH",
+        "code": "601766.SH",
+        "name": "中国中车",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 53,
+        "signals": [
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601766.SH"
+       },
+       {
+        "instrument_id": "600377.SH",
+        "code": "600377.SH",
+        "name": "宁沪高速",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 53,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#600377.SH"
+       },
+       {
+        "instrument_id": "603899.SH",
+        "code": "603899.SH",
+        "name": "晨光股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 52,
+        "signals": [
+         "趋势龙头",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#603899.SH"
+       },
+       {
+        "instrument_id": "601169.SH",
+        "code": "601169.SH",
+        "name": "北京银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 51,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601169.SH"
+       },
+       {
+        "instrument_id": "600015.SH",
+        "code": "600015.SH",
+        "name": "华夏银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 51,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#600015.SH"
+       },
+       {
+        "instrument_id": "002966.SZ",
+        "code": "002966.SZ",
+        "name": "苏州银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 50,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#002966.SZ"
+       },
+       {
+        "instrument_id": "600295.SH",
+        "code": "600295.SH",
+        "name": "鄂尔多斯",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 49,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600295.SH"
+       },
+       {
+        "instrument_id": "600919.SH",
+        "code": "600919.SH",
+        "name": "江苏银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 47,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600919.SH"
+       },
+       {
+        "instrument_id": "002142.SZ",
+        "code": "002142.SZ",
+        "name": "宁波银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 47,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#002142.SZ"
+       },
+       {
+        "instrument_id": "688009.SH",
+        "code": "688009.SH",
+        "name": "中国通号",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 46,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#688009.SH"
+       },
+       {
+        "instrument_id": "601857.SH",
+        "code": "601857.SH",
+        "name": "中国石油",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 45,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#601857.SH"
+       },
+       {
+        "instrument_id": "600398.SH",
+        "code": "600398.SH",
+        "name": "海澜之家",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 45,
+        "signals": [
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600398.SH"
+       },
+       {
+        "instrument_id": "600028.SH",
+        "code": "600028.SH",
+        "name": "中国石化",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 44,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#600028.SH"
+       },
+       {
+        "instrument_id": "000513.SZ",
+        "code": "000513.SZ",
+        "name": "丽珠集团",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 43,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000513.SZ"
+       },
+       {
+        "instrument_id": "000921.SZ",
+        "code": "000921.SZ",
+        "name": "海信家电",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 43,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000921.SZ"
+       },
+       {
+        "instrument_id": "002223.SZ",
+        "code": "002223.SZ",
+        "name": "鱼跃医疗",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 42,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#002223.SZ"
+       },
+       {
+        "instrument_id": "000858.SZ",
+        "code": "000858.SZ",
+        "name": "五粮液",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 41,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000858.SZ"
+       },
+       {
+        "instrument_id": "600989.SH",
+        "code": "600989.SH",
+        "name": "宝丰能源",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 41,
+        "signals": [
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#600989.SH"
+       },
+       {
+        "instrument_id": "601728.SH",
+        "code": "601728.SH",
+        "name": "中国电信",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 40,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#601728.SH"
+       },
+       {
+        "instrument_id": "000001.SZ",
+        "code": "000001.SZ",
+        "name": "平安银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 39,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#000001.SZ"
+       },
+       {
+        "instrument_id": "601818.SH",
+        "code": "601818.SH",
+        "name": "光大银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 39,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#601818.SH"
+       },
+       {
+        "instrument_id": "600941.SH",
+        "code": "600941.SH",
+        "name": "中国移动",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 38,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#600941.SH"
+       },
+       {
+        "instrument_id": "001965.SZ",
+        "code": "001965.SZ",
+        "name": "招商公路",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 37,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#001965.SZ"
+       },
+       {
+        "instrument_id": "002236.SZ",
+        "code": "002236.SZ",
+        "name": "大华股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 36,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#002236.SZ"
+       },
+       {
+        "instrument_id": "603345.SH",
+        "code": "603345.SH",
+        "name": "安井食品",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 35,
+        "signals": [
+         "右侧结束"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#603345.SH"
+       },
+       {
+        "instrument_id": "600900.SH",
+        "code": "600900.SH",
+        "name": "长江电力",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 34,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#600900.SH"
+       },
+       {
+        "instrument_id": "002128.SZ",
+        "code": "002128.SZ",
+        "name": "电投能源",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 33,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#002128.SZ"
+       },
+       {
+        "instrument_id": "605499.SH",
+        "code": "605499.SH",
+        "name": "东鹏饮料",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 33,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#605499.SH"
+       },
+       {
+        "instrument_id": "600863.SH",
+        "code": "600863.SH",
+        "name": "华能蒙电",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 32,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600863.SH"
+       },
+       {
+        "instrument_id": "601318.SH",
+        "code": "601318.SH",
+        "name": "中国平安",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 31,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#601318.SH"
+       },
+       {
+        "instrument_id": "600585.SH",
+        "code": "600585.SH",
+        "name": "海螺水泥",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 31,
+        "signals": [
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600585.SH"
+       },
+       {
+        "instrument_id": "000596.SZ",
+        "code": "000596.SZ",
+        "name": "古井贡酒",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 30,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#000596.SZ"
+       },
+       {
+        "instrument_id": "001286.SZ",
+        "code": "001286.SZ",
+        "name": "陕西能源",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 29,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#001286.SZ"
+       },
+       {
+        "instrument_id": "600483.SH",
+        "code": "600483.SH",
+        "name": "福能股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 29,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600483.SH"
+       },
+       {
+        "instrument_id": "601717.SH",
+        "code": "601717.SH",
+        "name": "中创智领",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 28,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601717.SH"
+       },
+       {
+        "instrument_id": "601398.SH",
+        "code": "601398.SH",
+        "name": "工商银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 27,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601398.SH"
+       },
+       {
+        "instrument_id": "601128.SH",
+        "code": "601128.SH",
+        "name": "常熟银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 26,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601128.SH"
+       },
+       {
+        "instrument_id": "601288.SH",
+        "code": "601288.SH",
+        "name": "农业银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 25,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601288.SH"
+       },
+       {
+        "instrument_id": "000651.SZ",
+        "code": "000651.SZ",
+        "name": "格力电器",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 25,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#000651.SZ"
+       },
+       {
+        "instrument_id": "600938.SH",
+        "code": "600938.SH",
+        "name": "中国海油",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 24,
+        "signals": [
+         "成交主力"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#600938.SH"
+       },
+       {
+        "instrument_id": "601390.SH",
+        "code": "601390.SH",
+        "name": "中国中铁",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 23,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#601390.SH"
+       },
+       {
+        "instrument_id": "601939.SH",
+        "code": "601939.SH",
+        "name": "建设银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 23,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#601939.SH"
+       },
+       {
+        "instrument_id": "600282.SH",
+        "code": "600282.SH",
+        "name": "南钢股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 22,
+        "signals": [
+         "趋势龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#600282.SH"
+       },
+       {
+        "instrument_id": "002555.SZ",
+        "code": "002555.SZ",
+        "name": "三七互娱",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 21,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#002555.SZ"
+       },
+       {
+        "instrument_id": "600886.SH",
+        "code": "600886.SH",
+        "name": "国投电力",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 21,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600886.SH"
+       },
+       {
+        "instrument_id": "603288.SH",
+        "code": "603288.SH",
+        "name": "海天味业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 19,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#603288.SH"
+       },
+       {
+        "instrument_id": "601988.SH",
+        "code": "601988.SH",
+        "name": "中国银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 19,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#601988.SH"
+       },
+       {
+        "instrument_id": "601916.SH",
+        "code": "601916.SH",
+        "name": "浙商银行",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 18,
+        "signals": [
+         "活跃"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#601916.SH"
+       },
+       {
+        "instrument_id": "600026.SH",
+        "code": "600026.SH",
+        "name": "中远海能",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 17,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600026.SH"
+       },
+       {
+        "instrument_id": "600998.SH",
+        "code": "600998.SH",
+        "name": "九州通",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 17,
+        "signals": [
+         "活跃",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600998.SH"
+       },
+       {
+        "instrument_id": "000408.SZ",
+        "code": "000408.SZ",
+        "name": "藏格矿业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 16,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#000408.SZ"
+       },
+       {
+        "instrument_id": "603369.SH",
+        "code": "603369.SH",
+        "name": "今世缘",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 15,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#603369.SH"
+       },
+       {
+        "instrument_id": "601601.SH",
+        "code": "601601.SH",
+        "name": "中国太保",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 15,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#601601.SH"
+       },
+       {
+        "instrument_id": "002558.SZ",
+        "code": "002558.SZ",
+        "name": "巨人网络",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 13,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#002558.SZ"
+       },
+       {
+        "instrument_id": "600011.SH",
+        "code": "600011.SH",
+        "name": "华能国际",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 13,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#600011.SH"
+       },
+       {
+        "instrument_id": "601607.SH",
+        "code": "601607.SH",
+        "name": "上海医药",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 12,
+        "signals": [
+         "成交主力",
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#601607.SH"
+       },
+       {
+        "instrument_id": "600309.SH",
+        "code": "600309.SH",
+        "name": "万华化学",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 11,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#600309.SH"
+       },
+       {
+        "instrument_id": "601006.SH",
+        "code": "601006.SH",
+        "name": "大秦铁路",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 11,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601006.SH"
+       },
+       {
+        "instrument_id": "601899.SH",
+        "code": "601899.SH",
+        "name": "紫金矿业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 10,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601899.SH"
+       },
+       {
+        "instrument_id": "600019.SH",
+        "code": "600019.SH",
+        "name": "宝钢股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 9,
+        "signals": [
+         "市值龙头"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#600019.SH"
+       },
+       {
+        "instrument_id": "601600.SH",
+        "code": "601600.SH",
+        "name": "中国铝业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 9,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601600.SH"
+       },
+       {
+        "instrument_id": "000338.SZ",
+        "code": "000338.SZ",
+        "name": "潍柴动力",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 8,
+        "signals": [
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#000338.SZ"
+       },
+       {
+        "instrument_id": "603993.SH",
+        "code": "603993.SH",
+        "name": "洛阳钼业",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 7,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#603993.SH"
+       },
+       {
+        "instrument_id": "600160.SH",
+        "code": "600160.SH",
+        "name": "巨化股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 6,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#600160.SH"
+       },
+       {
+        "instrument_id": "600999.SH",
+        "code": "600999.SH",
+        "name": "招商证券",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 5,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#600999.SH"
+       },
+       {
+        "instrument_id": "601211.SH",
+        "code": "601211.SH",
+        "name": "国泰海通",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 4,
+        "signals": [
+         "成交主力",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#601211.SH"
+       },
+       {
+        "instrument_id": "000933.SZ",
+        "code": "000933.SZ",
+        "name": "神火股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 3,
+        "signals": [],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#000933.SZ"
+       },
+       {
+        "instrument_id": "000807.SZ",
+        "code": "000807.SZ",
+        "name": "云铝股份",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 2,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#000807.SZ"
+       },
+       {
+        "instrument_id": "300750.SZ",
+        "code": "300750.SZ",
+        "name": "宁德时代",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 1,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#300750.SZ"
+       },
+       {
+        "instrument_id": "601991.SH",
+        "code": "601991.SH",
+        "name": "大唐发电",
+        "market": "CN",
+        "instrument_type": "stock",
+        "section_group": "A股",
+        "data_date": null,
+        "temperature": "寒",
+        "strength": 0,
+        "signals": [
+         "龙头已死"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#601991.SH"
+       },
+       {
+        "instrument_id": "6186.HK",
+        "code": "6186.HK",
+        "name": "中国飞鹤",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 98,
+        "signals": [
+         "趋势龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#6186.HK"
+       },
+       {
+        "instrument_id": "0300.HK",
+        "code": "0300.HK",
+        "name": "美的集团",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 95,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0300.HK"
+       },
+       {
+        "instrument_id": "3998.HK",
+        "code": "3998.HK",
+        "name": "波司登",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 64,
+        "signals": [
+         "成交主力",
+         "趋势龙头",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#3998.HK"
+       },
+       {
+        "instrument_id": "6862.HK",
+        "code": "6862.HK",
+        "name": "海底捞",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 58,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#6862.HK"
+       },
+       {
+        "instrument_id": "2331.HK",
+        "code": "2331.HK",
+        "name": "李宁",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "温",
+        "strength": 49,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "趋势龙头",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#2331.HK"
+       },
+       {
+        "instrument_id": "0006.HK",
+        "code": "0006.HK",
+        "name": "电能实业",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 37,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0006.HK"
+       },
+       {
+        "instrument_id": "0941.HK",
+        "code": "0941.HK",
+        "name": "中国移动",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 35,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "反抽警报",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0941.HK"
+       },
+       {
+        "instrument_id": "0883.HK",
+        "code": "0883.HK",
+        "name": "中国海洋石油",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 27,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "反抽警报",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#0883.HK"
+       },
+       {
+        "instrument_id": "2020.HK",
+        "code": "2020.HK",
+        "name": "安踏体育",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 20,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#2020.HK"
+       },
+       {
+        "instrument_id": "1024.HK",
+        "code": "1024.HK",
+        "name": "快手-W",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "平",
+        "strength": 14,
+        "signals": [
+         "成交主力",
+         "活跃",
+         "市值龙头",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#1024.HK"
+       },
+       {
+        "instrument_id": "1109.HK",
+        "code": "1109.HK",
+        "name": "华润置地",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 7,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#1109.HK"
+       },
+       {
+        "instrument_id": "0005.HK",
+        "code": "0005.HK",
+        "name": "汇丰控股",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 5,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#0005.HK"
+       },
+       {
+        "instrument_id": "1888.HK",
+        "code": "1888.HK",
+        "name": "建滔积层板",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "寒",
+        "strength": 3,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#1888.HK"
+       },
+       {
+        "instrument_id": "3750.HK",
+        "code": "3750.HK",
+        "name": "宁德时代",
+        "market": "HK",
+        "instrument_type": "stock",
+        "section_group": "港股",
+        "data_date": null,
+        "temperature": "凉",
+        "strength": 1,
+        "signals": [
+         "成交主力",
+         "市值龙头",
+         "龙头已死",
+         "港股通"
+        ],
+        "removed": false,
+        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#3750.HK"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "day": "2026-12-25",
+   "submissions": [
+    {
+     "observed_at": "2026-12-24T16:01:41.834000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [
+      "--builtin-calendars"
+     ],
+     "frames": {
+      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png": {
+       "id": "6da3ec29609e818672b285c7",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T16:01:23.568+08:00"
+      },
+      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png": {
+       "id": "d8700190ac327152d5d2a736",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T16:01:41.834+08:00"
+      },
+      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-59d9fd65bcf242c8a8872cd9cda51058.png": {
+       "id": "cd5b1650ec57fefcb537cea3",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T16:01:26.762+08:00"
+      },
+      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png": {
+       "id": "5806004a7007e6534bc7e949",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T16:01:19.879+08:00"
+      },
+      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png": {
+       "id": "87e5aa854fb89a054b18637b",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T16:01:33.979+08:00"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-24T16:01:41.834+08:00",
+      "page_timestamp": "12/24 16:00",
+      "page_time_iso": "2026-12-24T16:00:00+08:00",
+      "page_indicator": "green",
+      "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#金融资产(23)",
+      "header_count": 23,
+      "tail_seen": true,
+      "tail_evidence": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#BTC后为全国房产(8)",
+      "rows": [
+       {
+        "name": "美元",
+        "market": "FX",
+        "strength": 100,
+        "temperature": "热",
+        "signals": [
+         "温转热"
+        ],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美元"
+       },
+       {
+        "name": "在岸人民币",
+        "market": "FX",
+        "strength": 97,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#在岸人民币"
+       },
+       {
+        "name": "中国国债期货",
+        "market": "CFFEX",
+        "strength": 90,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#中国国债期货"
+       },
+       {
+        "name": "美股",
+        "market": "US",
+        "strength": 87,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美股"
+       },
+       {
+        "name": "老登资产代表",
+        "market": null,
+        "strength": 83,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#老登资产代表"
+       },
+       {
+        "name": "未上市公司",
+        "market": null,
+        "strength": 80,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-07",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#未上市公司"
+       },
+       {
+        "name": "美国ETF",
+        "market": "US",
+        "strength": 77,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美国ETF"
+       },
+       {
+        "name": "现金",
+        "market": null,
+        "strength": 73,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-59d9fd65bcf242c8a8872cd9cda51058.png#现金"
+       },
+       {
+        "name": "金融期货",
+        "market": null,
+        "strength": 70,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#金融期货"
+       },
+       {
+        "name": "原油",
+        "market": "INE",
+        "strength": 67,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#原油"
+       },
+       {
+        "name": "韩国KOSPI200",
+        "market": "KR",
+        "strength": 63,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#韩国KOSPI200"
+       },
+       {
+        "name": "美国国债",
+        "market": "US",
+        "strength": 60,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#美国国债"
+       },
+       {
+        "name": "全球股指",
+        "market": null,
+        "strength": 53,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#全球股指"
+       },
+       {
+        "name": "港股",
+        "market": "HK",
+        "strength": 50,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#港股"
+       },
+       {
+        "name": "股指期权",
+        "market": null,
+        "strength": 47,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#股指期权"
+       },
+       {
+        "name": "ETF基金",
+        "market": "CN",
+        "strength": 43,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#ETF基金"
+       },
+       {
+        "name": "A股",
+        "market": "CN",
+        "strength": 40,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#A股"
+       },
+       {
+        "name": "商品期货",
+        "market": null,
+        "strength": 33,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#商品期货"
+       },
+       {
+        "name": "REITs",
+        "market": "CN",
+        "strength": 30,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#REITs"
+       },
+       {
+        "name": "香港ETF",
+        "market": "HK",
+        "strength": 27,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#香港ETF"
+       },
+       {
+        "name": "可转债",
+        "market": "CN",
+        "strength": 20,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#可转债"
+       },
+       {
+        "name": "黄金",
+        "market": "SHFE",
+        "strength": 17,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#黄金"
+       },
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 7,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#BTC"
+       }
+      ]
+     }
+    },
+    {
+     "observed_at": "2026-12-24T22:02:01.439000+08:00",
+     "kind": "board_observations",
+     "group": "金融资产",
+     "options": [],
+     "frames": {
+      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png": {
+       "id": "225852da0a722ae9bd9c9db4",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T14:02:01.439Z"
+      },
+      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png": {
+       "id": "c8ab64495702c0ceb70cf29a",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T14:01:52.648Z"
+      },
+      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png": {
+       "id": "861ce88f71471c696ebed4f7",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T14:01:18.636Z"
+      },
+      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png": {
+       "id": "d3452789fc04bfededd7b9e5",
+       "suffix": ".png",
+       "observed_at": "2026-12-24T14:01:57.658Z"
+      }
+     },
+     "payload": {
+      "app": "趋势动物Pro",
+      "page": "大类资产",
+      "group": "金融资产",
+      "observed_at": "2026-12-24T14:02:01.439Z",
+      "page_timestamp": "12/24 17:50",
+      "page_time_iso": "2026-12-24T17:50:00+08:00",
+      "page_indicator": null,
+      "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png",
+      "head_evidence": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png",
+      "header_count": 23,
+      "tail_seen": true,
+      "tail_evidence": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png",
+      "rows": [
+       {
+        "name": "美元",
+        "market": "FX",
+        "strength": 100,
+        "temperature": "热",
+        "signals": [
+         "温转热"
+        ],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "在岸人民币",
+        "market": "FX",
+        "strength": 97,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "中国国债期货",
+        "market": "CFFEX",
+        "strength": 90,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "美股",
+        "market": "US",
+        "strength": 87,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "老登资产代表",
+        "market": null,
+        "strength": 83,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "未上市公司",
+        "market": null,
+        "strength": 80,
+        "temperature": "温",
+        "signals": [],
+        "row_date": "2026-12-07",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "美国ETF",
+        "market": "US",
+        "strength": 77,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+       },
+       {
+        "name": "金融期货",
+        "market": null,
+        "strength": 73,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+       },
+       {
+        "name": "现金",
+        "market": null,
+        "strength": 70,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+       },
+       {
+        "name": "全球股指",
+        "market": null,
+        "strength": 67,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+       },
+       {
+        "name": "韩国KOSPI200",
+        "market": "KR",
+        "strength": 63,
+        "temperature": "凉",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+       },
+       {
+        "name": "港股",
+        "market": "HK",
+        "strength": 60,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+       },
+       {
+        "name": "原油",
+        "market": "INE",
+        "strength": 57,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "美国国债",
+        "market": "US",
+        "strength": 53,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "ETF基金",
+        "market": "CN",
+        "strength": 47,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "A股",
+        "market": "CN",
+        "strength": 43,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "股指期权",
+        "market": null,
+        "strength": 40,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "商品期货",
+        "market": null,
+        "strength": 33,
+        "temperature": "平",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "REITs",
+        "market": "CN",
+        "strength": 30,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "黄金",
+        "market": "SHFE",
+        "strength": 27,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+       },
+       {
+        "name": "香港ETF",
+        "market": "HK",
+        "strength": 23,
+        "temperature": "凉",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+       },
+       {
+        "name": "可转债",
+        "market": "CN",
+        "strength": 17,
+        "temperature": "寒",
+        "signals": [],
+        "row_date": "2026-12-24",
+        "indicator": "green",
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+       },
+       {
+        "name": "BTC",
+        "market": "CRYPTO",
+        "strength": 7,
+        "temperature": "平",
+        "signals": [
+         "龙头已死"
+        ],
+        "row_date": "2026-12-23",
+        "indicator": null,
+        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "detail_readings": {
+  "2026-12-24T13:54:00+08:00": {
+   "SH.601298": [
+    "热",
+    []
+   ],
+   "SH.600704": [
+    "热",
+    []
+   ],
+   "SH.600060": [
+    "热",
+    []
+   ],
+   "SZ.000683": [
+    "热",
+    []
+   ]
+  },
+  "2026-12-25T08:05:00+08:00": {
+   "SH.601298": [
+    "平",
+    []
+   ],
+   "SH.600704": [
+    "热",
+    [
+     "危险信号"
+    ]
+   ],
+   "SH.600060": [
+    "热",
+    [
+     "右侧结束"
+    ]
+   ]
+  },
+  "2026-12-25T09:05:00+08:00": {
+   "SZ.000683": [
+    "热",
+    []
+   ]
+  }
+ }
+}

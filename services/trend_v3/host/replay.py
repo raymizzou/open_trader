@@ -45,6 +45,15 @@ HELD_CHECKPOINTS = (
     )),
 )
 
+STOCK_CLOSE_CARD_AT = "2026-12-25T08:05:00+08:00"
+STOCK_CHECKPOINTS = (
+    ("2026-12-24", "opened"), ("2026-12-24", "clear"),
+    *(("2026-12-25", checkpoint) for checkpoint in (
+        "pending", "close-card", "approved-preopen", "reissued-card",
+        "reapproved-preopen", "opened-session", "intraday", "settled", "no-replay",
+    )),
+)
+
 
 def window(day):
     end = datetime.combine(date.fromisoformat(day), datetime.min.time(), TAIPEI)
@@ -985,25 +994,31 @@ def sandbox_profile(work):
             ' (literal "/usr/bin/launchctl"))')
 
 
-def held_replay_problems(points, code):
+def held_replay_problems(points, code, *, kind="crypto"):
+    checkpoints = STOCK_CHECKPOINTS if kind == "stock" else HELD_CHECKPOINTS
     expected = [
-        {"day": day, "checkpoint": checkpoint} for day, checkpoint in HELD_CHECKPOINTS
+        {"day": day, "checkpoint": checkpoint} for day, checkpoint in checkpoints
     ] + [{"complete": True}]
+    if kind == "stock":
+        expected[3]["at"] = STOCK_CLOSE_CARD_AT
     if code or points != expected:
         observed = [row.get("checkpoint", "complete") for row in points]
-        return [f"held replay incomplete (exit {code}, checkpoints {observed})"]
+        return [f"held {kind} replay incomplete (exit {code}, checkpoints {observed})"]
     return []
 
 
-def held_replay_worker(saved, pin, _day, _cases, output):
+def held_replay_worker(saved, pin, day, _cases, output):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from replay_held import play
+    if day == "held-stock":
+        from replay_held_stock import play
+    else:
+        from replay_held import play
 
     play(Path(saved), pin, Path(output))
 
 
 def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, stop,
-                 *, held=False):
+                 *, held=None):
     start = monotonic()
     work = Path(mkdtemp(prefix=f".{side}-{day}-", dir=run))
     home, tmp, output = work / "home", work / "tmp", work / "points.jsonl"
@@ -1077,7 +1092,7 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
                     except ValueError:
                         code = 2
         if held:
-            problems = held_replay_problems(points, code)
+            problems = held_replay_problems(points, code, kind=held)
         else:
             points, problems = read_checkpoints(points)
         return points, code, monotonic() - start, problems
@@ -1086,7 +1101,7 @@ def isolated_run(repo, run, source, saved, side, pin, day, cases, private_pin, s
 
 
 def run_batch(repo, root, run, source, days, sides, cases, private_pin,
-              *, held_input=None):
+              *, held_input=None, stock_input=None):
     stop = Event()
     filtered = {day: [case for case in cases if case["day"] == day] for day in days}
     inputs = {day: root / f"{day}.json" if source is None else root / "days" / day
@@ -1096,24 +1111,29 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin,
             isolated_run, repo, run, source, inputs[day], side, pin, day,
             filtered[day], private_pin, stop,
         ) for day in days for side, pin in sides.items()}
-        held_job = None if held_input is None else pool.submit(
-            isolated_run, repo, run, None, held_input, "head", sides["head"],
-            "held", [], None, stop, held=True,
-        )
+        held_jobs = {
+            kind: pool.submit(
+                isolated_run, repo, run, None, fixture, "head", sides["head"],
+                name, [], None, stop, held=kind,
+            )
+            for kind, name, fixture in (
+                ("crypto", "held", held_input), ("stock", "held-stock", stock_input),
+            )
+            if fixture is not None
+        }
         try:
             results = {key: job.result() for key, job in jobs.items()}
-            held_result = held_job.result() if held_job is not None else None
+            held_results = {kind: job.result() for kind, job in held_jobs.items()}
         except KeyboardInterrupt:
             stop.set()
-            for job in jobs.values():
+            for job in (*jobs.values(), *held_jobs.values()):
                 job.cancel()
             return [], [], ["Interrupted"]
 
     report, failures, errors = [], [], []
-    if held_result is not None:
-        points, _, seconds, problems = held_result
+    for kind, (points, _, seconds, problems) in held_results.items():
         errors.extend(problems)
-        report.append(f"Held crypto replay: {seconds:.1f}s")
+        report.append(f"Held {kind} replay: {seconds:.1f}s")
         report.extend(f"{row['day']} {row['checkpoint']}" for row in points
                       if "day" in row and "checkpoint" in row)
     problems_by_side = {}
@@ -1248,6 +1268,8 @@ def main():
             repo, root, run, source, days, sides, cases, args.private_entry,
             held_input=script.with_name("replay_held.json")
             if args.fixtures and not args.case else None,
+            stock_input=script.with_name("replay_held_stock.json")
+            if args.fixtures and not args.case else None,
         )
     except KeyboardInterrupt:
         errors.append("Interrupted")
@@ -1261,7 +1283,7 @@ def main():
         "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
         "and quantities.",
         "C1 and C5 exercise offline Feishu opening cards and Futu simulation. "
-        "The crypto held fixture exercises offline Feishu and Binance Demo. "
+        "The held fixtures exercise offline Feishu, Futu simulation and Binance Demo. "
         "Live screen reading, board probes, intraday release changes, the Web UI "
         "and live broker requests are outside replay coverage.",
     ])

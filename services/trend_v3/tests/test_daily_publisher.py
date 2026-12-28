@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from test_daily_class_json import crypto_held_row, submit_boards
+from test_daily_class_json import crypto_held_row, stock_held_row, submit_boards
 from test_daily_tab_schedule import board, group
 from test_paper_entry import synthetic_delivery_host
 from test_report_inputs import BASIS, DAY, _stock, _submit_members
@@ -108,7 +108,7 @@ facts = {
 }
 held = edition / "held-exit-observations.json"
 if held.exists():
-    facts["crypto_held"] = [
+    facts["held"] = [
         {key: row[key] for key in ("code", "data_date", "temperature", "labels")}
         for entry in json.loads(held.read_text())["records"]
         for row in [json.loads((edition / entry["path"]).read_text())]
@@ -580,6 +580,30 @@ def test_only_accepted_new_crypto_held_facts_trigger_publication(publisher_case)
     assert submit("SOL", 7)["status"] == "updated"
     assert publish(morning(8)) == {"status": "unchanged_facts", "revision": "v02"}
     assert len(publisher_calls(reports)) == 2
+
+
+def test_new_stock_held_facts_publish_and_equivalent_reading_does_not(publisher_case):
+    _, reports, _, run, publish, _, parent = publisher_case
+    submit_boards(run, parent)
+    _submit_members(run, parent["name"], [_stock()])
+    assert publish(at())["revision"] == "v01"
+
+    def morning(minute):
+        return datetime.fromisoformat(f"{DAY}T08:{minute:02}:00+08:00")
+
+    def submit(minute, temperature):
+        observed = morning(minute).isoformat()
+        row = stock_held_row(observed) | {"temperature": temperature}
+        return run("held", {"observed_at": observed, "observations": [row]},
+                   hour="08", slot_day=DAY)
+
+    assert submit(3, "热")["status"] == "updated"
+    assert publish(morning(4)) == {"status": "published", "revision": "v02"}
+    assert submit(5, "平")["status"] == "updated"
+    assert publish(morning(6)) == {"status": "published", "revision": "v03"}
+    assert submit(7, "平")["status"] == "updated"
+    assert publish(morning(8)) == {"status": "unchanged_facts", "revision": "v03"}
+    assert len(publisher_calls(reports)) == 3
 
 
 def test_unchanged_facts_still_retries_same_revision_delivery(

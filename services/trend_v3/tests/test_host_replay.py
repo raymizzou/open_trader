@@ -1013,3 +1013,28 @@ def test_held_replay_inputs_are_public_capture_text(replay):
         assert kinds.count("board_observations") == 1
         assert "crypto_page_observations" in kinds
     examine(fixture)
+
+
+def test_stock_held_replay_requires_every_checkpoint_and_first_card_time(replay):
+    checkpoints = [
+        ("2026-12-24", "opened"), ("2026-12-24", "clear"),
+        ("2026-12-25", "pending"), ("2026-12-25", "close-card"),
+        ("2026-12-25", "approved-preopen"), ("2026-12-25", "reissued-card"),
+        ("2026-12-25", "reapproved-preopen"), ("2026-12-25", "opened-session"),
+        ("2026-12-25", "intraday"), ("2026-12-25", "settled"),
+        ("2026-12-25", "no-replay"),
+    ]
+    points = [{"day": day, "checkpoint": name} for day, name in checkpoints]
+    points[3]["at"] = "2026-12-25T08:05:00+08:00"
+    points.append({"complete": True})
+    assert replay.held_replay_problems(points, 0, kind="stock") == []
+    for index in range(len(points)):
+        errors = replay.held_replay_problems(
+            points[:index] + points[index + 1:], 0, kind="stock",
+        )
+        assert replay.exit_code([], errors) == 2
+    late = points.copy()
+    late[3] = late[3] | {"at": "2026-12-25T09:05:00+08:00"}
+    assert replay.exit_code([], replay.held_replay_problems(late, 0, kind="stock")) == 2
+    errors = replay.held_replay_problems(points, 1, kind="stock")
+    assert replay.exit_code([], errors) == 2

@@ -412,9 +412,15 @@ alert channel reports blocked publication and failures lasting over ten
 minutes. The result is retained in the day's publisher state.
 
 After its main hourly collection, the tab uses `held-watch` to find automatic
-crypto holdings that need an official detail observation. Publisher compares
-verified crypto readings with the last published facts. Stock holdings remain
-pending.
+crypto and A-share stock holdings that need an official detail observation.
+For A-shares, search the six-digit code and open the unique A-share result.
+Capture the search code, name, data date, temperature, tags, and footer update
+time. Use the six-digit code as `platform_id`, `<code>.<SH|SZ>` as
+`instrument_id`, and `<SH|SZ>.<code>` as `code`. Submit each instrument in a
+separate `held` call. Continue after an observation rejection, subject to the
+existing login and security stop rules. Publisher compares verified readings
+with the last published facts. Hong Kong and US stocks and inverse ETF holdings
+remain pending.
 
 For authorized Mini activation, confirm the Mac's launchd local calendar zone
 is Asia/Taipei, the job is loaded in the expected user GUI domain and the

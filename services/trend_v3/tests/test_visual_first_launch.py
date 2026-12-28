@@ -453,7 +453,10 @@ def test_scheduled_skill_documents_crypto_held_identity_and_availability():
     assert "`platform_id`、`instrument_id` 都填页面实读的裸代码" in step
     assert "`code` 填 `CC.<裸代码>USDT`" in step
     assert "`SOL`、`SOL`、`CC.SOLUSDT`" in step
-    assert "定时采集只恢复加密持仓取证，股票类仍暂停" in text
+    assert (
+        "定时采集核实加密和 A 股股票持仓，"
+        "港股、美股和反向 ETF 持仓取证仍暂停"
+    ) in text
 
 
 def test_scheduled_skill_limits_linked_visual_workflow():

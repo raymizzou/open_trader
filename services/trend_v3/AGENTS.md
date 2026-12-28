@@ -252,8 +252,10 @@ stops the sync job before checking for active writers and unresolved publication
 For the first installation of Publisher, use the idle window after 15:00 work
 settles and before the 16:00 Taipei opener. The scheduled tab collects frames and
 observations. Publisher owns scheduled publication. Scheduled collection reads
-official detail pages for automatic crypto holdings. Verified crypto holdings
-observations participate in publication comparisons. Stock holdings remain pending.
+official detail pages for automatic crypto and A-share stock holdings. Submit each
+instrument separately and continue after a rejected observation. The login and
+security stop rules still apply. Verified observations participate in publication
+comparisons. Hong Kong and US stocks and inverse ETF holdings remain pending.
 
 For an explicitly authorized force cutover, preview
 `release.py switch <SHA> --force [--reopen-tab] [--sync-host]` and add

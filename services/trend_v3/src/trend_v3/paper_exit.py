@@ -9,6 +9,7 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
+from .market_calendars import builtin_market_calendars
 from .paper_authority import HEX_DIGEST, HEX_SHA, private_bytes, read_json, strict_json
 from .paper_calendar import frozen_calendars
 from .paper_evidence import (
@@ -958,6 +959,21 @@ def flat_candidates(observations, collection, complete, unverified):
     }
 
 
+def _verified_builtin_cn_calendar(collection, report_date, cutoff):
+    proof = collection.get("target_evidence", {}).get("CN")
+    if not isinstance(proof, dict) or not target(collection, "CN", day(report_date)):
+        return False
+    content = {key: value for key, value in proof.items()
+               if key not in {"acquired_at", "observed_at"}}
+    builtin = builtin_market_calendars(report_date, markets=("CN",))["CN"]
+    if content != builtin:
+        return False
+    if "acquired_at" not in proof:
+        return True
+    acquired_at = instant(proof["acquired_at"])
+    return acquired_at is not None and acquired_at <= cutoff
+
+
 def freeze_exits(root, directory, projection, revision, release, *, capture=None):
     path = directory / OBSERVATIONS
     if not path.exists() and capture is None:
@@ -1000,8 +1016,11 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         if crypto:
             if continuous_target(collection, "CRYPTO", day(projection["date"])) is None:
                 row["reason"] = "exit_market_calendar_unverified"
-        elif (calendar_ref or (formal_capture and market == "CN")) and (
-            not calendar or calendar != target_evidence.get(market)
+        elif calendar_ref:
+            if not calendar or calendar != target_evidence.get(market):
+                row["reason"] = "exit_market_calendar_unverified"
+        elif formal_capture and market == "CN" and not _verified_builtin_cn_calendar(
+            collection, projection["date"], cutoff,
         ):
             row["reason"] = "exit_market_calendar_unverified"
         row.pop("right_side", None)
@@ -1614,10 +1633,13 @@ def _security_exit_line(broker, row, report_day, now):
             return line
         if (
             now < instant(session["opens_at"])
-            and scheduled_policy(row) is not None
+            and (
+                scheduled_policy(row) is not None
+                or (row.get("recorded_policy") == RECORDED_POLICY
+                    and row["market"] in {"CN", "SH", "SZ"} and product == "stock")
+            )
         ):
-            # Broker sellable quantity may not be available in the premarket.
-            # The scheduled policy rechecks the full current inventory at dispatch.
+            # Dispatch rechecks the full inventory when the market opens.
             return line
         return None
     except (BrokerUnavailable, FactsMissing, KeyError, OSError, TypeError, ValueError):

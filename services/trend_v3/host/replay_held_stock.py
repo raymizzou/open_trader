@@ -1,0 +1,407 @@
+"""Replay A-share exits using public board text and synthetic positions and details."""
+
+import base64
+import json
+import sys
+from datetime import datetime, time
+from hashlib import sha256
+from pathlib import Path
+
+from replay import (
+    CONFIG,
+    DATA,
+    FUTU_CONFIG,
+    LEDGER,
+    STOCK_CLOSE_CARD_AT,
+    FakeSDK,
+    placeholder_png,
+    read,
+    replay_submission,
+)
+from replay_held import (
+    OPERATOR,
+    FeishuHTTP,
+    MaintenanceTick,
+    capture_day,
+    click_feishu_button,
+    configure_feishu,
+    maintenance_tick,
+    rows,
+)
+
+OPEN_DAY, CLOSE_DAY = "2026-12-24", "2026-12-25"
+CODES = ("SH.601298", "SH.600704", "SH.600060", "SZ.000683")
+DENIED = ("SH.601816", "SH.601098")
+REASONS = dict(zip(
+    CODES[:3], ("当期个股温度为平", "危险信号", "右侧结束"), strict=True,
+))
+QUANTITY = 2000
+
+
+class StockSDK(FakeSDK):
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.sellable = True
+        self.prices = {}
+
+    def get_market_snapshot(self, *, code_list):
+        result, [row] = super().get_market_snapshot(code_list=code_list)
+        if self.clock().time() < time(9, 30):
+            row["update_time"] = f"{OPEN_DAY} 15:00:00"
+        row["last_price"] = self.prices.get(row["code"], "10")
+        return result, [row]
+
+    def get_market_state(self, *, code_list):
+        code, = code_list
+        now = self.clock().time()
+        state = "CLOSED" if now < time(9, 30) else (
+            "MORNING" if now < time(11, 30) else "AFTERNOON"
+        )
+        return 0, [{"code": self.stock(code), "market_state": state}]
+
+    def position_list_query(self, *, code=None, **params):
+        quantities = {}
+        for order in self.order_list_query(code=code, **params)[1]:
+            sign = 1 if order["trd_side"] == "BUY" else -1
+            symbol = order["code"]
+            quantities[symbol] = quantities.get(symbol, 0) + sign * order["qty"]
+        return 0, [
+            {"acc_id": 42, "code": symbol, "currency": "CNH", "qty": quantity,
+             "can_sell_qty": quantity if self.sellable else 0,
+             "nominal_price": self.prices.get(symbol, "10"), "cost_price": "10",
+             "cost_price_valid": True, "position_side": "LONG",
+             "market_val": str(quantity * 10), "unrealized_pl": "0"}
+            for symbol, quantity in quantities.items() if quantity
+        ]
+
+    def place_order(self, **order):
+        assert order["trd_side"] in {"BUY", "SELL"}, order
+        if order["trd_side"] == "SELL":
+            _, [position] = self.position_list_query(
+                code=order["code"], acc_id=order["acc_id"], trd_env=order["trd_env"],
+            )
+            assert position["can_sell_qty"] == order["qty"], "unexpected sale quantity"
+        result, [filled] = super().place_order(**order)
+        filled["dealt_avg_price"] = self.prices.get(order["code"], "10")
+        return result, [filled]
+
+
+def card_buttons(feishu, inspection):
+    """Read the live card and retain its original message ID for each button."""
+    codes = {item.get("item_id"): item["code"] for item in inspection["items"]}
+    found = {}
+    for message, card in feishu.messages.items():
+        for index, element in enumerate(card["elements"]):
+            for button in element.get("actions", ()):
+                value = button.get("value", {})
+                if (
+                    value.get("plan_id") != inspection["plan_id"]
+                    or value.get("revision") != inspection["revision"]
+                    or value.get("action") not in {"approve", "deny"}
+                ):
+                    continue
+                code = codes[value["item_id"]]
+                assert code in card["elements"][index - 1]["content"], code
+                key = code, value["action"]
+                assert key not in found, key
+                found[key] = message, value, card["elements"][index - 1]["content"]
+    return found
+
+
+def play(saved, pin, output):
+    home = Path.home()
+    config_path = home / CONFIG
+    root = home / DATA
+    reports = root / "reports"
+    evidence = reports / "_evidence"
+    database = evidence / LEDGER
+    service_path = config_path / "skill-releases" / pin / "services/trend_v3"
+    skill = service_path / ".agents/skills/trend-v3-daily-report"
+    sys.path[:0] = list(map(str, (config_path, service_path / "src",
+                                service_path / "report_entry", skill)))
+
+    import hourly_visual
+    from daily_publisher import publish_day
+    from html_dom import Parser
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_notify import FeishuReportNotifier
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_broker import CompositePaperBroker, futu_route
+    from trend_v3.paper_exit import OBSERVATIONS
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    assert hourly_visual.collector_release_identity() == pin
+    fixture = read(saved)
+    assert [scene["day"] for scene in fixture["days"]] == [OPEN_DAY, CLOSE_DAY]
+    database.parent.mkdir(parents=True)
+    now = datetime.fromisoformat(fixture["days"][0]["submissions"][0]["observed_at"])
+
+    def clock():
+        return now
+
+    sdk = StockSDK(clock)
+    feishu = FeishuHTTP()
+    config = ApprovalConfig(
+        home, release_pin=pin, external_base_url="https://reports.example.invalid",
+        allowed_feishu_open_ids=(OPERATOR,),
+    )
+    configure_feishu(config)
+
+    def supervisor_for_stock():
+        def broker():
+            adapter = FutuPaperBroker(FUTU_CONFIG, sdk=sdk, clock=clock)
+            return CompositePaperBroker([futu_route(adapter)])
+
+        signer = ActionSigner(b"0" * 32)
+        service = ApprovalService(config, signer, broker_factory=broker, clock=clock)
+        notifier = FeishuReportNotifier(
+            config, signer, request_json=feishu.request,
+            inspect_report=service.inspect_report, clock=clock,
+        )
+        supervisor = Supervisor(service, startup_pin=pin, notifier=notifier)
+        supervisor.maintenance_wake = MaintenanceTick()
+        return supervisor
+
+    supervisor = supervisor_for_stock()
+
+    def capture(scene):
+        nonlocal now
+        day = scene["day"]
+        owner, inbox, command = capture_day(home, day, clock)
+        for entry in scene["submissions"]:
+            now = datetime.fromisoformat(entry["observed_at"])
+            slot = now.replace(minute=0, second=0, microsecond=0)
+            status = replay_submission(entry, None, inbox, now, slot, command,
+                                       {"frame_time_replacements": 0})
+            assert status in {"baseline", "current", "partial", "complete"}, (
+                day, status, entry["observed_at"], entry["kind"],
+            )
+        return owner, inbox, command
+
+    def capture_details(inbox, command):
+        at = now.isoformat()
+        watch = {row["search"]: row for row in command("held-watch")["targets"]}
+        readings = fixture["detail_readings"][at]
+        for code, (temperature, labels) in readings.items():
+            exchange, search = code.split(".")
+            target = watch[search]
+            assert target["market"] == "CN"
+            expected = "2026-12-23" if now.date().isoformat() == OPEN_DAY else OPEN_DAY
+            assert target["data_date"] == expected, (code, target)
+            frame = inbox / f"{search}-detail.png"
+            frame.write_bytes(placeholder_png(f"{search}-{at}"))
+            digest = sha256(frame.read_bytes()).hexdigest()
+            [image] = command("capture-frames", {"records": [{
+                "path": frame.name, "sha256": digest, "observed_at": at,
+            }]})["records"]
+            assert command("held", {"observed_at": at, "observations": [{
+                "market": "CN", "instrument_type": "stock", "code": code,
+                "instrument_id": f"{search}.{exchange}", "platform_id": search,
+                "surface": "official-detail", "data_date": target["data_date"],
+                "updated_at": f"{expected}T15:40:00+08:00", "observed_at": at,
+                "temperature": temperature, "signals": labels, "source": image["path"],
+                "frame_sha256": digest,
+            }]})["status"] == "updated", code
+
+    def callback(button):
+        message, value, _ = button
+        with FeishuCardActionHandler(
+            supervisor.service, supervisor.notifier,
+        ) as handler:
+            [ack] = click_feishu_button(handler, message, value)
+        payload = json.loads(ack.payload)
+        assert payload["code"] == 200, payload
+        return json.loads(base64.b64decode(payload["data"]))["toast"]
+
+    def approve(button):
+        assert callback(button)["type"] == "info", "live button rejected"
+
+    def publish(day, owner, before=None):
+        result = publish_day(home, day, now, pin=pin, service=service_path, owner=owner)
+        assert result["status"] == "published", (day, result)
+        revision = result["revision"]
+        if before:
+            assert int(revision[1:]) == int(before[1:]) + 1, (before, revision)
+        return revision
+
+    def check_exits(day, revision, expected):
+        report = frozen_report(root, day, revision, pin)
+        exits = report.selection["held_exits"]["rows"]
+        assert {row["code"]: row["state"] for row in exits} == expected, exits
+
+    def check_no_exit_card(day):
+        count = len(feishu.sent)
+        maintenance_tick(supervisor)
+        assert not any(item.get("is_exit") for item in inspect(day)["items"])
+        assert not any(
+            "【平仓/止盈】" in element.get("content", "")
+            for _, card in feishu.sent[count:] for element in card["elements"]
+        )
+
+    def inspect(day):
+        return supervisor.service.inspect_report(day)
+
+    def check_orders(side, expected):
+        orders = [row for row in sdk.orders if row["trd_side"] == side]
+        actual = [(row["code"], row["qty"], row["trd_env"]) for row in orders]
+        assert sorted(actual) == sorted(
+            (code, QUANTITY, "SIMULATE") for code in expected
+        ), (side, actual)
+        assert len({row["order_id"] for row in orders}) == len(orders)
+
+    def watch_codes():
+        return {row["code"] for row in read(root / "held-watch.json")["symbols"]}
+
+    def kelly_stats():
+        dom = Parser((reports / f"{CLOSE_DAY}.html").read_text()).root
+        [group] = [row for row in dom.all("tr", "kelly-group-row")
+                   if row.all("summary")[0].text().strip() == "老登资产代表"]
+        return [cell.text() for cell in group.all("td")][:4]
+
+    with output.open("x") as stream:
+        def check(day, checkpoint, **fields):
+            print(json.dumps({"day": day, "checkpoint": checkpoint} | fields),
+                  file=stream, flush=True)
+
+        owner, inbox, command = capture(fixture["days"][0])
+        now = datetime.fromisoformat(f"{OPEN_DAY}T13:52:00+08:00")
+        revision = publish(OPEN_DAY, owner)
+        opening = frozen_report(root, OPEN_DAY, revision, pin).selection["daily_bridge"]
+        opening_rows = {str(row["identity"]): row for row in opening["observations"]}
+        for code in (*CODES, *DENIED):
+            exchange, number = code.split(".")
+            assert opening_rows[f"{number}.{exchange}"]["currency"] is None, code
+        maintenance_tick(supervisor)
+        opening_buttons = card_buttons(feishu, inspect(OPEN_DAY))
+        assert set(opening_buttons) == {
+            (code, action)
+            for code in (*CODES, *DENIED) for action in ("approve", "deny")
+        }, opening_buttons.keys()
+        check_orders("BUY", ())
+        for code in (*CODES, *DENIED):
+            action = "approve" if code in CODES else "deny"
+            approve(card_buttons(feishu, inspect(OPEN_DAY))[code, action])
+        maintenance_tick(supervisor)
+        check_orders("BUY", CODES)
+        check_orders("SELL", ())
+        assert watch_codes() == set(CODES)
+        assert {item["code"] for item in inspect(OPEN_DAY)["items"]
+                if item["state"] == "denied"} == set(DENIED)
+        check(OPEN_DAY, "opened")
+
+        now = datetime.fromisoformat(f"{OPEN_DAY}T13:54:00+08:00")
+        capture_details(inbox, command)
+        revision = publish(OPEN_DAY, owner, revision)
+        check_exits(OPEN_DAY, revision, dict.fromkeys(CODES, "clear"))
+        check_no_exit_card(OPEN_DAY)
+        check_orders("BUY", CODES)
+        check_orders("SELL", ())
+        check(OPEN_DAY, "clear")
+
+        owner, inbox, command = capture(fixture["days"][1])
+        sdk.sellable = False
+        now = datetime.fromisoformat(f"{CLOSE_DAY}T08:04:00+08:00")
+        revision = publish(CLOSE_DAY, owner)
+        check_exits(CLOSE_DAY, revision, dict.fromkeys(CODES, "pending"))
+        check_no_exit_card(CLOSE_DAY)
+        check_orders("SELL", ())
+        check(CLOSE_DAY, "pending")
+
+        now = datetime.fromisoformat(STOCK_CLOSE_CARD_AT)
+        capture_details(inbox, command)
+        revision = publish(CLOSE_DAY, owner, revision)
+        assert (evidence / CLOSE_DAY / revision / OBSERVATIONS).is_file()
+        states = dict.fromkeys(CODES[:3], "due") | {CODES[3]: "pending"}
+        check_exits(CLOSE_DAY, revision, states)
+        count = len(feishu.sent)
+        maintenance_tick(supervisor)
+        inspection = inspect(CLOSE_DAY)
+        buttons = card_buttons(feishu, inspection)
+        assert inspection["revision"] == revision
+        assert set(buttons) == {
+            (code, action) for code in REASONS for action in ("approve", "deny")
+        }, buttons.keys()
+        sent = dict(feishu.sent[count:])
+        for code, reason in REASONS.items():
+            message, _, text = buttons[code, "approve"]
+            assert message in sent, code
+            assert reason in text and f"数量 {QUANTITY}" in text, text
+            assert CODES[3] not in json.dumps(sent[message], ensure_ascii=False)
+        check_orders("SELL", ())
+        check(CLOSE_DAY, "close-card", at=now.isoformat())
+
+        first = CODES[0]
+        old_button = buttons[first, "approve"]
+        approve(old_button)
+        assert any(item["code"] == first and item["state"] == "queued_preopen"
+                   for item in inspect(CLOSE_DAY)["items"])
+        check_orders("SELL", ())
+        check(CLOSE_DAY, "approved-preopen")
+
+        now = datetime.fromisoformat(f"{CLOSE_DAY}T09:05:00+08:00")
+        capture_details(inbox, command)
+        revision = publish(CLOSE_DAY, owner, revision)
+        check_exits(CLOSE_DAY, revision, states | {CODES[3]: "clear"})
+        count = len(feishu.sent)
+        maintenance_tick(supervisor)
+        inspection = inspect(CLOSE_DAY)
+        new_buttons = card_buttons(feishu, inspection)
+        replacement = new_buttons[first, "approve"]
+        assert replacement[0] in {mid for mid, _ in feishu.sent[count:]}
+        assert replacement[0] != old_button[0]
+        assert replacement[1]["revision"] == revision
+        retired = feishu.messages[old_button[0]]
+        assert old_button[1] not in [
+            button.get("value") for element in retired["elements"]
+            for button in element.get("actions", ())
+        ]
+        assert all(item["state"] == "actionable" for item in inspection["items"]
+                   if item.get("is_exit"))
+        rejected = callback(old_button)
+        assert rejected["type"] == "error" and rejected["content"], rejected
+        assert any(item["code"] == first and item["state"] == "actionable"
+                   for item in inspect(CLOSE_DAY)["items"])
+        check_orders("SELL", ())
+        check(CLOSE_DAY, "reissued-card")
+
+        approve(replacement)
+        assert any(item["code"] == first and item["state"] == "queued_preopen"
+                   for item in inspect(CLOSE_DAY)["items"])
+        check_orders("SELL", ())
+        check(CLOSE_DAY, "reapproved-preopen")
+
+        sdk.sellable = True
+        sdk.prices.update(zip(CODES[:3], ("9", "11", "10.5"), strict=True))
+        now = datetime.fromisoformat(f"{CLOSE_DAY}T09:30:00+08:00")
+        supervisor._dispatch(now)
+        check_orders("SELL", (first,))
+        maintenance_tick(supervisor)
+        check(CLOSE_DAY, "opened-session")
+
+        now = datetime.fromisoformat(f"{CLOSE_DAY}T09:31:00+08:00")
+        maintenance_tick(supervisor)
+        for code in CODES[1:3]:
+            button = card_buttons(feishu, inspect(CLOSE_DAY))[code, "approve"]
+            assert button[0] == new_buttons[code, "approve"][0], code
+            approve(button)
+        check_orders("SELL", CODES[:3])
+        check(CLOSE_DAY, "intraday")
+
+        maintenance_tick(supervisor)
+        assert watch_codes() == {CODES[3]}
+        assert kelly_stats() == ["3", "3", "66.67%", "1.67%"], kelly_stats()
+        check(CLOSE_DAY, "settled")
+
+        callback(button)
+        supervisor = supervisor_for_stock()
+        maintenance_tick(supervisor)
+        check_orders("BUY", CODES)
+        check_orders("SELL", CODES[:3])
+        assert rows(database, "SELECT token FROM attempts WHERE state='unknown'") == []
+        assert watch_codes() == {CODES[3]}
+        assert kelly_stats() == ["3", "3", "66.67%", "1.67%"]
+        check(CLOSE_DAY, "no-replay")
+        print(json.dumps({"complete": True}), file=stream, flush=True)

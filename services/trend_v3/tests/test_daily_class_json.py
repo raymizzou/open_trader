@@ -345,6 +345,70 @@ def crypto_held_row(
     }
 
 
+def stock_held_row(at, *, source="fixture/held-stock"):
+    return {
+        "market": "CN", "instrument_type": "stock", "surface": "official-detail",
+        "platform_id": "300999", "instrument_id": "300999.SZ", "code": "SZ.300999",
+        "data_date": "2026-12-14", "updated_at": "2026-12-14T15:00:00+08:00",
+        "observed_at": at, "temperature": "平", "signals": [], "source": source,
+        "frame_sha256": sha256(source.encode()).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    {"data_date": "2026-12-13"},
+    {"updated_at": "2026-12-14T14:59:59+08:00"},
+    {"updated_at": "2026-12-15T08:06:00+08:00"},
+    {"temperature": None, "temperature_unreadable": True},
+    {"surface": "official-market-row"},
+    {"platform_id": "300998"},
+    {"instrument_id": "300999.SH"},
+    {"code": "SH.300999"},
+    {"market": "SZ"},
+    {"old_frame": True},
+], ids=["old-day", "early-update", "after-frame", "unreadable", "list",
+        "platform-id", "instrument-id", "code", "market", "previous-evening-frame"])
+def test_stock_held_rejects_bad_evidence_without_consuming_the_day(
+    host,  # noqa: F811
+    invalid,
+):
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    day = "2026-12-15"
+    host.tick("2026-12-14T16:00:00")
+    old_source = {}
+    if invalid.get("old_frame"):
+        tick_visible_wechat(host, "2026-12-14T23:00:00")
+        command = capture_command(host.actions.events[-1][1])
+        at = "2026-12-14T23:05:00+08:00"
+        frame = frame_record(capture_inbox(command), "previous.png", b"previous", at)
+        [staged] = stage_capture(host, command, [frame], at)["records"]
+        old_source = {"source": staged["path"], "frame_sha256": frame["sha256"]}
+    tick_visible_wechat(host, "2026-12-15T08:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    frame_at = "2026-12-15T08:05:00+08:00"
+    submitted = "2026-12-15T08:07:00+08:00"
+    frame = frame_record(capture_inbox(command), "stock.png", b"stock detail", frame_at)
+    [staged] = stage_capture(host, command, [frame], submitted)["records"]
+    row = stock_held_row(submitted, source=staged["path"]) | {
+        "frame_sha256": frame["sha256"],
+    }
+
+    def submit(value, error=None):
+        return host.skill("held", {"observed_at": submitted, "observations": [value]},
+                          raw_sources=True, expected_error=error)
+
+    before = daily_class_store.inspect_capture_watermark(reports, evidence, day)
+    submit(row | (old_source or invalid), "invalid stock held observation")
+    assert daily_class_store.inspect_capture_watermark(reports, evidence, day) == before
+    assert submit(row)["status"] == "updated"
+    capture = daily_class_store.read_committed_capture(reports, evidence, day)
+    [record] = capture["pool"]["held_observations"]
+    assert record["surface"] == "official-detail"
+    assert record["instrument_id"] == "300999.SZ" and record["code"] == "SZ.300999"
+    assert capture["watermark"]["held_revision"] == 1
+
+
 @pytest.mark.parametrize("invalid", [
     {"platform_id": "ETH", "instrument_id": "ETH"},
     {"platform_id": "SOL-USDT", "instrument_id": "SOL-USDT"},

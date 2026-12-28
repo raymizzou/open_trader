@@ -72,7 +72,11 @@ from trend_v3.daily_class_store import (  # noqa: E402
     sync_classes,
     validate_class_snapshot,
 )
-from trend_v3.held_watch import read_held_watch  # noqa: E402
+from trend_v3.held_watch import (  # noqa: E402
+    CN_STOCK_MARKETS,
+    cn_held_data_date,
+    read_held_watch,
+)
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -91,6 +95,7 @@ from trend_v3.paper_authority import (  # noqa: E402
 from trend_v3.paper_evidence import (  # noqa: E402
     BRIDGE_MARKETS,
     TEMPERATURES,
+    a_share_symbol,
     group_counts,
     option_series_opening_eligible,
     parent_temperature_direction_ok,
@@ -6788,6 +6793,19 @@ def held_command(home, root, args, slot, launched, payload, observed):
                 and temperature in TEMPERATURES
             ):
                 raise ValueError("invalid crypto held observation")
+        cn_stock = market in CN_STOCK_MARKETS and item["instrument_type"] == "stock"
+        if cn_stock:
+            exchange, symbol = a_share_symbol(market, item["platform_id"])
+            if not (
+                market == "CN" and symbol == item["platform_id"]
+                and item["instrument_id"] == f"{symbol}.{exchange}"
+                and item["code"] == f"{exchange}.{symbol}"
+                and item.get("surface") == "official-detail"
+                and temperature in TEMPERATURES
+                and data_date == cn_held_data_date(args.day)
+                and market_component_floor("CN", data_date) <= updated
+            ):
+                raise ValueError("invalid stock held observation")
         records.append(select_fields(item, (
             *IDENTITY, "name", "code", "platform_id", "temperature_unreadable",
             "temperature", "strength", "frame_sha256", "source",
@@ -6797,7 +6815,7 @@ def held_command(home, root, args, slot, launched, payload, observed):
             "signals": sorted(set(signals)), "complete": True,
             "capture_slot": slot.isoformat(), "capture_launch": args.launch,
             "frame_schema": 2,
-        } | ({"surface": "official-detail"} if crypto else {}))
+        } | ({"surface": "official-detail"} if crypto or cn_stock else {}))
 
     def verify_authority_and_frames():
         authorize_live_capture_write(home, root, args, slot, observed)
@@ -6813,6 +6831,14 @@ def held_command(home, root, args, slot, launched, payload, observed):
                 <= instant(record["observed_at"])
             ):
                 raise ValueError("invalid crypto held observation frame time")
+            if record["market"] == "CN" and record["instrument_type"] == "stock":
+                frame_at = instant(frame["observed_at"])
+                if not (
+                    frame_at.date().isoformat() == args.day
+                    and instant(record["updated_at"]) <= frame_at
+                    <= instant(record["observed_at"])
+                ):
+                    raise ValueError("invalid stock held observation frame time")
 
     verify_authority_and_frames()
     return record_held_observations(

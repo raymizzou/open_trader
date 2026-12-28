@@ -342,8 +342,13 @@ def hourly_prompt(
         "只下钻返回的 candidates，逐一提交 members 和同轮现场 JSON。"
         "本轮主采集后在小时命令后加 `held-watch`，"
         "母榜无变化、没有候选或 BTC 未采完也执行。"
-        "返回 skip 时记录原因。否则按搜索词打开官方详情页，从页面实读代码、数据日、"
-        "更新时间、温度和标签；用 capture-frames 登记画面，再用 held 提交。"
+        "返回 skip 时记录原因。否则按搜索词打开官方详情页。A 股按 6 位代码搜索，"
+        "只打开唯一且属于 A 股的结果。画面须显示搜索框代码、名称、数据日、温度、标签"
+        "和页脚更新时间。A 股的 platform_id、instrument_id、code 分别填"
+        " 6 位代码、代码.SH/SZ、SH/SZ.代码，market 填 CN，instrument_type 填 stock。"
+        "用 capture-frames 登记实际画面，再用 held 逐品种提交。"
+        "一个被拒收继续下一个，登录或安全暂停按原规则停手。"
+        "港股、美股和反向 ETF 持仓取证仍暂停。"
         "只用本轮已授权视觉来源，零 API、零核价，不修改收藏。"
     )
 
