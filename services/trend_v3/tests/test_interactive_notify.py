@@ -103,12 +103,15 @@ def test_order_notice_retries_failed_post_with_same_uuid(tmp_path, expired_click
     http = FlakyHTTP()
     notifier = make_notifier(
         tmp_path, http, post_json=http.post, inspect_report=lambda _: report,
+        order_receipts=lambda *_, **__: [],
     )
 
     with pytest.raises(NotificationError):
         if expired_click:
             notifier.notify_rejected_click(
-                {"report_date": DAY, "item_id": item["item_id"]}, NOW, reason,
+                {"report_date": DAY, "plan_id": report["plan_id"],
+                 "item_id": item["item_id"]},
+                NOW, reason,
             )
         else:
             notifier.notify_orders(report, now=NOW)

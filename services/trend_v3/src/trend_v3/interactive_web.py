@@ -456,7 +456,8 @@ class Supervisor:
                         self._log_once("模拟盘计划检查", previous)
                     else:
                         self.maintenance_errors.discard(("模拟盘计划检查", previous))
-                for date, inspection in inspections.items():
+                for date in sorted(active_days | {previous}):
+                    inspection = inspections.get(date, dict(report_date=date, items=[]))
                     try:
                         self.notifier.notify_orders(inspection, now=now)
                     except Exception:
@@ -464,7 +465,8 @@ class Supervisor:
                     else:
                         self.maintenance_errors.discard(("飞书委托消息", date))
                     try:
-                        self.notifier.notify_if_needed(inspection, now=now)
+                        if date in inspections:
+                            self.notifier.notify_if_needed(inspection, now=now)
                     except Exception:
                         self._log_once("飞书审批卡维护", date)
                     else:

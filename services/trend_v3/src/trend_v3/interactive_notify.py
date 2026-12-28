@@ -502,7 +502,7 @@ class InteractiveNotificationStore:
 class FeishuReportNotifier:
     def __init__(
         self, config, signer, *, post_json=None, request_json=None, inspect_report=None,
-        clock=None,
+        clock=None, order_receipts=None,
     ):
         self.config = config
         self.signer = signer
@@ -516,6 +516,7 @@ class FeishuReportNotifier:
         self.inspect_report = inspect_report
         owner = getattr(inspect_report, "__self__", None)
         self.clock = clock or getattr(owner, "clock", None)
+        self.order_receipts = order_receipts or getattr(owner, "order_receipts", None)
         if request_json is None and post_json is not None:
             try:
                 signature(post_json).bind(None, None, None, None, method="PATCH")
@@ -627,38 +628,34 @@ class FeishuReportNotifier:
             for identity in tuple(self.pending_order_notices):
                 self._post_order_notice(identity)
         date = inspection["report_date"]
-        for item in inspection["items"]:
-            approved = item.get("approved_at")
-            if not approved:
-                continue
-            key = (date, item["item_id"], item.get("attempt_token") or approved)
-            if item.get("submitted_at"):
+        for item in self.order_receipts(date) if self.order_receipts else ():
+            if item["submitted_at"]:
+                key = (date, item["item_id"], item["attempt_token"])
                 self._notify_order(key, "已发送委托", item)
                 if item["state"] == "filled":
                     self._notify_order(key, "已成交", item)
-            elif (
+        for item in inspection["items"]:
+            if (approved := item.get("approved_at")) and (
                 item["state"] in {"blocked", "failed"} and not item.get("attempt_token")
             ):
+                key = (date, item["item_id"], approved)
                 self._notify_order(key, "没有下单成功", item, item.get("reason_text"))
 
-    def notify_rejected_click(self, value, clicked_at, reason, *, known_unsent=False):
-        date = value["report_date"]
-        item = {}
-        if self.inspect_report:
-            try:
-                report = self.inspect_report(date)
-            except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
-                pass
-            else:
-                item = next(
-                    (row for row in report["items"]
-                     if row.get("item_id") == value["item_id"]), {},
-                )
-        key = (date, value["item_id"], clicked_at.isoformat())
-        if item.get("submitted_at") or item.get("attempt_token"):
-            return
-        title = "没有下单成功" if item or known_unsent else "委托状态待核"
-        self._notify_order(key, title, item, reason)
+    def notify_rejected_click(self, value, clicked_at, reason):
+        date, item_id = value["report_date"], value["item_id"]
+        title, item = "委托状态待核", {}
+        try:
+            if self.order_receipts:
+                if self.order_receipts(date, plan_id=value["plan_id"], item_id=item_id):
+                    return
+                title = "没有下单成功"
+            if self.inspect_report:
+                item = next((row for row in self.inspect_report(date)["items"]
+                             if (row.get("plan_id"), row.get("item_id"))
+                             == (value.get("plan_id"), item_id)), {})
+        except (BrokerUnavailable, KeyError, OSError, ValueError, sqlite3.Error):
+            pass
+        self._notify_order((date, item_id, clicked_at.isoformat()), title, item, reason)
 
     def _notify_order(self, key, title, item, reason=None):
         identity = ("order-notice", *key, title)

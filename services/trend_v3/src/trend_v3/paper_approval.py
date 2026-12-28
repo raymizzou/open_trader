@@ -11,7 +11,7 @@ import os
 import re
 import stat
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from hashlib import sha256
@@ -26,6 +26,7 @@ from uuid import uuid4
 from . import paper_cli
 from .class_versions import same_class_version, same_scan_version
 from .collection_recovery import daily_pool_has_records, load_daily_pool
+from .kelly_paper_source import frozen_report
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -1183,12 +1184,10 @@ class ApprovalService:
                     "reason_text": PAPER_REASONS.get(reason, "原持仓或退出条件待核"),
                 }
 
-    def _line_item(self, entry, store, plan, line, approvals, now):
-        item_id = line["item"]
-        opens = instant(line["opens_at"])
+    @staticmethod
+    def _order_fields(plan, line, inverse):
         crypto = line.get("contract_type") == "PERPETUAL"
         long = line["direction"] == "long"
-        inverse = hk_inverse_order(line)
         if line.get("action") in EXIT_ACTIONS:
             side = "平多" if long else "平空"
             if line.get("exit_kind") == "trim-third":
@@ -1218,14 +1217,11 @@ class ApprovalService:
                     "timezone",
                 )
             },
-            "item_id": item_id,
+            "item_id": line["item"],
             "plan_id": plan["id"],
-            "is_preopen": now < opens,
             "route_label": "Binance Demo USDS-M 1x" if crypto else "Futu SIMULATE",
             "direction_label": direction,
         }
-        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
-            result["execution_window_end"] = cutoff.isoformat()
         if not result["unit"]:
             result["unit"] = (
                 line["code"].removeprefix("CC.").removesuffix("USDT")
@@ -1234,6 +1230,14 @@ class ApprovalService:
                 if line["product"] == "future"
                 else "股"
             )
+        return result
+
+    def _line_item(self, entry, store, plan, line, approvals, now):
+        item_id, opens = line["item"], instant(line["opens_at"])
+        inverse = hk_inverse_order(line)
+        result = self._order_fields(plan, line, inverse) | {"is_preopen": now < opens}
+        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
+            result["execution_window_end"] = cutoff.isoformat()
         approved = approvals.get(item_id)
         decision = entry.decision(store, plan["id"], line)
         if approved is not None and quantity_decimal(approved["quantity"]) == 0:
@@ -1653,6 +1657,45 @@ class ApprovalService:
         if refresh and changed:
             self.refresh_report(report_day, now=now)
         return outcomes
+
+    def order_receipts(self, report_day, *, plan_id=None, item_id=None):
+        """Read every attempt for the report day, even after its plan retires."""
+        with readonly_store(self.database) as store:
+            if store is None:
+                return []
+            store.row_factory = Row
+            rows = store.execute(
+                """SELECT a.*, p.body, d.submitted_at FROM attempts a
+                   JOIN plans p ON p.id = a.plan
+                   LEFT JOIN attempt_dispatches d ON d.token = a.token
+                   WHERE p.report_day = ? AND a.plan = COALESCE(?, a.plan)
+                     AND a.item = COALESCE(?, a.item) ORDER BY a.rowid""",
+                (report_day, plan_id, item_id),
+            ).fetchall()
+        receipts, names = [], {}
+        for row in rows:
+            plan = json.loads(row["body"])
+            line = {line["item"]: line for line in plan["lines"]}[row["item"]]
+            code, paths = line["code"], line.get("observation_paths", ())
+            if paths and row["plan"] not in names:
+                names[row["plan"]] = {}
+                with suppress(OSError, ValueError, KeyError, TypeError):
+                    frozen = frozen_report(
+                        self.config.data_root, report_day, plan["report_version"],
+                        plan["report_context"]["release"],
+                    )
+                    if frozen.matches(plan):
+                        names[row["plan"]] = {
+                            path: asset.get("name") for path, *_, asset in
+                            bridge_projection(frozen.projection)}
+            plan_names = names.get(row["plan"], {})
+            name = next((plan_names[p] for p in paths if plan_names.get(p)), code)
+            receipts.append(self._order_fields(plan, line, hk_inverse_order(line))
+                            | self._receipt(row, line) | {
+                "name": name, "is_exit": line.get("action") in EXIT_ACTIONS,
+                "quantity": row["quantity"], "submitted_at": row["submitted_at"],
+            })
+        return receipts
 
     def _pending_receipts(self, report_day):
         with readonly_store(self.database) as store:

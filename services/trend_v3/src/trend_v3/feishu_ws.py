@@ -674,9 +674,7 @@ class FeishuCardActionHandler:
             LOGGER.warning("Feishu card decision could not complete (%s)", date)
         if approving and rejected is not None and self.notifier is not None:
             try:
-                self.notifier.notify_rejected_click(
-                    value, received_at, rejected, known_unsent=card_updated,
-                )
+                self.notifier.notify_rejected_click(value, received_at, rejected)
             except (NotificationError, OSError, ValueError, sqlite3.Error):
                 LOGGER.warning("Could not report the rejected click (%s)", date)
         if not card_updated:

@@ -513,7 +513,9 @@ def test_e4_order_notification_reports_sent_then_filled_once(tmp_path, preopen_b
     # Use the retained fake SDK's pending order response until the market opens.
     sdk.place_order = OpenD.place_order.__get__(sdk)
     feishu = FeishuHTTP()
-    notifier = make_notifier(tmp_path, feishu)
+    notifier = make_notifier(
+        tmp_path, feishu, post_json=feishu.post, inspect_report=service.inspect_report,
+    )
     assert service.decide(**request)["item"]["state"] == "active"
     stock = items(service.inspect_report(DAY))["US.ABC"]
     for _ in range(2):
@@ -538,13 +540,87 @@ def test_e4_order_notification_reports_sent_then_filled_once(tmp_path, preopen_b
     assert all(field in filled["content"] for field in (
         stock["name"], "US.ABC", "做多", f"数量 {stock['quantity']}", "成交均价 20",
     ))
-    make_notifier(tmp_path, feishu).notify_orders(
+    make_notifier(
+        tmp_path, feishu, post_json=feishu.post, inspect_report=service.inspect_report,
+    ).notify_orders(
         service.inspect_report(DAY), now=now.at
     )
     assert [row["uuid"] for row in feishu.messages] == [
         sent["uuid"], filled["uuid"],
     ] * 2
     assert service.dispatch_due_openings(DAY) == [] and len(sdk.writes) == 1
+
+
+
+@pytest.mark.parametrize("fill_after_midnight", [False, True])
+def test_order_notices_survive_report_revision(
+    tmp_path, preopen_buy, fill_after_midnight,
+):
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+    from test_paper_entry import OpenD
+
+    from trend_v3.interactive_web import Supervisor, report_days
+
+    now, sdk, service, request = preopen_buy
+    sdk.place_order = OpenD.place_order.__get__(sdk)
+    original = service.inspect_report(DAY)
+    stock = items(original)["US.ABC"]
+    feishu = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, feishu, request_json=feishu.request,
+        inspect_report=service.inspect_report,
+    )
+
+    def maintain():
+        supervisor = Supervisor(service, startup_pin="fixture", notifier=notifier)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+        supervisor._maintain()
+
+    if fill_after_midnight:
+        assert notifier.notify_if_needed(original, now=now.at) == "om_1"
+    assert service.decide(**request)["item"]["state"] == "active"
+    [order] = sdk.writes
+    if fill_after_midnight:
+        maintain()
+        assert sum("已发送委托" in row["content"] for row in feishu.messages) == 1
+
+    now.at += timedelta(minutes=1)
+    publish_fixture(
+        tmp_path, prepare_exits(service.config.data_root, now.at, "v03", []),
+    )
+    newer = service.inspect_report(DAY)
+    assert newer["revision"] == "v03"
+    assert stock["item_id"] not in {item.get("item_id") for item in newer["items"]}
+    assert not any(item["code"] == "US.ABC" for item in newer["items"])
+
+    if fill_after_midnight:
+        maintain()
+        assert not notifier.store.sent_parts(DAY)
+        now.at = OPEN + timedelta(hours=3)
+        assert DAY not in report_days(service, now.at)
+    else:
+        now.at = OPEN + timedelta(seconds=1)
+    sdk.history = [order | {
+        "order_id": "paper-a", "order_status": "FILLED_ALL",
+        "dealt_qty": order["qty"], "dealt_avg_price": "20",
+    }]
+    maintain()
+    posted = len(feishu.messages)
+    maintain()
+    assert len(feishu.messages) == posted
+    notices = [
+        row["content"] for row in feishu.messages
+        if "已发送委托" in row["content"] or "已成交" in row["content"]
+    ]
+    sent, filled = notices
+    assert "已发送委托" in sent and "已成交" in filled
+    assert stock["name"] != stock["code"]
+    for notice in notices:
+        assert all(value in notice for value in (
+            stock["name"], "US.ABC", "做多", f"数量 {stock['quantity']}",
+        ))
+    assert "成交均价 20" in filled
+    assert sdk.writes == [order]
 
 
 @pytest.mark.parametrize("delay", [timedelta(minutes=9), timedelta(minutes=10)])

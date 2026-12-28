@@ -567,7 +567,10 @@ def test_supervisor_notifies_filled_us_order_on_previous_taipei_report_day(tmp_p
         tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
     )
     http = CardHTTP()
-    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
     plan = service.inspect_report(DAY)
     assert notifier.notify_if_needed(plan, now=clock.now) == "om_1"
     next_day = (datetime.fromisoformat(DAY) + timedelta(days=1)).date()

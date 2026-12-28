@@ -528,9 +528,14 @@ def test_card_ack_precedes_order_and_updates_receipt_without_duplicate(
 
 @pytest.mark.parametrize("already_submitted", [False, True])
 def test_accepted_click_reports_card_retired_while_queued(tmp_path, already_submitted):
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
     from trend_v3.feishu_ws import FeishuCardActionHandler
 
-    service, _, broker = approval_case(tmp_path)
+    clock = SimpleNamespace(now=NOW)
+    service, _, broker = approval_case(tmp_path, clock=lambda: clock.now)
     service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
     http = CardHTTP()
     notifier = make_notifier(
@@ -544,7 +549,15 @@ def test_accepted_click_reports_card_retired_while_queued(tmp_path, already_subm
 
     def retire_after_acceptance(ack):
         assert ack_toast(ack)["type"] == "info"
-        notifier.retire_superseded_cards(DAY, "v03", now=NOW)
+        clock.now += timedelta(seconds=1)
+        publish_fixture(
+            tmp_path, prepare_exits(service.config.data_root, clock.now, "v03", []),
+        )
+        newer = service.inspect_report(DAY)
+        assert newer["revision"] == "v03"
+        assert all(row.get("item_id") != item["item_id"] for row in newer["items"])
+        assert not any(row["code"] == item["code"] for row in newer["items"])
+        notifier.retire_superseded_cards(DAY, newer["revision"], now=clock.now)
         assert not notifier.store.confirms_action(
             DAY, inspection["revision"], inspection["plan_id"], "om_1", item["item_id"],
         )
@@ -562,12 +575,12 @@ def test_accepted_click_reports_card_retired_while_queued(tmp_path, already_subm
         assert handler.wait_idle()
     if already_submitted:
         assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
-        assert not any("没有下单成功" in row["content"] for row in http.messages)
+        assert len(http.messages) == 1
         return
     assert binance_writes(broker) == []
     _, notice = http.messages
     assert all(text in notice["content"] for text in (
-        "没有下单成功", "CC.BTCUSDT", "卡片已更新", "请在新卡上操作",
+        "没有下单成功", "卡片已更新", "请在新卡上操作",
     ))
 
 
@@ -601,18 +614,17 @@ def test_reconcile_error_after_submission_does_not_announce_failure(
                             if path == "/fapi/v1/order")
         unavailable()
 
-    def attempt_without_stamp(date):
-        report = service.inspect_report(date)
-        [row] = report["items"]
+    def attempt_without_stamp(date, **item_filter):
+        [row] = service.order_receipts(date, **item_filter)
         assert row["attempt_token"]
-        return report | {"items": [row | {"submitted_at": None, "state": "failed"}]}
+        return [row | {"submitted_at": None, "state": "failed"}]
 
     with monkeypatch.context() as scoped:
         scoped.setattr(PaperEntry, "reconcile", fail_after_order)
         if status == "unavailable":
-            scoped.setattr(notifier, "inspect_report", unavailable)
+            scoped.setattr(notifier, "order_receipts", unavailable)
         elif status == "attempt-only":
-            scoped.setattr(notifier, "inspect_report", attempt_without_stamp)
+            scoped.setattr(notifier, "order_receipts", attempt_without_stamp)
         with FeishuCardActionHandler(service, notifier) as handler:
             handler.handle(action_frame(request_for(item, inspection)), lambda _: None)
             assert handler.wait_idle()
@@ -621,7 +633,9 @@ def test_reconcile_error_after_submission_does_not_announce_failure(
     if status != "unavailable":
         assert len(http.messages) == 1
         if status == "attempt-only":
-            notifier.notify_orders(attempt_without_stamp(DAY), now=NOW)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(notifier, "order_receipts", attempt_without_stamp)
+                notifier.notify_orders(service.inspect_report(DAY), now=NOW)
             assert len(http.messages) == 1
     else:
         _, pending = http.messages
