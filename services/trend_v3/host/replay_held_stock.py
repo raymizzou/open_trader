@@ -25,6 +25,8 @@ from replay_held import (
     capture_day,
     click_feishu_button,
     configure_feishu,
+    exit_rows,
+    holding_rows,
     maintenance_tick,
     rows,
 )
@@ -232,6 +234,25 @@ def play(saved, pin, output):
         exits = report.selection["held_exits"]["rows"]
         assert {row["code"]: row["state"] for row in exits} == expected, exits
 
+    def check_holdings_html(day, pending):
+        dom = Parser((reports / f"{day}.html").read_text()).root
+        # The symbol is the direct cell text. An optional child displays heat.
+        symbols = [
+            "".join(part for part in cells[0].children if isinstance(part, str)).strip()
+            for cells in holding_rows(dom)
+        ]
+        assert sorted(symbols) == sorted(code.split(".")[1] for code in CODES), (
+            day, "HTML holdings", symbols,
+        )
+        pending_codes = set()
+        for row in exit_rows(dom):
+            code, _, status = row.text().partition(" · ")
+            if status.startswith("退出待核"):
+                pending_codes.add(code)
+        assert pending_codes == set(pending), (
+            day, "HTML 退出待核", pending_codes, pending,
+        )
+
     def check_no_exit_card(day):
         count = len(feishu.sent)
         maintenance_tick(supervisor)
@@ -297,6 +318,7 @@ def play(saved, pin, output):
         revision = publish(OPEN_DAY, owner, revision)
         check_exits(OPEN_DAY, revision, dict.fromkeys(CODES, "clear"))
         check_no_exit_card(OPEN_DAY)
+        check_holdings_html(OPEN_DAY, ())
         check_orders("BUY", CODES)
         check_orders("SELL", ())
         check(OPEN_DAY, "clear")
@@ -307,6 +329,7 @@ def play(saved, pin, output):
         revision = publish(CLOSE_DAY, owner)
         check_exits(CLOSE_DAY, revision, dict.fromkeys(CODES, "pending"))
         check_no_exit_card(CLOSE_DAY)
+        check_holdings_html(CLOSE_DAY, CODES)
         check_orders("SELL", ())
         check(CLOSE_DAY, "pending")
 
@@ -319,6 +342,7 @@ def play(saved, pin, output):
         count = len(feishu.sent)
         maintenance_tick(supervisor)
         inspection = inspect(CLOSE_DAY)
+        check_holdings_html(CLOSE_DAY, CODES[3:])
         buttons = card_buttons(feishu, inspection)
         assert inspection["revision"] == revision
         assert set(buttons) == {
@@ -348,6 +372,7 @@ def play(saved, pin, output):
         count = len(feishu.sent)
         maintenance_tick(supervisor)
         inspection = inspect(CLOSE_DAY)
+        check_holdings_html(CLOSE_DAY, ())
         new_buttons = card_buttons(feishu, inspection)
         replacement = new_buttons[first, "approve"]
         assert replacement[0] in {mid for mid, _ in feishu.sent[count:]}
@@ -383,11 +408,11 @@ def play(saved, pin, output):
 
         now = datetime.fromisoformat(f"{CLOSE_DAY}T09:31:00+08:00")
         maintenance_tick(supervisor)
-        for code in CODES[1:3]:
+        for index, code in enumerate(CODES[1:3], start=2):
             button = card_buttons(feishu, inspect(CLOSE_DAY))[code, "approve"]
             assert button[0] == new_buttons[code, "approve"][0], code
             approve(button)
-        check_orders("SELL", CODES[:3])
+            check_orders("SELL", CODES[:index])
         check(CLOSE_DAY, "intraday")
 
         maintenance_tick(supervisor)

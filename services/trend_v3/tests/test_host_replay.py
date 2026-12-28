@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import sqlite3
 from contextlib import closing
 from copy import deepcopy
@@ -987,32 +988,40 @@ def test_held_replay_missing_required_evidence_is_incomplete(replay, missing):
     assert replay.exit_code([], replay.held_replay_problems(rows, 1)) == 2
 
 
+def assert_public_fixture(value):
+    if isinstance(value, dict):
+        assert not value.keys() & {
+            "launch", "launch_receipt", "account", "account_id", "credentials",
+            "session", "ledger", "holdings", "positions", "home", "root",
+            "order_id",
+        }
+        for nested in value.values():
+            assert_public_fixture(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            assert_public_fixture(nested)
+    elif isinstance(value, str):
+        assert not value.startswith(("/Users/", "/home/", "/private/", "~/", "file://"))
+
 def test_held_replay_inputs_are_public_capture_text(replay):
     fixture = replay.read(ENTRY.with_name("replay_held.json"))
     assert [day["day"] for day in fixture["days"]] == [
         "2026-12-24", "2026-12-25", "2026-12-26",
     ]
 
-    def examine(value):
-        if isinstance(value, dict):
-            assert not value.keys() & {
-                "launch", "launch_receipt", "account", "account_id", "credentials",
-                "session", "ledger", "holdings", "positions", "home", "root",
-                "order_id",
-            }
-            for nested in value.values():
-                examine(nested)
-        elif isinstance(value, list):
-            for nested in value:
-                examine(nested)
-        elif isinstance(value, str):
-            assert not value.startswith(("/Users/", "/home/", "/private/", "~/", "file://"))
-
     for day in fixture["days"]:
         kinds = [row["kind"] for row in day["submissions"]]
         assert kinds.count("board_observations") == 1
         assert "crypto_page_observations" in kinds
-    examine(fixture)
+    assert_public_fixture(fixture)
+
+
+def test_stock_held_replay_inputs_contain_only_synthetic_identifiers(replay):
+    path = ENTRY.with_name("replay_held_stock.json")
+    assert_public_fixture(replay.read(path))
+    identifier = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{24,}"
+    if re.search(identifier, path.read_text(), re.IGNORECASE):
+        pytest.fail("UUID or long hex identifier in stock fixture", pytrace=False)
 
 
 def test_stock_held_replay_requires_every_checkpoint_and_first_card_time(replay):

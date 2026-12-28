@@ -1,6 +1,6 @@
 {
  "source": "Public board text cropped from the 12-24 repository fixture and the 12-25 export before 08:05. Original stock currency fields are untouched.",
- "synthetic": "Held detail readings, placeholder frames, simulation account, orders, positions and prices are synthetic.",
+ "synthetic": "Capture identifiers, held detail readings, placeholder frames, simulation account, orders, positions and prices are synthetic.",
  "days": [
   {
    "day": "2026-12-24",
@@ -11,23 +11,23 @@
      "group": "金融资产",
      "options": [],
      "frames": {
-      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png": {
-       "id": "53c392b8d9dbcffa83e2d8be",
+      "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-002.png": {
+       "id": "fixture-003",
        "suffix": ".png",
        "observed_at": "2026-12-23T16:02:37.151+08:00"
       },
-      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png": {
-       "id": "3384d775b946768884c7d490",
+      "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png": {
+       "id": "fixture-005",
        "suffix": ".png",
        "observed_at": "2026-12-23T16:02:37.574+08:00"
       },
-      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png": {
-       "id": "16671aa92d4e3eccda3eb953",
+      "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png": {
+       "id": "fixture-007",
        "suffix": ".png",
        "observed_at": "2026-12-23T16:02:38.405+08:00"
       },
-      "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png": {
-       "id": "d2d469612365763a04bc5ff1",
+      "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png": {
+       "id": "fixture-009",
        "suffix": ".png",
        "observed_at": "2026-12-23T16:02:37.989+08:00"
       }
@@ -40,11 +40,11 @@
       "page_timestamp": "12/23 16:00",
       "page_time_iso": "2026-12-23T16:00:00+08:00",
       "page_indicator": "green",
-      "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png",
-      "head_evidence": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#金融资产(23)",
+      "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png",
+      "head_evidence": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#金融资产(23)",
       "header_count": 23,
       "tail_seen": true,
-      "tail_evidence": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#BTC后为全国房产(8)",
+      "tail_evidence": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-002.png#BTC后为全国房产(8)",
       "rows": [
        {
         "name": "美元",
@@ -54,7 +54,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#美元"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#美元"
        },
        {
         "name": "在岸人民币",
@@ -64,7 +64,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#在岸人民币"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#在岸人民币"
        },
        {
         "name": "中国国债期货",
@@ -74,7 +74,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#中国国债期货"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#中国国债期货"
        },
        {
         "name": "未上市公司",
@@ -84,7 +84,7 @@
         "signals": [],
         "row_date": "2026-12-07",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#未上市公司"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#未上市公司"
        },
        {
         "name": "金融期货",
@@ -94,7 +94,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#金融期货"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#金融期货"
        },
        {
         "name": "美股",
@@ -104,7 +104,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#美股"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#美股"
        },
        {
         "name": "老登资产代表",
@@ -114,7 +114,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": "green",
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-582bb336af8c47bf871264e242786a48.png#老登资产代表"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-004.png#老登资产代表"
        },
        {
         "name": "现金",
@@ -124,7 +124,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#现金"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#现金"
        },
        {
         "name": "美国ETF",
@@ -134,7 +134,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#美国ETF"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#美国ETF"
        },
        {
         "name": "原油",
@@ -144,7 +144,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#原油"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#原油"
        },
        {
         "name": "全球股指",
@@ -154,7 +154,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#全球股指"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#全球股指"
        },
        {
         "name": "美国国债",
@@ -164,7 +164,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#美国国债"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#美国国债"
        },
        {
         "name": "韩国KOSPI200",
@@ -176,7 +176,7 @@
         ],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-dead6a71f8c0484a963f7671e249b94d.png#韩国KOSPI200"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-008.png#韩国KOSPI200"
        },
        {
         "name": "A股",
@@ -186,7 +186,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": "green",
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#A股"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#A股"
        },
        {
         "name": "ETF基金",
@@ -196,7 +196,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": "green",
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#ETF基金"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#ETF基金"
        },
        {
         "name": "股指期权",
@@ -206,7 +206,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#股指期权"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#股指期权"
        },
        {
         "name": "REITs",
@@ -216,7 +216,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": "green",
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#REITs"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#REITs"
        },
        {
         "name": "商品期货",
@@ -226,7 +226,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#商品期货"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#商品期货"
        },
        {
         "name": "港股",
@@ -236,7 +236,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#港股"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#港股"
        },
        {
         "name": "可转债",
@@ -246,7 +246,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-6223fc6734434cb488172f243432576f.png#可转债"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-006.png#可转债"
        },
        {
         "name": "香港ETF",
@@ -256,7 +256,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#香港ETF"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-002.png#香港ETF"
        },
        {
         "name": "黄金",
@@ -266,7 +266,7 @@
         "signals": [],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#黄金"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-002.png#黄金"
        },
        {
         "name": "BTC",
@@ -278,7 +278,7 @@
         ],
         "row_date": "2026-12-22",
         "indicator": null,
-        "source": "capture-frames/2026-12-24-20261223T1600-99a6228610a44941b46c8c0f7d97a051-2b790ade6dfa44309c572cc70e32e831.png#BTC"
+        "source": "capture-frames/2026-12-24-20261223T1600-fixture-001-fixture-002.png#BTC"
        }
       ]
      }
@@ -289,23 +289,23 @@
      "group": "金融资产",
      "options": [],
      "frames": {
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png": {
-       "id": "e4fa0d25161461b17c439dd9",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png": {
+       "id": "fixture-012",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:01:46.068+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png": {
-       "id": "45e2eeae073e73d99de9cf8c",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png": {
+       "id": "fixture-014",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:02:17.577+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png": {
-       "id": "263c949be1124924b0eb321b",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png": {
+       "id": "fixture-016",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:02:23.426+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png": {
-       "id": "8125cb89ed9128312d1a3f1d",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png": {
+       "id": "fixture-018",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:02:18.249+08:00"
       }
@@ -318,7 +318,7 @@
       "page_timestamp": "12/24 09:30",
       "page_time_iso": "2026-12-24T09:30:00+08:00",
       "page_indicator": "green",
-      "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png",
+      "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png",
       "header_count": 23,
       "rows": [
        {
@@ -331,7 +331,7 @@
          "温转热"
         ],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-1"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-1"
        },
        {
         "name": "在岸人民币",
@@ -341,7 +341,7 @@
         "indicator": "green",
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-2"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-2"
        },
        {
         "name": "中国国债期货",
@@ -351,7 +351,7 @@
         "indicator": "green",
         "signals": [],
         "market": "CFFEX",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-3"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-3"
        },
        {
         "name": "美股",
@@ -361,7 +361,7 @@
         "indicator": "green",
         "signals": [],
         "market": "US",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-4"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-4"
        },
        {
         "name": "老登资产代表",
@@ -371,7 +371,7 @@
         "indicator": "green",
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-5"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-5"
        },
        {
         "name": "未上市公司",
@@ -381,7 +381,7 @@
         "indicator": null,
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-6"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-6"
        },
        {
         "name": "美国ETF",
@@ -391,7 +391,7 @@
         "indicator": "green",
         "signals": [],
         "market": "US",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3d053f9eeef942b5846b473d1fa96feb.png#row-7"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-011.png#row-7"
        },
        {
         "name": "现金",
@@ -401,7 +401,7 @@
         "indicator": "green",
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-8"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-8"
        },
        {
         "name": "金融期货",
@@ -411,7 +411,7 @@
         "indicator": null,
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-9"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-9"
        },
        {
         "name": "原油",
@@ -421,7 +421,7 @@
         "indicator": null,
         "signals": [],
         "market": "INE",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-10"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-10"
        },
        {
         "name": "韩国KOSPI200",
@@ -433,7 +433,7 @@
          "龙头已死"
         ],
         "market": "KR",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-11"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-11"
        },
        {
         "name": "美国国债",
@@ -443,7 +443,7 @@
         "indicator": "green",
         "signals": [],
         "market": "US",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-12"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-12"
        },
        {
         "name": "全球股指",
@@ -453,7 +453,7 @@
         "indicator": "green",
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8596a1d8a42e490eb7e119fce216973d.png#row-13"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-013.png#row-13"
        },
        {
         "name": "港股",
@@ -463,7 +463,7 @@
         "indicator": null,
         "signals": [],
         "market": "HK",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-14"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-14"
        },
        {
         "name": "股指期权",
@@ -473,7 +473,7 @@
         "indicator": null,
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-15"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-15"
        },
        {
         "name": "A股",
@@ -483,7 +483,7 @@
         "indicator": "green",
         "signals": [],
         "market": "CN",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-16"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-16"
        },
        {
         "name": "ETF基金",
@@ -493,7 +493,7 @@
         "indicator": null,
         "signals": [],
         "market": "CN",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-17"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-17"
        },
        {
         "name": "商品期货",
@@ -503,7 +503,7 @@
         "indicator": null,
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-18"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-18"
        },
        {
         "name": "REITs",
@@ -513,7 +513,7 @@
         "indicator": null,
         "signals": [],
         "market": null,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e9562ce01043490d84f2aeb0c3f1d0d8.png#row-19"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-017.png#row-19"
        },
        {
         "name": "香港ETF",
@@ -523,7 +523,7 @@
         "indicator": null,
         "signals": [],
         "market": "HK",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-20"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png#row-20"
        },
        {
         "name": "可转债",
@@ -533,7 +533,7 @@
         "indicator": null,
         "signals": [],
         "market": "CN",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-21"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png#row-21"
        },
        {
         "name": "黄金",
@@ -543,7 +543,7 @@
         "indicator": null,
         "signals": [],
         "market": "SHFE",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-22"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png#row-22"
        },
        {
         "name": "BTC",
@@ -555,11 +555,11 @@
          "龙头已死"
         ],
         "market": "CRYPTO",
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#row-23"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png#row-23"
        }
       ],
       "tail_seen": true,
-      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c6116fbc0a444d5e9961679bf8ae708c.png#BTC-before-next-group"
+      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-015.png#BTC-before-next-group"
      }
     },
     {
@@ -568,178 +568,178 @@
      "group": "老登资产代表",
      "options": [],
      "frames": {
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png": {
-       "id": "f0fc282251c9436a236ffef8",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png": {
+       "id": "fixture-020",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:20.099+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png": {
-       "id": "9b59be01cb07f6d70e35664d",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png": {
+       "id": "fixture-022",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:43.841+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png": {
-       "id": "f5e46f9a2fab8761cce3832e",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png": {
+       "id": "fixture-024",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:55.666+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png": {
-       "id": "c280a84d996dbe12e7861a06",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png": {
+       "id": "fixture-026",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:12.456+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png": {
-       "id": "ba2e411c16aa96b82c341839",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png": {
+       "id": "fixture-028",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:55.014+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png": {
-       "id": "73e0efbe9a19b6d1d672f16a",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png": {
+       "id": "fixture-030",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:49.622+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png": {
-       "id": "01be007eb8f16142bbfd2b82",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png": {
+       "id": "fixture-032",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:25.811+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png": {
-       "id": "aabd8766c11d731bc81380be",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png": {
+       "id": "fixture-034",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:08.544+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png": {
-       "id": "67fece8adb9e693ff31c1874",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-035.png": {
+       "id": "fixture-036",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:15.229+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png": {
-       "id": "a386581491be2e64d839281b",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png": {
+       "id": "fixture-038",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:03.844+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-430af35a4b4c4002a149fb0d77e3bf64.png": {
-       "id": "1ea089610c4718c3f64dd74f",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-039.png": {
+       "id": "fixture-040",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:23.229+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png": {
-       "id": "81bd9c9a7d821de86652255d",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png": {
+       "id": "fixture-042",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:32.081+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-62232699736a4c279ef6751f8f74da5a.png": {
-       "id": "8dd4baa55e4e474e9d64f3e0",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-043.png": {
+       "id": "fixture-044",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:50.727+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-719e79b6fbce4c269869ad133f5eba29.png": {
-       "id": "0f9734140b58511aa774ad32",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-045.png": {
+       "id": "fixture-046",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:13.642+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png": {
-       "id": "53d71655dbb9ba5a9000ebc6",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png": {
+       "id": "fixture-048",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:27.136+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png": {
-       "id": "c81efacc408ca99e4907b9d6",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png": {
+       "id": "fixture-050",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:30.928+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png": {
-       "id": "14dd91817485fb0052f6d500",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png": {
+       "id": "fixture-052",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:37.394+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png": {
-       "id": "74f4cf910a6d3b78783427ed",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png": {
+       "id": "fixture-054",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:26.476+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png": {
-       "id": "a053e9ef914ed4636c8b50e0",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png": {
+       "id": "fixture-056",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:06:01.597+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png": {
-       "id": "0e17a7ee455d6aa5f982dbc7",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-057.png": {
+       "id": "fixture-058",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:06:02.230+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png": {
-       "id": "ebc04123b8c6f7da5e4fd023",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png": {
+       "id": "fixture-060",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:16.229+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png": {
-       "id": "96fe18916011bd002d0e805d",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png": {
+       "id": "fixture-062",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:53.370+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png": {
-       "id": "af6a807be870a1a251691efb",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png": {
+       "id": "fixture-064",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:32.674+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png": {
-       "id": "fa3c92dbc0ca459ca93414f0",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-065.png": {
+       "id": "fixture-066",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:38.053+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png": {
-       "id": "02ac94905a7c6863cdde8ecb",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png": {
+       "id": "fixture-068",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:50.274+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png": {
-       "id": "4925497ffaf333d5a43b3106",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png": {
+       "id": "fixture-070",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:14.553+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png": {
-       "id": "b5cfe6aed7340c43d2d143f0",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png": {
+       "id": "fixture-072",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:44.509+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b73e46744d0b43aa80ca5a8aaa0eecde.png": {
-       "id": "230721d90f74487204e3d028",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-073.png": {
+       "id": "fixture-074",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:26.169+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c029268973fe44baafd93d8223bd7604.png": {
-       "id": "5aace39f442efe4f90cf672a",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-075.png": {
+       "id": "fixture-076",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:55.613+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png": {
-       "id": "4afd9194a8d7e16234d027fc",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-077.png": {
+       "id": "fixture-078",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:09.200+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-db2edc3443fc4873936de243e9ffcd7d.png": {
-       "id": "c1be99c9d75e039a6084644b",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-079.png": {
+       "id": "fixture-080",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:37.700+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png": {
-       "id": "829af64d12ca7855ed169ec2",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png": {
+       "id": "fixture-082",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:04:40.303+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png": {
-       "id": "8ce19854393cffc397ca01fd",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png": {
+       "id": "fixture-084",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:20.765+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png": {
-       "id": "31ce6f0e36bd8ddedf0eb7e2",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-085.png": {
+       "id": "fixture-086",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:05:03.181+08:00"
       },
-      "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png": {
-       "id": "dec1b8b899ef98272477e93e",
+      "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png": {
+       "id": "fixture-088",
        "suffix": ".png",
        "observed_at": "2026-12-24T13:03:43.882+08:00"
       }
@@ -750,10 +750,10 @@
       "page_timestamp": "12/24 07:30",
       "page_time_iso": "2026-12-24T07:30:00+08:00",
       "observed_at": "2026-12-24T13:06:02.230+08:00",
-      "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#section-head",
+      "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png#section-head",
       "member_count": 150,
       "tail_seen": true,
-      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#A-share-tail-and-HK-head + capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#HK-tail",
+      "tail_evidence": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png#A-share-tail-and-HK-head + capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-057.png#HK-tail",
       "section_groups": [
        {
         "name": "A股",
@@ -781,7 +781,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#002032.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png#002032.SZ"
        },
        {
         "instrument_id": "600323.SH",
@@ -798,7 +798,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#600323.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png#600323.SH"
        },
        {
         "instrument_id": "601298.SH",
@@ -816,8 +816,8 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#601298.SH",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-430af35a4b4c4002a149fb0d77e3bf64.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png#601298.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-039.png#data-date"
        },
        {
         "instrument_id": "600519.SH",
@@ -835,7 +835,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1e83601504b047d48eee049a3913ce98.png#600519.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-025.png#600519.SH"
        },
        {
         "instrument_id": "603766.SH",
@@ -852,7 +852,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603766.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png#603766.SH"
        },
        {
         "instrument_id": "603658.SH",
@@ -869,7 +869,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603658.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png#603658.SH"
        },
        {
         "instrument_id": "300628.SZ",
@@ -885,7 +885,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#300628.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png#300628.SZ"
        },
        {
         "instrument_id": "000598.SZ",
@@ -901,7 +901,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#000598.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png#000598.SZ"
        },
        {
         "instrument_id": "603233.SH",
@@ -919,7 +919,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-31c9fadd1ebb43bd9379a891feb29773.png#603233.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-031.png#603233.SH"
        },
        {
         "instrument_id": "601928.SH",
@@ -936,7 +936,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#601928.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png#601928.SH"
        },
        {
         "instrument_id": "601156.SH",
@@ -952,7 +952,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#601156.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png#601156.SH"
        },
        {
         "instrument_id": "600704.SH",
@@ -968,8 +968,8 @@
          "温转热"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#600704.SH",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-719e79b6fbce4c269869ad133f5eba29.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png#600704.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-045.png#data-date"
        },
        {
         "instrument_id": "000538.SZ",
@@ -988,7 +988,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#000538.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png#000538.SZ"
        },
        {
         "instrument_id": "300979.SZ",
@@ -1005,7 +1005,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7a397196ccfc4ca6bc0247e41bb7527c.png#300979.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-049.png#300979.SZ"
        },
        {
         "instrument_id": "000568.SZ",
@@ -1024,7 +1024,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#000568.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png#000568.SZ"
        },
        {
         "instrument_id": "600887.SH",
@@ -1043,7 +1043,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600887.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png#600887.SH"
        },
        {
         "instrument_id": "600060.SH",
@@ -1060,8 +1060,8 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600060.SH",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-c029268973fe44baafd93d8223bd7604.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png#600060.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-075.png#data-date"
        },
        {
         "instrument_id": "600642.SH",
@@ -1075,7 +1075,7 @@
         "strength": 87,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#600642.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png#600642.SH"
        },
        {
         "instrument_id": "601018.SH",
@@ -1091,7 +1091,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-f1f41994a6584a83bd40cf55ff7ba3af.png#601018.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-087.png#601018.SH"
        },
        {
         "instrument_id": "000683.SZ",
@@ -1108,8 +1108,8 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#000683.SZ",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b73e46744d0b43aa80ca5a8aaa0eecde.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png#000683.SZ",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-073.png#data-date"
        },
        {
         "instrument_id": "600000.SH",
@@ -1123,7 +1123,7 @@
         "strength": 85,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600000.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png#600000.SH"
        },
        {
         "instrument_id": "601816.SH",
@@ -1141,8 +1141,8 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#601816.SH",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-db2edc3443fc4873936de243e9ffcd7d.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png#601816.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-079.png#data-date"
        },
        {
         "instrument_id": "600901.SH",
@@ -1158,7 +1158,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600901.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png#600901.SH"
        },
        {
         "instrument_id": "600600.SH",
@@ -1174,7 +1174,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-908412e4db4b4dc8863118f60fdfb9aa.png#600600.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-059.png#600600.SH"
        },
        {
         "instrument_id": "603195.SH",
@@ -1188,7 +1188,7 @@
         "strength": 83,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#603195.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png#603195.SH"
        },
        {
         "instrument_id": "600809.SH",
@@ -1206,7 +1206,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#600809.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png#600809.SH"
        },
        {
         "instrument_id": "000333.SZ",
@@ -1223,7 +1223,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#000333.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png#000333.SZ"
        },
        {
         "instrument_id": "601216.SH",
@@ -1240,7 +1240,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#601216.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png#601216.SH"
        },
        {
         "instrument_id": "601098.SH",
@@ -1257,8 +1257,8 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-e8c6613a5a3a44b29b3fa74b1edf8f0e.png#601098.SH",
-        "detail_source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-62232699736a4c279ef6751f8f74da5a.png#data-date"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-081.png#601098.SH",
+        "detail_source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-043.png#data-date"
        },
        {
         "instrument_id": "600018.SH",
@@ -1275,7 +1275,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600018.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png#600018.SH"
        },
        {
         "instrument_id": "002415.SZ",
@@ -1293,7 +1293,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#002415.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png#002415.SZ"
        },
        {
         "instrument_id": "600968.SH",
@@ -1310,7 +1310,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600968.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png#600968.SH"
        },
        {
         "instrument_id": "601825.SH",
@@ -1327,7 +1327,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#601825.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png#601825.SH"
        },
        {
         "instrument_id": "600066.SH",
@@ -1344,7 +1344,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9d8d64f4e1924678b0bf881737990bde.png#600066.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-061.png#600066.SH"
        },
        {
         "instrument_id": "601225.SH",
@@ -1364,7 +1364,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#601225.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-085.png#601225.SH"
        },
        {
         "instrument_id": "601919.SH",
@@ -1382,7 +1382,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#601919.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-085.png#601919.SH"
        },
        {
         "instrument_id": "002304.SZ",
@@ -1399,7 +1399,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#002304.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-085.png#002304.SZ"
        },
        {
         "instrument_id": "600415.SH",
@@ -1415,7 +1415,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ecd5b646045e400aa75029d80b70d26d.png#600415.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-085.png#600415.SH"
        },
        {
         "instrument_id": "603198.SH",
@@ -1429,7 +1429,7 @@
         "strength": 73,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#603198.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#603198.SH"
        },
        {
         "instrument_id": "000423.SZ",
@@ -1447,7 +1447,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#000423.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#000423.SZ"
        },
        {
         "instrument_id": "601577.SH",
@@ -1465,7 +1465,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#601577.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#601577.SH"
        },
        {
         "instrument_id": "600926.SH",
@@ -1483,7 +1483,7 @@
          "历史新高"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#600926.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#600926.SH"
        },
        {
         "instrument_id": "601000.SH",
@@ -1497,7 +1497,7 @@
         "strength": 71,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#601000.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#601000.SH"
        },
        {
         "instrument_id": "600036.SH",
@@ -1513,7 +1513,7 @@
          "成交主力"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3c1a5f442f244713b71fa10c3f71de15.png#600036.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-037.png#600036.SH"
        },
        {
         "instrument_id": "601838.SH",
@@ -1527,7 +1527,7 @@
         "strength": 69,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#601838.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#601838.SH"
        },
        {
         "instrument_id": "600803.SH",
@@ -1541,7 +1541,7 @@
         "strength": 69,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600803.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#600803.SH"
        },
        {
         "instrument_id": "600177.SH",
@@ -1559,7 +1559,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600177.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#600177.SH"
        },
        {
         "instrument_id": "601328.SH",
@@ -1573,7 +1573,7 @@
         "strength": 67,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#601328.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#601328.SH"
        },
        {
         "instrument_id": "600690.SH",
@@ -1590,7 +1590,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#600690.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#600690.SH"
        },
        {
         "instrument_id": "002027.SZ",
@@ -1607,7 +1607,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3339d163350948bb819df941547226c9.png#002027.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-033.png#002027.SZ"
        },
        {
         "instrument_id": "600132.SH",
@@ -1623,7 +1623,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#600132.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-077.png#600132.SH"
        },
        {
         "instrument_id": "000999.SZ",
@@ -1639,7 +1639,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#000999.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-077.png#000999.SZ"
        },
        {
         "instrument_id": "001872.SZ",
@@ -1653,7 +1653,7 @@
         "strength": 63,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#001872.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-077.png#001872.SZ"
        },
        {
         "instrument_id": "600660.SH",
@@ -1669,7 +1669,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-d7c65269b34c4042b265277c5189b4b3.png#600660.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-077.png#600660.SH"
        },
        {
         "instrument_id": "300832.SZ",
@@ -1685,7 +1685,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#300832.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#300832.SZ"
        },
        {
         "instrument_id": "601998.SH",
@@ -1701,7 +1701,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601998.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#601998.SH"
        },
        {
         "instrument_id": "600566.SH",
@@ -1717,7 +1717,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#600566.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#600566.SH"
        },
        {
         "instrument_id": "603816.SH",
@@ -1733,7 +1733,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#603816.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#603816.SH"
        },
        {
         "instrument_id": "601668.SH",
@@ -1752,7 +1752,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601668.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#601668.SH"
        },
        {
         "instrument_id": "601658.SH",
@@ -1766,7 +1766,7 @@
         "strength": 59,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#601658.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#601658.SH"
        },
        {
         "instrument_id": "000729.SZ",
@@ -1782,7 +1782,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b1b353d8718b4415984f765e68e67e03.png#000729.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-069.png#000729.SZ"
        },
        {
         "instrument_id": "601598.SH",
@@ -1796,7 +1796,7 @@
         "strength": 57,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601598.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-035.png#601598.SH"
        },
        {
         "instrument_id": "601088.SH",
@@ -1813,7 +1813,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601088.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-035.png#601088.SH"
        },
        {
         "instrument_id": "601166.SH",
@@ -1827,7 +1827,7 @@
         "strength": 55,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#601166.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-035.png#601166.SH"
        },
        {
         "instrument_id": "603529.SH",
@@ -1843,7 +1843,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-3a337d48a1864915a1a7b0f60e993601.png#603529.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-035.png#603529.SH"
        },
        {
         "instrument_id": "601009.SH",
@@ -1857,7 +1857,7 @@
         "strength": 54,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601009.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#601009.SH"
        },
        {
         "instrument_id": "601766.SH",
@@ -1874,7 +1874,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601766.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#601766.SH"
        },
        {
         "instrument_id": "600377.SH",
@@ -1888,7 +1888,7 @@
         "strength": 53,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#600377.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#600377.SH"
        },
        {
         "instrument_id": "603899.SH",
@@ -1905,7 +1905,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#603899.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#603899.SH"
        },
        {
         "instrument_id": "601169.SH",
@@ -1919,7 +1919,7 @@
         "strength": 51,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#601169.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#601169.SH"
        },
        {
         "instrument_id": "600015.SH",
@@ -1933,7 +1933,7 @@
         "strength": 51,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-067726bb52674aa6bdb0435c363639e1.png#600015.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-019.png#600015.SH"
        },
        {
         "instrument_id": "002966.SZ",
@@ -1947,7 +1947,7 @@
         "strength": 50,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#002966.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#002966.SZ"
        },
        {
         "instrument_id": "600295.SH",
@@ -1961,7 +1961,7 @@
         "strength": 49,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600295.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#600295.SH"
        },
        {
         "instrument_id": "600919.SH",
@@ -1975,7 +1975,7 @@
         "strength": 47,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600919.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#600919.SH"
        },
        {
         "instrument_id": "002142.SZ",
@@ -1989,7 +1989,7 @@
         "strength": 47,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#002142.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#002142.SZ"
        },
        {
         "instrument_id": "688009.SH",
@@ -2003,7 +2003,7 @@
         "strength": 46,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#688009.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#688009.SH"
        },
        {
         "instrument_id": "601857.SH",
@@ -2020,7 +2020,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#601857.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#601857.SH"
        },
        {
         "instrument_id": "600398.SH",
@@ -2037,7 +2037,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-ebbe82c4bb1d448facff14c81825a68d.png#600398.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-083.png#600398.SH"
        },
        {
         "instrument_id": "600028.SH",
@@ -2054,7 +2054,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#600028.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png#600028.SH"
        },
        {
         "instrument_id": "000513.SZ",
@@ -2070,7 +2070,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000513.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png#000513.SZ"
        },
        {
         "instrument_id": "000921.SZ",
@@ -2086,7 +2086,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000921.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png#000921.SZ"
        },
        {
         "instrument_id": "002223.SZ",
@@ -2102,7 +2102,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#002223.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png#002223.SZ"
        },
        {
         "instrument_id": "000858.SZ",
@@ -2120,7 +2120,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7acfa6b389004781aa8f17ae3662dff4.png#000858.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-053.png#000858.SZ"
        },
        {
         "instrument_id": "600989.SH",
@@ -2137,7 +2137,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#600989.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png#600989.SH"
        },
        {
         "instrument_id": "601728.SH",
@@ -2153,7 +2153,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#601728.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png#601728.SH"
        },
        {
         "instrument_id": "000001.SZ",
@@ -2167,7 +2167,7 @@
         "strength": 39,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#000001.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png#000001.SZ"
        },
        {
         "instrument_id": "601818.SH",
@@ -2183,7 +2183,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#601818.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png#601818.SH"
        },
        {
         "instrument_id": "600941.SH",
@@ -2200,7 +2200,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-72be0775cd294031a4ad4694343718a1.png#600941.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-047.png#600941.SH"
        },
        {
         "instrument_id": "001965.SZ",
@@ -2214,7 +2214,7 @@
         "strength": 37,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#001965.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#001965.SZ"
        },
        {
         "instrument_id": "002236.SZ",
@@ -2228,7 +2228,7 @@
         "strength": 36,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#002236.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#002236.SZ"
        },
        {
         "instrument_id": "603345.SH",
@@ -2244,7 +2244,7 @@
          "右侧结束"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#603345.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#603345.SH"
        },
        {
         "instrument_id": "600900.SH",
@@ -2261,7 +2261,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#600900.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#600900.SH"
        },
        {
         "instrument_id": "002128.SZ",
@@ -2275,7 +2275,7 @@
         "strength": 33,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#002128.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#002128.SZ"
        },
        {
         "instrument_id": "605499.SH",
@@ -2293,7 +2293,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-5f6b0b1a0f81497999f3c7240d539c94.png#605499.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-041.png#605499.SH"
        },
        {
         "instrument_id": "600863.SH",
@@ -2307,7 +2307,7 @@
         "strength": 32,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600863.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#600863.SH"
        },
        {
         "instrument_id": "601318.SH",
@@ -2324,7 +2324,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#601318.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#601318.SH"
        },
        {
         "instrument_id": "600585.SH",
@@ -2341,7 +2341,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600585.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#600585.SH"
        },
        {
         "instrument_id": "000596.SZ",
@@ -2355,7 +2355,7 @@
         "strength": 30,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#000596.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#000596.SZ"
        },
        {
         "instrument_id": "001286.SZ",
@@ -2369,7 +2369,7 @@
         "strength": 29,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#001286.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#001286.SZ"
        },
        {
         "instrument_id": "600483.SH",
@@ -2383,7 +2383,7 @@
         "strength": 29,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-9fe91d1da9e84947870f2fea52102afd.png#600483.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-063.png#600483.SH"
        },
        {
         "instrument_id": "601717.SH",
@@ -2397,7 +2397,7 @@
         "strength": 28,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601717.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#601717.SH"
        },
        {
         "instrument_id": "601398.SH",
@@ -2414,7 +2414,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601398.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#601398.SH"
        },
        {
         "instrument_id": "601128.SH",
@@ -2428,7 +2428,7 @@
         "strength": 26,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601128.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#601128.SH"
        },
        {
         "instrument_id": "601288.SH",
@@ -2445,7 +2445,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#601288.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#601288.SH"
        },
        {
         "instrument_id": "000651.SZ",
@@ -2461,7 +2461,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#000651.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#000651.SZ"
        },
        {
         "instrument_id": "600938.SH",
@@ -2477,7 +2477,7 @@
          "成交主力"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-7ac9892418bc4d189095647dab65152f.png#600938.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-051.png#600938.SH"
        },
        {
         "instrument_id": "601390.SH",
@@ -2493,7 +2493,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#601390.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-065.png#601390.SH"
        },
        {
         "instrument_id": "601939.SH",
@@ -2510,7 +2510,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#601939.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-065.png#601939.SH"
        },
        {
         "instrument_id": "600282.SH",
@@ -2526,7 +2526,7 @@
          "趋势龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#600282.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-065.png#600282.SH"
        },
        {
         "instrument_id": "002555.SZ",
@@ -2540,7 +2540,7 @@
         "strength": 21,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a0c4987fcddc43b3a01578b7783300be.png#002555.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-065.png#002555.SZ"
        },
        {
         "instrument_id": "600886.SH",
@@ -2554,7 +2554,7 @@
         "strength": 21,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600886.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#600886.SH"
        },
        {
         "instrument_id": "603288.SH",
@@ -2570,7 +2570,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#603288.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#603288.SH"
        },
        {
         "instrument_id": "601988.SH",
@@ -2586,7 +2586,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#601988.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#601988.SH"
        },
        {
         "instrument_id": "601916.SH",
@@ -2602,7 +2602,7 @@
          "活跃"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#601916.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#601916.SH"
        },
        {
         "instrument_id": "600026.SH",
@@ -2616,7 +2616,7 @@
         "strength": 17,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600026.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#600026.SH"
        },
        {
         "instrument_id": "600998.SH",
@@ -2633,7 +2633,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#600998.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#600998.SH"
        },
        {
         "instrument_id": "000408.SZ",
@@ -2649,7 +2649,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-0819a45d2d71479582f6b8cf87ce8409.png#000408.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-021.png#000408.SZ"
        },
        {
         "instrument_id": "603369.SH",
@@ -2663,7 +2663,7 @@
         "strength": 15,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#603369.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png#603369.SH"
        },
        {
         "instrument_id": "601601.SH",
@@ -2677,7 +2677,7 @@
         "strength": 15,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#601601.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png#601601.SH"
        },
        {
         "instrument_id": "002558.SZ",
@@ -2693,7 +2693,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#002558.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png#002558.SZ"
        },
        {
         "instrument_id": "600011.SH",
@@ -2707,7 +2707,7 @@
         "strength": 13,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#600011.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png#600011.SH"
        },
        {
         "instrument_id": "601607.SH",
@@ -2724,7 +2724,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-b5df5a423d5746d1a49996bed98d65e0.png#601607.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-071.png#601607.SH"
        },
        {
         "instrument_id": "600309.SH",
@@ -2742,7 +2742,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#600309.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#600309.SH"
        },
        {
         "instrument_id": "601006.SH",
@@ -2756,7 +2756,7 @@
         "strength": 11,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601006.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#601006.SH"
        },
        {
         "instrument_id": "601899.SH",
@@ -2774,7 +2774,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601899.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#601899.SH"
        },
        {
         "instrument_id": "600019.SH",
@@ -2790,7 +2790,7 @@
          "市值龙头"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#600019.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#600019.SH"
        },
        {
         "instrument_id": "601600.SH",
@@ -2806,7 +2806,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#601600.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#601600.SH"
        },
        {
         "instrument_id": "000338.SZ",
@@ -2823,7 +2823,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-2cdd1dbbefc04566ad8d0b930b53aa4a.png#000338.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-029.png#000338.SZ"
        },
        {
         "instrument_id": "603993.SH",
@@ -2841,7 +2841,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#603993.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png#603993.SH"
        },
        {
         "instrument_id": "600160.SH",
@@ -2857,7 +2857,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#600160.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png#600160.SH"
        },
        {
         "instrument_id": "600999.SH",
@@ -2873,7 +2873,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#600999.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png#600999.SH"
        },
        {
         "instrument_id": "601211.SH",
@@ -2890,7 +2890,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#601211.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png#601211.SH"
        },
        {
         "instrument_id": "000933.SZ",
@@ -2904,7 +2904,7 @@
         "strength": 3,
         "signals": [],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-a46e7a509f3d4c7cab4a86defcc4939a.png#000933.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-067.png#000933.SZ"
        },
        {
         "instrument_id": "000807.SZ",
@@ -2920,7 +2920,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#000807.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png#000807.SZ"
        },
        {
         "instrument_id": "300750.SZ",
@@ -2938,7 +2938,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#300750.SZ"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png#300750.SZ"
        },
        {
         "instrument_id": "601991.SH",
@@ -2954,7 +2954,7 @@
          "龙头已死"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#601991.SH"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png#601991.SH"
        },
        {
         "instrument_id": "6186.HK",
@@ -2971,7 +2971,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1f31ef5b565245e283b89e1febf2ccfa.png#6186.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-027.png#6186.HK"
        },
        {
         "instrument_id": "0300.HK",
@@ -2989,7 +2989,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0300.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#0300.HK"
        },
        {
         "instrument_id": "3998.HK",
@@ -3008,7 +3008,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#3998.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#3998.HK"
        },
        {
         "instrument_id": "6862.HK",
@@ -3027,7 +3027,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#6862.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#6862.HK"
        },
        {
         "instrument_id": "2331.HK",
@@ -3047,7 +3047,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#2331.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#2331.HK"
        },
        {
         "instrument_id": "0006.HK",
@@ -3066,7 +3066,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0006.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#0006.HK"
        },
        {
         "instrument_id": "0941.HK",
@@ -3085,7 +3085,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-1677c3d701c54a369b4c1c0ee9627c96.png#0941.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-023.png#0941.HK"
        },
        {
         "instrument_id": "0883.HK",
@@ -3104,7 +3104,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#0883.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png#0883.HK"
        },
        {
         "instrument_id": "2020.HK",
@@ -3122,7 +3122,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#2020.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png#2020.HK"
        },
        {
         "instrument_id": "1024.HK",
@@ -3141,7 +3141,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#1024.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png#1024.HK"
        },
        {
         "instrument_id": "1109.HK",
@@ -3160,7 +3160,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#1109.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png#1109.HK"
        },
        {
         "instrument_id": "0005.HK",
@@ -3179,7 +3179,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8234c5eb77834d4fa0fbccefd3900e02.png#0005.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-055.png#0005.HK"
        },
        {
         "instrument_id": "1888.HK",
@@ -3198,7 +3198,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#1888.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-057.png#1888.HK"
        },
        {
         "instrument_id": "3750.HK",
@@ -3217,7 +3217,7 @@
          "港股通"
         ],
         "removed": false,
-        "source": "capture-frames/2026-12-24-20261224T1300-7f1889c8617540a8baa1a3f5d5144ae7-8ec1175fd4874f62b0eb9a1f8afcaebc.png#3750.HK"
+        "source": "capture-frames/2026-12-24-20261224T1300-fixture-010-fixture-057.png#3750.HK"
        }
       ]
      }
@@ -3235,28 +3235,28 @@
       "--builtin-calendars"
      ],
      "frames": {
-      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png": {
-       "id": "6da3ec29609e818672b285c7",
+      "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png": {
+       "id": "fixture-091",
        "suffix": ".png",
        "observed_at": "2026-12-24T16:01:23.568+08:00"
       },
-      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png": {
-       "id": "d8700190ac327152d5d2a736",
+      "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-092.png": {
+       "id": "fixture-093",
        "suffix": ".png",
        "observed_at": "2026-12-24T16:01:41.834+08:00"
       },
-      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-59d9fd65bcf242c8a8872cd9cda51058.png": {
-       "id": "cd5b1650ec57fefcb537cea3",
+      "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-094.png": {
+       "id": "fixture-095",
        "suffix": ".png",
        "observed_at": "2026-12-24T16:01:26.762+08:00"
       },
-      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png": {
-       "id": "5806004a7007e6534bc7e949",
+      "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png": {
+       "id": "fixture-097",
        "suffix": ".png",
        "observed_at": "2026-12-24T16:01:19.879+08:00"
       },
-      "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png": {
-       "id": "87e5aa854fb89a054b18637b",
+      "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png": {
+       "id": "fixture-099",
        "suffix": ".png",
        "observed_at": "2026-12-24T16:01:33.979+08:00"
       }
@@ -3269,10 +3269,10 @@
       "page_timestamp": "12/24 16:00",
       "page_time_iso": "2026-12-24T16:00:00+08:00",
       "page_indicator": "green",
-      "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#金融资产(23)",
+      "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#金融资产(23)",
       "header_count": 23,
       "tail_seen": true,
-      "tail_evidence": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#BTC后为全国房产(8)",
+      "tail_evidence": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png#BTC后为全国房产(8)",
       "rows": [
        {
         "name": "美元",
@@ -3284,7 +3284,7 @@
         ],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美元"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#美元"
        },
        {
         "name": "在岸人民币",
@@ -3294,7 +3294,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#在岸人民币"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#在岸人民币"
        },
        {
         "name": "中国国债期货",
@@ -3304,7 +3304,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#中国国债期货"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#中国国债期货"
        },
        {
         "name": "美股",
@@ -3314,7 +3314,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美股"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#美股"
        },
        {
         "name": "老登资产代表",
@@ -3324,7 +3324,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#老登资产代表"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#老登资产代表"
        },
        {
         "name": "未上市公司",
@@ -3334,7 +3334,7 @@
         "signals": [],
         "row_date": "2026-12-07",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#未上市公司"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#未上市公司"
        },
        {
         "name": "美国ETF",
@@ -3344,7 +3344,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-e95beda4329b412b9a27d88eb916fa33.png#美国ETF"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-096.png#美国ETF"
        },
        {
         "name": "现金",
@@ -3354,7 +3354,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-59d9fd65bcf242c8a8872cd9cda51058.png#现金"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-094.png#现金"
        },
        {
         "name": "金融期货",
@@ -3364,7 +3364,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#金融期货"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#金融期货"
        },
        {
         "name": "原油",
@@ -3374,7 +3374,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#原油"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#原油"
        },
        {
         "name": "韩国KOSPI200",
@@ -3386,7 +3386,7 @@
         ],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#韩国KOSPI200"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#韩国KOSPI200"
        },
        {
         "name": "美国国债",
@@ -3396,7 +3396,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#美国国债"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#美国国债"
        },
        {
         "name": "全球股指",
@@ -3406,7 +3406,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#全球股指"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#全球股指"
        },
        {
         "name": "港股",
@@ -3416,7 +3416,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#港股"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#港股"
        },
        {
         "name": "股指期权",
@@ -3426,7 +3426,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-0fc68dd05a97480e81675392d0c50b4d.png#股指期权"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-090.png#股指期权"
        },
        {
         "name": "ETF基金",
@@ -3436,7 +3436,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#ETF基金"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-092.png#ETF基金"
        },
        {
         "name": "A股",
@@ -3446,7 +3446,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#A股"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-092.png#A股"
        },
        {
         "name": "商品期货",
@@ -3456,7 +3456,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#商品期货"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-092.png#商品期货"
        },
        {
         "name": "REITs",
@@ -3466,7 +3466,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-49060d32c8ed45da9f6581794c411e05.png#REITs"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-092.png#REITs"
        },
        {
         "name": "香港ETF",
@@ -3476,7 +3476,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#香港ETF"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png#香港ETF"
        },
        {
         "name": "可转债",
@@ -3486,7 +3486,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#可转债"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png#可转债"
        },
        {
         "name": "黄金",
@@ -3496,7 +3496,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#黄金"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png#黄金"
        },
        {
         "name": "BTC",
@@ -3508,7 +3508,7 @@
         ],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T1600-ac2b590cb7d544e6ab1c6c555955b571-f45d98f446de4e3898c96432bdd58ef4.png#BTC"
+        "source": "capture-frames/2026-12-25-20261224T1600-fixture-089-fixture-098.png#BTC"
        }
       ]
      }
@@ -3519,23 +3519,23 @@
      "group": "金融资产",
      "options": [],
      "frames": {
-      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png": {
-       "id": "225852da0a722ae9bd9c9db4",
+      "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-101.png": {
+       "id": "fixture-102",
        "suffix": ".png",
        "observed_at": "2026-12-24T14:02:01.439Z"
       },
-      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png": {
-       "id": "c8ab64495702c0ceb70cf29a",
+      "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png": {
+       "id": "fixture-104",
        "suffix": ".png",
        "observed_at": "2026-12-24T14:01:52.648Z"
       },
-      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png": {
-       "id": "861ce88f71471c696ebed4f7",
+      "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png": {
+       "id": "fixture-106",
        "suffix": ".png",
        "observed_at": "2026-12-24T14:01:18.636Z"
       },
-      "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png": {
-       "id": "d3452789fc04bfededd7b9e5",
+      "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png": {
+       "id": "fixture-108",
        "suffix": ".png",
        "observed_at": "2026-12-24T14:01:57.658Z"
       }
@@ -3548,11 +3548,11 @@
       "page_timestamp": "12/24 17:50",
       "page_time_iso": "2026-12-24T17:50:00+08:00",
       "page_indicator": null,
-      "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png",
-      "head_evidence": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png",
+      "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png",
+      "head_evidence": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png",
       "header_count": 23,
       "tail_seen": true,
-      "tail_evidence": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png",
+      "tail_evidence": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-101.png",
       "rows": [
        {
         "name": "美元",
@@ -3564,7 +3564,7 @@
         ],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "在岸人民币",
@@ -3574,7 +3574,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "中国国债期货",
@@ -3584,7 +3584,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "美股",
@@ -3594,7 +3594,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "老登资产代表",
@@ -3604,7 +3604,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "未上市公司",
@@ -3614,7 +3614,7 @@
         "signals": [],
         "row_date": "2026-12-07",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "美国ETF",
@@ -3624,7 +3624,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f542efd706a64f708d615c81edc6c20c.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-105.png"
        },
        {
         "name": "金融期货",
@@ -3634,7 +3634,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png"
        },
        {
         "name": "现金",
@@ -3644,7 +3644,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png"
        },
        {
         "name": "全球股指",
@@ -3654,7 +3654,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png"
        },
        {
         "name": "韩国KOSPI200",
@@ -3666,7 +3666,7 @@
         ],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png"
        },
        {
         "name": "港股",
@@ -3676,7 +3676,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-5102f99fc68d40b69af4ac3568694cde.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-103.png"
        },
        {
         "name": "原油",
@@ -3686,7 +3686,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "美国国债",
@@ -3696,7 +3696,7 @@
         "signals": [],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "ETF基金",
@@ -3706,7 +3706,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "A股",
@@ -3716,7 +3716,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "股指期权",
@@ -3726,7 +3726,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "商品期货",
@@ -3736,7 +3736,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "REITs",
@@ -3746,7 +3746,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "黄金",
@@ -3756,7 +3756,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-f75bb7ffada94857a8278dd18e184dfe.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-107.png"
        },
        {
         "name": "香港ETF",
@@ -3766,7 +3766,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-101.png"
        },
        {
         "name": "可转债",
@@ -3776,7 +3776,7 @@
         "signals": [],
         "row_date": "2026-12-24",
         "indicator": "green",
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-101.png"
        },
        {
         "name": "BTC",
@@ -3788,7 +3788,7 @@
         ],
         "row_date": "2026-12-23",
         "indicator": null,
-        "source": "capture-frames/2026-12-25-20261224T2200-7d01e447e119424396d37a558a49faa4-0cc15a7d1ad644df925bc76ae0e77b53.png"
+        "source": "capture-frames/2026-12-25-20261224T2200-fixture-100-fixture-101.png"
        }
       ]
      }

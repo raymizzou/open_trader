@@ -230,6 +230,17 @@ def maintenance_tick(supervisor):
         assert not worker.is_alive(), "Kelly sync did not finish"
 
 
+def holding_rows(dom):
+    return [
+        cells for table in dom.all("div", "holdings") for row in table.all("tr")
+        if (cells := row.all("td"))
+    ]
+
+
+def exit_rows(dom):
+    return [row for exits in dom.all("ul", "paper-exits") for row in exits.all("li")]
+
+
 def capture_day(home, day, clock):
     import hourly_visual
 
@@ -398,14 +409,10 @@ def play(saved, pin, output):
 
     def check_sol_holding(day, *, pending):
         dom = Parser((reports / f"{day}.html").read_text()).root
-        [sol] = [
-            cells for table in dom.all("div", "holdings") for row in table.all("tr")
-            if (cells := row.all("td")) and cells[0].text() == SYMBOL
-        ]
+        [sol] = [cells for cells in holding_rows(dom) if cells[0].text() == SYMBOL]
         assert sol[1].text() == "−2 SOL"
         pending_exits = [
-            row for exits in dom.all("ul", "paper-exits") for row in exits.all("li")
-            if row.text().startswith(f"{CODE} · 退出待核")
+            row for row in exit_rows(dom) if row.text().startswith(f"{CODE} · 退出待核")
         ]
         assert bool(pending_exits) == pending, f"SOL exit pending expected {pending}"
 
