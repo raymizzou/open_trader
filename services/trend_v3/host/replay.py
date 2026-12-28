@@ -268,7 +268,7 @@ def load_cases(value):
             required = {"at", "codes", "quantity"}
             deny = trade.get("deny", [])
             if (
-                not required <= trade.keys() <= required | {"deny"}
+                not required <= trade.keys() <= required | {"deny", "pending_exit_codes"}
                 or not isinstance(deny, list)
                 or any(not isinstance(code, str) or code not in trade["codes"]
                        for code in deny)
@@ -365,6 +365,10 @@ def check_trade(trade, observed):
              sorted(observed.get("denied", [])), sorted(observed.get("holdings", []))),
         ),
     }
+    if "pending_exit_codes" in trade:
+        steps["pending exits"] = (
+            trade["pending_exit_codes"], observed.get("pending_exit_codes"),
+        )
     for step, (expected, actual) in steps.items():
         if observed.get("error", [None])[0] == step:
             return step, expected, observed["error"][1]
@@ -569,8 +573,11 @@ def trade_day(config, signer, day, at, database, trade, parse):
 
     actual, step = {}, "plan"
     try:
-        for path in database.parent.glob("state.sqlite3*"):
-            path.unlink()
+        if "pending_exit_codes" in trade:
+            clear_current_plans(database, day)
+        else:
+            for path in database.parent.glob("state.sqlite3*"):
+                path.unlink()
         broker = service()
         try:
             report = broker.inspect_report(day)
@@ -582,6 +589,8 @@ def trade_day(config, signer, day, at, database, trade, parse):
             return {"plan": []}
         if report.get("display_synced") is not True:
             return {"incomplete": "initial trade display_synced is not true"}
+        if "pending_exit_codes" in trade:
+            actual["pending_exit_codes"] = report.get("pending_exit_codes", [])
         plan = broker._current(day)
         lines = plan[0]["lines"] if plan else []
         if not lines:
@@ -636,6 +645,8 @@ def trade_day(config, signer, day, at, database, trade, parse):
                                                         else "approve"):
                         requests.append((message, value))
 
+        with closing(sqlite3.connect(database)) as db:
+            prior_tokens = {token for (token,) in db.execute("SELECT token FROM attempts")}
         for step, key in (("approval", "approvals"), ("duplicate", "duplicates")):
             if step == "duplicate":
                 broker = service()
@@ -658,9 +669,11 @@ def trade_day(config, signer, day, at, database, trade, parse):
         broker.reconcile_active_orders(day)
         actual["pending"] = list(broker.pending_receipt_days())
         with closing(sqlite3.connect(database)) as db:
-            sql = "SELECT item, state, filled, order_id, reconciled FROM attempts"
-            rows = db.execute(sql)
-            actual["ledger"] = [[identity.get(item, ""), *rest] for item, *rest in rows]
+            sql = "SELECT token, item, state, filled, order_id, reconciled FROM attempts"
+            actual["ledger"] = [
+                [identity[item], *rest] for token, item, *rest in db.execute(sql)
+                if token not in prior_tokens
+            ]
         step = "report"
         report = broker.inspect_report(day)
         recorded = {identity[row["item_id"]]: row for row in report["items"]
@@ -857,7 +870,7 @@ def replay_worker(saved, pin, day, cases, output):
             tab="replay", space="sp0", terminal="t1", argv=["replay"],
             cloud_identity=None, prior_launches=[],
         )
-        (evidence / LEDGER).parent.mkdir(parents=True)
+        (evidence / LEDGER).parent.mkdir(parents=True, exist_ok=True)
     else:
         for path in (evidence / day, reports / day, reports / f"{day}.html",
                      evidence / f".daily-json/{day}.commit-meta.json",

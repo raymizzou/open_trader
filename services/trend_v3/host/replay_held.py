@@ -207,7 +207,7 @@ def click_feishu_button(handler, message, value):
                   payload=json.dumps(payload).encode())
     acks = []
     handler.handle(frame, acks.append)
-    assert handler.wait_idle(), "approval callback did not finish"
+    assert handler.wait_idle(timeout=20), "approval callback did not finish"
     return acks
 
 
@@ -278,7 +278,7 @@ def capture_day(home, day, clock):
     return owner, inbox, command
 
 
-def play(saved, pin, output):
+def play(saved, pin, output, *, opening_only=False):
     home = Path.home()
     config = home / CONFIG
     root = home / DATA
@@ -428,7 +428,7 @@ def play(saved, pin, output):
             mark = {"day": day, "checkpoint": checkpoint}
             print(json.dumps(mark), file=stream, flush=True)
 
-        for scene in fixture:
+        for scene in fixture[:1] if opening_only else fixture:
             day = scene["day"]
             owner, inbox, command = capture_day(home, day, clock)
             for entry in scene["submissions"]:

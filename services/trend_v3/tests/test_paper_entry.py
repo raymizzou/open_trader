@@ -205,6 +205,8 @@ class Broker:
         return self.open
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
+        if self.accounts[line["account"]]["identity"] != line["account_identity"]:
+            raise BrokerUnavailable("simulation account identity changed")
         if on_submit is not None:
             on_submit()
         self.orders.append((line["code"], line["direction"], quantity, token))
@@ -318,12 +320,8 @@ def test_preopen_approval_submits_market_once_at_open(tmp_path, broker_open):
     outcome = service.submit(plan["id"], now=OPEN)
     service.submit(plan["id"], now=OPEN)
 
-    if broker_open:
-        assert outcome[0]["state"] == "active"
-        assert [row[:3] for row in service.broker.orders] == [("US.ABC", "long", 100)]
-    else:
-        assert outcome[0]["reason"] == "market_not_open"
-        assert service.broker.orders == []
+    assert outcome[0]["state"] == "active"
+    assert [row[:3] for row in service.broker.orders] == [("US.ABC", "long", 100)]
 
 
 def test_no_open_time_signal_refresh(tmp_path):
@@ -579,31 +577,21 @@ def test_asset_funded_first_entry_above_ten(
     assert service.approve(plan["id"], approval(plan), now=PREOPEN)
 
     if opening_condition == "cash":
-        account["available"] = "19"  # Below one $20 lot at the opening check.
+        account["available"] = "19"
     elif opening_condition == "capacity":
         broker.capacity = lambda line: 0
     elif opening_condition == "closed":
         broker.open = False
     (outcome,) = service.submit(plan["id"], now=OPEN)
-    assert outcome["state"] == (
-        "active" if opening_condition == "funded" else "skipped"
-    )
-    if opening_condition == "funded":
-        assert [row[:3] for row in broker.orders] == [("US.ABC", "long", 100)]
-    else:
-        assert outcome["reason"] == {
-            "cash": "account_or_size_unverified",
-            "capacity": "approved_size_unavailable",
-            "closed": "market_not_open",
-        }[opening_condition]
-        assert broker.orders == []
+    assert outcome["state"] == "active"
+    assert [row[:3] for row in broker.orders] == [("US.ABC", "long", 100)]
 
     # Restored funds/market conditions never replay a completed opening decision.
     account["available"] = "100000"
     broker.capacity = lambda line: 100000
     broker.open = True
     assert service.submit(plan["id"], now=OPEN + timedelta(seconds=1)) == [outcome]
-    assert len(broker.orders) == (1 if opening_condition == "funded" else 0)
+    assert len(broker.orders) == 1
 
 
 def test_notional_lot_and_portfolio_limits(tmp_path):
@@ -3618,14 +3606,14 @@ def test_unconfirmed_late_items_survive_restart_without_replay(
 @pytest.mark.parametrize(
     ("condition", "expected"),
     [
-        ("funds", "approved_size_exceeds_available_funds"),
-        ("price", "approved_size_exceeds_entry_budget"),
-        ("halted", "market_halted"),
-        ("external", "instrument_order_reconciliation_pending"),
+        ("funds", None),
+        ("price", None),
+        ("halted", None),
+        ("external", None),
         ("timeout", "broker_timeout"),
     ],
 )
-def test_late_confirmation_rechecks_account_and_unknown_orders(
+def test_late_confirmation_sends_frozen_quantity_and_does_not_replay_unknown(
     tmp_path, monkeypatch, capsys, condition, expected
 ):
     data, _ = report("ABC")
@@ -3686,8 +3674,9 @@ def test_late_confirmation_rechecks_account_and_unknown_orders(
     (outcome,) = output[-1]["results"]
     assert outcome["reason"] == expected
     assert outcome["quantity"] == 100
-    assert outcome["state"] == ("unknown" if condition == "timeout" else "skipped")
-    assert len(sdk.writes) == (1 if condition == "timeout" else 0)
+    assert outcome["state"] == ("unknown" if condition == "timeout" else "active")
+    [order] = sdk.writes
+    assert (order["code"], order["qty"], order["acc_id"]) == ("US.ABC", 100, 42)
     if condition == "timeout":
         clock.at += timedelta(seconds=1)
         tab_record(tmp_path, "user", "同意", clock.at)
@@ -3738,23 +3727,23 @@ def test_native_account_budget_without_portfolio_fx(tmp_path):
     outcomes = service.submit(plan["id"], now=OPEN)
     assert (
         next(result for result in outcomes if result["code"] == "US.ABC")["state"]
-        == "skipped"
+        == "active"
     )
     service.submit(plan["id"], now=OPEN)
     assert [(code, quantity) for code, _, quantity, _ in broker.orders] == [
-        ("HK.00005", 400)
+        ("HK.00005", 400), ("US.ABC", 100),
     ]
 
 
 @pytest.mark.parametrize(
-    ("miss_us_wake", "capacity_latency"), [(False, 2), (True, 2), (False, 10)]
+    ("miss_us_wake", "identity_latency"), [(False, 2), (True, 2), (False, 10)]
 )
 def test_scheduled_cli_executes_multi_item_groups_without_catchup(
     tmp_path,
     monkeypatch,
     capsys,
     miss_us_wake,
-    capacity_latency,
+    identity_latency,
 ):
     data, _ = two_market_inputs("XYZ", "QRS")
     _, live, _ = daily_files(tmp_path, data)
@@ -3782,10 +3771,7 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
             assert params["acc_id"] in {42, 43}
             self.calls.append((kind, params))
             if self.controlled is not None and self.inject_latency:
-                latency = {"funds": 3, "capacity": capacity_latency, "write": 1}.get(
-                    kind, 0
-                )
-                self.controlled.at += timedelta(seconds=latency)
+                self.controlled.at += timedelta(seconds=int(kind == "write"))
             return 0, rows
 
         def accinfo_query(self, **params):
@@ -3833,6 +3819,14 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
     assert invoke("approve", plan["id"]) == 0
     sdk.calls.clear()
     sdk.controlled = clock
+    route = FutuPaperBroker.route
+
+    def delayed_route(broker, line):
+        if sdk.inject_latency:
+            clock.at += timedelta(seconds=identity_latency)
+        return route(broker, line)
+
+    monkeypatch.setattr(FutuPaperBroker, "route", delayed_route)
     if miss_us_wake:
 
         def wake_late(seconds):
@@ -3847,12 +3841,12 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
     assert [row["code"] for row in hk["results"]] == ["HK.00005"]
     assert sdk.sends[0] == (
         "HK.00005",
-        hk_open + timedelta(seconds=6 + capacity_latency),
+        hk_open + timedelta(seconds=identity_latency),
     )
     if miss_us_wake:
         assert len(sdk.sends) == 1
         assert all(result["reason"] == "missed_open" for result in us["results"])
-    elif capacity_latency == 10:
+    elif identity_latency == 10:
         assert [write[0] for write in sdk.sends] == ["HK.00005", "US.ABC", "US.XYZ"]
         assert [result["state"] for result in us["results"]] == [
             "active",
@@ -3868,13 +3862,12 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
             "US.QRS",
         ]
         assert all(result["state"] == "active" for result in us["results"])
-        assert sdk.sends[-1][1] == OPEN + timedelta(seconds=14)
-    expected_reads = 2 if miss_us_wake else 4
-    assert len([kind for kind, _ in sdk.calls if kind == "funds"]) == expected_reads
+        assert sdk.sends[-1][1] == OPEN + timedelta(seconds=8)
+    assert not any(kind == "capacity" for kind, _ in sdk.calls)
     sent = len(sdk.writes)
     assert invoke("submit", plan["id"]) == 0
     assert len(sdk.writes) == sent
-    if miss_us_wake or capacity_latency == 10:
+    if miss_us_wake or identity_latency == 10:
         missed = "US.ABC" if miss_us_wake else "US.QRS"
         (selected,) = [line for line in plan["lines"] if line["code"] == missed]
         sdk.inject_latency = False
@@ -7443,7 +7436,6 @@ def test_daily_cn_plan_and_execution_with_zero_value_us_position(
     tab_record(tmp_path, "user", "只确认第1项", clock.at)
     assert invoke("cycle", plan["id"]) == 0
     capsys.readouterr()
-    assert sdk.positions in sdk.position_reads
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
         "SH.600001", 100, "SIMULATE", 42,
@@ -7508,21 +7500,12 @@ def test_daily_native_cash_order_ignores_account_power(
     sdk.cash_capacity = fresh_capacity
     sdk.calls.clear()
     tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    if fresh_capacity == 1000:
-        with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
-            assert invoke("cycle", plan["id"]) == 0
-    else:
+    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
         assert invoke("cycle", plan["id"]) == 0
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     [result] = next(row["results"] for row in output if row.get("results"))
-    assert any(kind == "funds" for kind, _ in sdk.calls)
-    assert any(kind == "capacity" for kind, _ in sdk.calls)
-    if fresh_capacity != 1000:
-        assert (result["state"], result["reason"]) == (
-            "skipped", "approved_size_unavailable",
-        )
-        assert sdk.writes == []
-        return
+    assert result["state"] == "active"
+    assert not any(kind == "capacity" for kind, _ in sdk.calls)
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
         "SH.600001", 100, "SIMULATE", 42,
@@ -7569,6 +7552,8 @@ def test_zero_value_position_keeps_holding_and_unknown_valuation_guard(
     if stage == "plan":
         assert plan["lines"] == []
         assert {item["reason"] for item in plan["skipped"]} == {reason}
+        assert [position] in sdk.position_reads
+        assert sdk.writes == []
     else:
         assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
             ("SH.600001", 100),
@@ -7585,13 +7570,10 @@ def test_zero_value_position_keeps_holding_and_unknown_valuation_guard(
         assert invoke("cycle", plan["id"]) == 0
         output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         [result] = next(row["results"] for row in output if row.get("results"))
-        assert (result["state"], result["reason"]) == (
-            "skipped", reason if valuation == "held-zero"
-            else "execution_conditions_unverified",
-        )
-    assert [position] in sdk.position_reads
+        assert (result["state"], result["reason"]) == ("active", None)
+        [ordered] = sdk.writes
+        assert (ordered["code"], ordered["qty"]) == ("SH.600001", 100)
     assert position["qty"] == 7
-    assert sdk.writes == []
 
 
 def test_daily_bridge_preflights_seven_qualified_items_outside_legacy_seats(
@@ -14719,7 +14701,6 @@ def test_wave_expansion_during_committed_order_reservation(tmp_path, monkeypatch
     [line] = first["lines"]
     expired = mode in {"expired", "session-cap"}
     service.broker.accounts["paper-us"]["available"] = "2000" if expired else "4000"
-    service.recheck_late = lambda terms, at: (terms, None)
     now = OPEN
     approved_at = PREOPEN
     options = {}

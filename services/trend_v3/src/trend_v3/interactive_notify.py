@@ -9,6 +9,7 @@ import stat
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
+from html import escape
 from http.client import HTTPException
 from inspect import Parameter, signature
 from pathlib import Path
@@ -19,14 +20,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .paper_approval import ActionSigner
 from .paper_authority import private_bytes, read_json, require_private_dir
-from .paper_entry import (
-    CRYPTO_DISPATCH_SLACK,
-    LATE_DISPATCH_SLACK,
-    OPEN_DISPATCH_SLACK,
-    OPEN_WAKE_SLACK,
-    encode,
-)
+from .paper_entry import encode
 from .paper_evidence import TAIPEI, day, instant
+from .paper_futu import BrokerUnavailable
 from .paper_store import readonly_store
 
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
@@ -506,17 +502,21 @@ class InteractiveNotificationStore:
 class FeishuReportNotifier:
     def __init__(
         self, config, signer, *, post_json=None, request_json=None, inspect_report=None,
-        clock=None,
+        clock=None, order_receipts=None,
     ):
         self.config = config
         self.signer = signer
         self.store = InteractiveNotificationStore(config.data_root)
         self.request_json = request_json or request_json_https
         self.card_updates = Lock()
+        self.order_updates = Lock()
+        self.announced_orders = set()
+        self.pending_order_notices = {}
         self.item_feedback = {}
         self.inspect_report = inspect_report
         owner = getattr(inspect_report, "__self__", None)
         self.clock = clock or getattr(owner, "clock", None)
+        self.order_receipts = order_receipts or getattr(owner, "order_receipts", None)
         if request_json is None and post_json is not None:
             try:
                 signature(post_json).bind(None, None, None, None, method="PATCH")
@@ -622,6 +622,59 @@ class FeishuReportNotifier:
             )
         )
         return _interactive_message(encode(card), receive_id, nonce)
+
+    def notify_orders(self, inspection, *, now):
+        with self.order_updates:
+            for identity in tuple(self.pending_order_notices):
+                self._post_order_notice(identity)
+        date = inspection["report_date"]
+        for item in self.order_receipts(date) if self.order_receipts else ():
+            if item["submitted_at"]:
+                key = (date, item["item_id"], item["attempt_token"])
+                self._notify_order(key, "已发送委托", item)
+                if item["state"] == "filled":
+                    self._notify_order(key, "已成交", item)
+        for item in inspection["items"]:
+            if (approved := item.get("approved_at")) and (
+                item["state"] in {"blocked", "failed"} and not item.get("attempt_token")
+            ):
+                key = (date, item["item_id"], approved)
+                self._notify_order(key, "没有下单成功", item, item.get("reason_text"))
+
+    def notify_rejected_click(self, value, clicked_at, reason):
+        date, item_id = value["report_date"], value["item_id"]
+        title, item = "委托状态待核", {}
+        try:
+            if self.order_receipts:
+                if self.order_receipts(date, plan_id=value["plan_id"], item_id=item_id):
+                    return
+                title = "没有下单成功"
+            if self.inspect_report:
+                item = next((row for row in self.inspect_report(date)["items"]
+                             if (row.get("plan_id"), row.get("item_id"))
+                             == (value.get("plan_id"), item_id)), {})
+        except (BrokerUnavailable, KeyError, OSError, ValueError, sqlite3.Error):
+            pass
+        self._notify_order((date, item_id, clicked_at.isoformat()), title, item, reason)
+
+    def _notify_order(self, key, title, item, reason=None):
+        identity = ("order-notice", *key, title)
+        with self.order_updates:
+            if identity in self.announced_orders:
+                return
+            card = _order_notice_card(key[0], title, item, reason)
+            self.pending_order_notices.setdefault(identity, card)
+            self._post_order_notice(identity)
+
+    def _post_order_notice(self, identity):
+        settings = self._delivery_settings()
+        token = self._tenant_token(settings)
+        body = self._message_body(
+            identity, self.pending_order_notices[identity], settings, 0,
+        )
+        self._post_message(body, settings=settings, token=token)
+        self.announced_orders.add(identity)
+        del self.pending_order_notices[identity]
 
     def _post_message(self, body, *, settings, token):
         base, _, _, id_type, _ = settings
@@ -1365,6 +1418,29 @@ def _button(label, style, **target):
     }
 
 
+def _order_notice_card(date, title, item, reason):
+    name, code = item.get("name"), item.get("code")
+    direction = "平仓" if item.get("is_exit") else item.get("direction_label")
+    details = [name if name != code else None, code, direction]
+    quantity = item.get("quantity")
+    if title == "已成交" and item.get("filled") is not None:
+        quantity = item["filled"]
+    if quantity is not None and quantity != "":
+        unit = item.get("unit")
+        details.append(f"数量 {quantity} {unit}" if unit else f"数量 {quantity}")
+    if title == "已成交" and item.get("avg_fill_price") not in (None, ""):
+        details.append(f"成交均价 {item['avg_fill_price']}")
+    if reason:
+        details.append(f"原因 {reason}")
+    content = " · ".join(escape(str(value), quote=False) for value in details if value)
+    return {
+        "header": {"title": {
+            "tag": "plain_text", "content": f"Trend V3 · {date} · {title}",
+        }},
+        "elements": [{"tag": "markdown", "content": content}] if content else [],
+    }
+
+
 def _item_lines(item):
     def value(key):
         raw = item.get(key)
@@ -1424,30 +1500,14 @@ def _item_lines(item):
 
 
 def decision_timing(item):
-    if item.get("is_preopen"):
-        wake = int(OPEN_WAKE_SLACK.total_seconds())
-        submit = int(OPEN_DISPATCH_SLACK.total_seconds())
-        return (
-            "点【同意】进入盘前排队。"
-            f"开盘 {item['opens_at']} 后 {wake} 秒内唤醒，"
-            f"{submit} 秒内复核并自动提交模拟市价单。"
-            f"盘前审批截止 {item['opens_at']}，收市 {item['closes_at']}。"
-            "开盘提交前可撤回。换版、到开盘仍未确认或错过开盘报单窗口均失效。"
-        )
-    if item.get("route_label") == "Binance Demo USDS-M 1x":
-        seconds = int(CRYPTO_DISPATCH_SLACK.total_seconds())
-        return (
-            "7×24 窗口内点【同意】将即时核验 1x 杠杆，"
-            f"{seconds} 秒内提交 Binance Demo U 本位模拟市价单。"
-            f"报单窗口截止 {item['closes_at']}。"
-        )
-    seconds = int(LATE_DISPATCH_SLACK.total_seconds())
     close = item["closes_at"]
     cutoff = item.get("execution_window_end", close)
     market_close = f"收市 {close}。" if instant(cutoff) != instant(close) else ""
+    phase = f"开盘 {item['opens_at']}。" if item.get("is_preopen") else ""
     return (
-        f"交易窗口内点【同意】将即时复核并在 {seconds} 秒内提交模拟市价单。"
-        f"报单窗口截止 {cutoff}。{market_close}"
+        "点【同意】立即发送模拟市价委托，由券商决定是否接受及成交。"
+        "同意有效 10 分钟。"
+        f"{phase}报单窗口截止 {cutoff}。{market_close}"
     )
 
 

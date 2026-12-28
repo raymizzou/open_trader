@@ -154,7 +154,11 @@ def ack_toast(ack):
 def test_feishu_posts_withdraw_for_prequeued_stock(
     tmp_path, monkeypatch, capsys, mode,
 ):
-    from test_paper_approval import seed_legacy_v01, service_wave_case
+    from test_paper_approval import (
+        seed_legacy_v01,
+        seed_scheduled_preopen,
+        service_wave_case,
+    )
     from test_paper_entry import OPEN
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
@@ -183,12 +187,17 @@ def test_feishu_posts_withdraw_for_prequeued_stock(
     with FeishuCardActionHandler(service, notifier) as handler:
         approve = case.decision("US.ABC")
         if legacy:
-            assert service.decide(**approve)["item"]["state"] == "queued_preopen"
+            assert (
+                seed_scheduled_preopen(service, approve)["item"]["state"]
+                == "queued_preopen"
+            )
             inspection = service.inspect_report(DAY)
         else:
             assert notifier.notify_if_needed(original, now=case.clock.now) == "om_1"
-            handler.handle(action_frame(approve), replies.append)
-            assert ack_toast(replies[-1])["type"] == "info" and handler.wait_idle()
+            seed_scheduled_preopen(service, approve)
+            assert notifier.sync_latest_card(
+                service.inspect_report(DAY), now=case.clock.now
+            )
             old_withdraw = case.decision("US.ABC", "withdraw")
             case.wave.classes.append("Short crypto")
             inspection = service.inspect_report(DAY)
@@ -347,7 +356,7 @@ def test_preopen_withdraw_persists_consistently_is_mutually_exclusive_and_surfac
     from pathlib import Path
     from types import SimpleNamespace
 
-    from test_paper_approval import seed_legacy_v01
+    from test_paper_approval import seed_legacy_v01, seed_scheduled_preopen
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3 import paper_cli
@@ -383,8 +392,8 @@ def test_preopen_withdraw_persists_consistently_is_mutually_exclusive_and_surfac
     assert notifier.notify_if_needed(plan, now=clock.now) == "om_1"
     ack = []
     with FeishuCardActionHandler(service, notifier) as handler:
-        handler.handle(action_frame(request_for(stock, plan)), ack.append)
-        assert ack_toast(ack[-1])["type"] == "info" and handler.wait_idle()
+        seed_scheduled_preopen(service, request_for(stock, plan))
+        assert notifier.sync_latest_card(service.inspect_report(DAY), now=clock.now)
         [button] = [
             button for button in decision_buttons(http.patches[-1][1])
             if button["value"]["action"] == "withdraw"
@@ -515,6 +524,125 @@ def test_card_ack_precedes_order_and_updates_receipt_without_duplicate(
         receipt = service.inspect_report(DAY)["items"][0]
         assert (receipt["state"], receipt["order_id"]) == ("filled", "62101")
         assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
+
+
+@pytest.mark.parametrize("already_submitted", [False, True])
+def test_accepted_click_reports_card_retired_while_queued(tmp_path, already_submitted):
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    clock = SimpleNamespace(now=NOW)
+    service, _, broker = approval_case(tmp_path, clock=lambda: clock.now)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
+    [item] = inspection["items"]
+    value = request_for(item, inspection)
+
+    def retire_after_acceptance(ack):
+        assert ack_toast(ack)["type"] == "info"
+        clock.now += timedelta(seconds=1)
+        publish_fixture(
+            tmp_path, prepare_exits(service.config.data_root, clock.now, "v03", []),
+        )
+        newer = service.inspect_report(DAY)
+        assert newer["revision"] == "v03"
+        assert all(row.get("item_id") != item["item_id"] for row in newer["items"])
+        assert not any(row["code"] == item["code"] for row in newer["items"])
+        notifier.retire_superseded_cards(DAY, newer["revision"], now=clock.now)
+        assert not notifier.store.confirms_action(
+            DAY, inspection["revision"], inspection["plan_id"], "om_1", item["item_id"],
+        )
+
+    with FeishuCardActionHandler(service, notifier) as handler:
+        if already_submitted:
+            fill_orders(broker, {"BTCUSDT": (62101, item["quantity"], "198")})
+            accepted = []
+            handler.handle(action_frame(value), accepted.append)
+            assert handler.wait_idle()
+            assert ack_toast(accepted[0])["type"] == "info"
+            [receipt] = service.inspect_report(DAY)["items"]
+            assert receipt["order_id"] == "62101" and receipt["submitted_at"]
+        handler.handle(action_frame(value), retire_after_acceptance)
+        assert handler.wait_idle()
+    if already_submitted:
+        assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
+        assert len(http.messages) == 1
+        return
+    assert binance_writes(broker) == []
+    _, notice = http.messages
+    assert all(text in notice["content"] for text in (
+        "没有下单成功", "卡片已更新", "请在新卡上操作",
+    ))
+
+
+@pytest.mark.parametrize("status", ["submitted", "attempt-only", "unavailable"])
+def test_reconcile_error_after_submission_does_not_announce_failure(
+    tmp_path, monkeypatch, status,
+):
+    import sqlite3
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.paper_entry import PaperEntry
+
+    service, _, broker = approval_case(tmp_path)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
+    [item] = inspection["items"]
+    fill_orders(broker, {"BTCUSDT": (62101, item["quantity"], "198")})
+    order_writes = []
+
+    def unavailable(*_args, **_kwargs):
+        raise sqlite3.OperationalError("fixture receipt ledger unavailable")
+
+    def fail_after_order(*_args, **_kwargs):
+        order_writes.extend(path for path, _ in binance_writes(broker)
+                            if path == "/fapi/v1/order")
+        unavailable()
+
+    def attempt_without_stamp(date, **item_filter):
+        [row] = service.order_receipts(date, **item_filter)
+        assert row["attempt_token"]
+        return [row | {"submitted_at": None, "state": "failed"}]
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(PaperEntry, "reconcile", fail_after_order)
+        if status == "unavailable":
+            scoped.setattr(notifier, "order_receipts", unavailable)
+        elif status == "attempt-only":
+            scoped.setattr(notifier, "order_receipts", attempt_without_stamp)
+        with FeishuCardActionHandler(service, notifier) as handler:
+            handler.handle(action_frame(request_for(item, inspection)), lambda _: None)
+            assert handler.wait_idle()
+    assert order_writes == ["/fapi/v1/order"]
+    assert not any("没有下单成功" in row["content"] for row in http.messages)
+    if status != "unavailable":
+        assert len(http.messages) == 1
+        if status == "attempt-only":
+            with monkeypatch.context() as scoped:
+                scoped.setattr(notifier, "order_receipts", attempt_without_stamp)
+                notifier.notify_orders(service.inspect_report(DAY), now=NOW)
+            assert len(http.messages) == 1
+    else:
+        _, pending = http.messages
+        assert "委托状态待核" in pending["content"]
+    notifier.notify_orders(service.inspect_report(DAY), now=NOW)
+    _, *_, sent, filled = http.messages
+    assert "已发送委托" in sent["content"] and "已成交" in filled["content"]
 
 
 @pytest.mark.parametrize(
@@ -662,7 +790,7 @@ def test_worker_reconnects_and_stops_with_configured_endpoint(tmp_path):
     assert stopped.is_set() and not worker.is_alive()
 
 
-@pytest.mark.parametrize("delay", [1, 89])
+@pytest.mark.parametrize("delay", [1, 89, 600])
 def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path, delay):
     import sqlite3
     from datetime import datetime
@@ -702,7 +830,7 @@ def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path,
             "SELECT at FROM approvals WHERE plan=? AND item=?",
             (inspection["plan_id"], item["item_id"]),
         ).fetchone()
-    if delay == 1:
+    if delay < 600:
         assert approval and datetime.fromisoformat(approval[0]) == clicked
         assert len(sdk.writes) == 1
     else:

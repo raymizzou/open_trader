@@ -462,7 +462,7 @@ def test_paper_bridge_and_wave_enforce_member_strength_across_all_classes(
         retain_dec8_component,
     )
 
-    from trend_v3.paper_approval import _has_ready_wave_candidate
+    from trend_v3.paper_approval import wave_allows_class
     from trend_v3.paper_facts import preflight_observations, verify_member_page_strength
     from trend_v3.paper_futu import FutuPaperBroker
 
@@ -570,8 +570,10 @@ def test_paper_bridge_and_wave_enforce_member_strength_across_all_classes(
         assert sdk.quote_calls == []
     assert sdk.writes == []
 
-    ready = permitted and kind != "option"
-    assert _has_ready_wave_candidate(bundle, root, {group}) is ready
+    readiness = {"openings_ready": True, "ready_classes": [group],
+                 "waiting_classes": [], "pending_drill_classes": ["Unfinished class"]}
+    assert wave_allows_class(readiness, group)
+    assert not wave_allows_class(readiness, "Unfinished class")
 
 
 @pytest.mark.parametrize(
@@ -1743,14 +1745,14 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         with service._live(scope, DAY, reply=reply) as entry:
             assert entry.record_reply(plan["id"], reply, now=clock.at)["recorded"]
             if surface == "dispatch-race":
-                quote = sdk.get_market_snapshot
+                prepare = entry.prepare_order
 
-                def snapshot(**params):
-                    if stale["code"] in params["code_list"]:
+                def prepare_after_revocation(line, **kwargs):
+                    if line["code"] == stale["code"]:
                         supersede()
-                    return quote(**params)
+                    return prepare(line, **kwargs)
 
-                monkeypatch.setattr(sdk, "get_market_snapshot", snapshot)
+                monkeypatch.setattr(entry, "prepare_order", prepare_after_revocation)
             else:
                 supersede()
             outcomes = entry.submit(plan["id"], now=clock.at, late_reply=reply)
@@ -2585,8 +2587,8 @@ def bind_revocable_opening_strength(edition, report, selection):
     return revoke
 
 
-@pytest.mark.parametrize("endpoint", ["/fapi/v1/ticker/price", "/fapi/v2/positionRisk"])
-def test_crypto_strength_revoked_during_quote_prevents_leverage_and_order_writes(
+@pytest.mark.parametrize("endpoint", ["/fapi/v1/exchangeInfo", "/fapi/v2/positionRisk"])
+def test_crypto_strength_revoked_during_preparation_prevents_leverage_and_order_writes(
     tmp_path, monkeypatch, capsys, endpoint,
 ):
     from test_paper_crypto_exec import (
@@ -2613,7 +2615,7 @@ def test_crypto_strength_revoked_during_quote_prevents_leverage_and_order_writes
     original = http.responses[key]
 
     def read(params):
-        reads.append(params["symbol"])
+        reads.append(params.get("symbol"))
         response = original(params) if callable(original) else original
         if len(reads) == 1:
             if endpoint == "/fapi/v2/positionRisk":
@@ -2632,11 +2634,11 @@ def test_crypto_strength_revoked_during_quote_prevents_leverage_and_order_writes
     )
     with readonly_store(database) as store:
         assert store.execute("SELECT 1 FROM attempts").fetchall() == []
-    assert reads == ["BTCUSDT"]
+    assert reads == ["BTCUSDT" if endpoint == "/fapi/v2/positionRisk" else None]
 
 
 @pytest.mark.parametrize(("previous", "status", "state"), [
-    ("deny", "already_decided", "denied"), ("approve", "ok", "queued_preopen"),
+    ("deny", "already_decided", "denied"), ("approve", "ok", "active"),
 ])
 def test_interactive_decision_receipt_stays_idempotent_after_strength_revocation(
     tmp_path, previous, status, state,
@@ -2655,6 +2657,8 @@ def test_interactive_decision_receipt_stays_idempotent_after_strength_revocation
     [item] = [row for row in initial["items"] if row["code"] == "US.ABC"]
     decided = service.decide(**request_for(item, initial, previous), now=PREOPEN)
     assert decided["item"]["state"] == state
+    original_orders = broker.writes.copy()
+    assert len(original_orders) == int(previous == "approve")
     revoke()
     broker.quote_calls.clear()
     broker.calls.clear()
@@ -2663,4 +2667,5 @@ def test_interactive_decision_receipt_stays_idempotent_after_strength_revocation
     assert (repeated["status"], repeated["idempotent"], repeated["item"]["state"]) == (
         status, True, state,
     )
-    assert broker.quote_calls == broker.calls == broker.writes == http.calls == []
+    assert broker.quote_calls == broker.calls == http.calls == []
+    assert broker.writes == original_orders

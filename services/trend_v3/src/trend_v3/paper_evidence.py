@@ -30,6 +30,14 @@ INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
 BRIDGE_REPORT_SCHEMA = "trend-v3-paper-evidence/v2"
 BRIDGE_SCHEMA = "trend-v3-daily-observations/v1"
+UNAVAILABLE_REASONS = {
+    "account_or_size_unverified",
+    "broker_disconnected",
+    "paper_account_unavailable",
+    "paper_market_facts_unavailable",
+    "simulate_account_unavailable",
+}
+QUOTE_RETRY_REASONS = UNAVAILABLE_REASONS | {"reference_price_unverified"}
 BRIDGE_SCOPE = ("report_date", "revision", "cutoff", "source", "projection_sha256")
 BRIDGE_SECTIONS = {
     "direct": "大类直属",
@@ -247,6 +255,12 @@ def a_share_symbol(market, raw_code, *, explicit=False):
     ):
         return None, None
     return exchange, symbol
+
+
+def hk_symbol(raw_code):
+    """Reduce 0300.HK, HK.00300 and 300 to OpenD's five digits."""
+    match = re.fullmatch(r"(?:HK\.([0-9]{1,5})|([0-9]{1,5})(?:\.HK)?)", raw_code)
+    return (match[1] or match[2]).zfill(5) if match else raw_code
 
 
 def observation_signal(direction, previous, current, labels):
@@ -1208,6 +1222,8 @@ def routed_candidate(
             prefix_code = route.get("quote_market")
         if prefix_code not in {"SH", "SZ"} or route.get("quote_market") != prefix_code:
             return None, "route_unverified"
+    elif market == "HK" and product == "stock":
+        raw_code = hk_symbol(raw_code)
     if (
         route.get("environment") != "SIMULATE"
         or not text(route.get("account"))

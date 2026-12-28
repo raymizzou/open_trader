@@ -37,6 +37,7 @@ from .paper_evidence import (
     day,
     decimal,
     format_quantity,
+    hk_symbol,
     identity,
     instant,
     paper_report_projection,
@@ -619,7 +620,7 @@ def _opening_label(report, line, evidence_root):
     code = row["code"]
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     perpetual = line["product"] == "crypto" and line.get("contract_type") == "PERPETUAL"
-    missing_cn_stock_currency = False
+    missing_stock_currency = False
     if perpetual:
         _, base = crypto_query_code(code, row.get("currency"))
         order_code = f"CC.{base}USDT"
@@ -630,7 +631,7 @@ def _opening_label(report, line, evidence_root):
         exchange, symbol = a_share_symbol(market, code, explicit=True)
         order_code = f"{exchange}.{symbol}"
         code = f"{symbol}.{exchange}"
-        missing_cn_stock_currency = (
+        missing_stock_currency = (
             exchange is not None and line["product"] == "stock"
             and row["currency"] is None and line["currency"] == "CNY"
         )
@@ -638,11 +639,14 @@ def _opening_label(report, line, evidence_root):
         order_code = (
             line["code"] if line["economic_instrument"] == code.upper() else None
         )
+    elif market == "HK" and line["product"] == "stock":
+        order_code = f"HK.{hk_symbol(code)}"
+        missing_stock_currency = row["currency"] is None and line["currency"] == "HKD"
     else:
         order_code = f"{'CC' if market == 'CRYPTO' else market}.{code}"
     if not perpetual:
         currency_matches = (
-            row["currency"] == line["currency"] or missing_cn_stock_currency
+            row["currency"] == line["currency"] or missing_stock_currency
         )
     if (
         line.get("observation_paths") != [row["projection_path"]]
