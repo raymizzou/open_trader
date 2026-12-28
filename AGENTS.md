@@ -118,9 +118,10 @@ without repeated approval requests; material scope, design-flow, expectation,
 or risk changes and the existing action-specific approval boundaries still
 apply.
 
-Include one concise
-[impact map](docs/operations/agent-verification.md#implementation-impact-map) in
-the approved plan before implementation, and update it as evidence changes.
+In the plan, only estimate the affected test scope and the conflicting test
+expectations. Complete the
+[impact map](docs/operations/agent-verification.md#implementation-impact-map)
+during development, and update it as evidence changes.
 
 When modules/services, behavior, architecture, risk or expected effort/time
 materially exceed the approved plan, pause expanded repairs and obtain approval
@@ -301,6 +302,8 @@ ownership, no-replay, and negative assertions. A regression to any of them
 blocks regardless of severity label, changed lines, or subsystem scope. Fix and
 re-verify it or obtain Ray's explicit disposition. Confirm with Ray in normal
 chat before changing fixture semantics, as for a change to a test expectation.
+Expectation changes that follow directly from Ray's decisions in the approved
+plan need no further confirmation.
 
 Main requests Ray's merge approval only when the
 [merge conditions](docs/operations/agent-verification.md#review-completion-authorized-merge-and-stopping-conditions)

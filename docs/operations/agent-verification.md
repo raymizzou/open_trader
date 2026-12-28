@@ -89,14 +89,17 @@ delegation surface.
 
 ### Implementation impact map
 
-Main owns investigation, requirements, planning and acceptance. Before
-implementation, keep one concise impact map with the approved plan and worker
-brief. Map each changed behavior to its production seam and direct consumers,
-exact affected test nodeids, old expectations to migrate and assertions to
-preserve. Use source/caller evidence to identify consumers, including across
-services for shared production changes. Mark unknown impacts explicitly and
-update this same map when evidence changes. This is planning evidence, not an
-additional gate or a reason to run a full suite.
+Main owns investigation, requirements, planning and acceptance. In the plan,
+estimate the affected test scope and name the test expectations that conflict
+with the plan's decisions. Use source and caller evidence only, without code
+changes or test runs. After approval, put the estimate in the worker brief and
+complete one concise impact map during development. Map each changed behavior to
+its production seam and direct consumers, exact affected test nodeids, old
+expectations to migrate and assertions to preserve. Use source/caller evidence
+to identify consumers, including across services for shared production changes.
+Mark unknown impacts explicitly and update this same map when evidence changes.
+This is development evidence, not an additional gate or a reason to run a full
+suite.
 
 For serial-to-concurrent migrations, include these checks in the map:
 
@@ -358,12 +361,12 @@ control-file reviews use the exact diff against the backed-up source files as
 the Section 1 candidate.
 
 The following files are verbatim copies from Agent Harness commit
-`0bc994bd8547f20d38c9be9514474f9d8f12ff5c`:
+`ca139bd1095738408da852c363f2fb4109282409`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
-| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `20863bca47c633e95212de9ac5e23d2e91e0c13137e0d32b41fa2a9c6aa999a3` |
-| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `39c28899142f45278673335621335d68db815665e63b720de156664efcb675d5` |
+| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `5ef1adfdf310c67559722db37927a916c2f96ecde02c53c3ecb928b2f511c471` |
+| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `59df0196ab415564828baca8863a682c02fd7341c90e8f05c2b64473182a6666` |
 | `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `3f7ad01d7fbe61d770479b4fe3793b9e64772397ea20a96ec13fed5bd995a5b6` |
 | `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `ab85efbbb1c04b4a4bfb9aec40f877b4617d14d284fb094d6f1afb7e2ddd5244` |
 | `docs/test-design.md` | [`docs/operations/test-design.md`](test-design.md) | `cdb1a740804b078075e7efe15029b136abda666f2732c28e69c77fca124d54e0` |
