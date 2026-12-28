@@ -6144,7 +6144,7 @@ def test_dec8_composite_coverage_inherits_only_verified_parent_date(
 
 def frozen_bridge(
     home, specifications, *, late=False, instrument_names=None, group_name=None,
-    cutoff_at=None,
+    cutoff_at=None, cn_currency="CNY",
 ):
     """Retain synthetic report artifacts at the ordinary CLI's real file seam."""
     codes = [item[0] for item in specifications]
@@ -6169,7 +6169,7 @@ def frozen_bridge(
     case_records = []
     for offset, (code, market, state) in enumerate(specifications):
         currency, kind = {
-            "CN": ("CNY", "stock"),
+            "CN": (cn_currency, "stock"),
             "US": ("USD", "stock"),
             "CRYPTO": ("USD", "crypto"),
         }[market]

@@ -205,8 +205,10 @@ def click_feishu_button(handler, message, value):
                "action": {"value": value}}
     frame = Frame(1, 1, 1, 1, headers=[("type", "card")],
                   payload=json.dumps(payload).encode())
-    handler.handle(frame, lambda _ack: None)
+    acks = []
+    handler.handle(frame, acks.append)
     assert handler.wait_idle(), "approval callback did not finish"
+    return acks
 
 
 class TickComplete(Exception):
@@ -217,6 +219,63 @@ class MaintenanceTick(Event):
     def wait(self, timeout=None):
         # Run through the real maintenance body with a controlled clock.
         raise TickComplete
+
+
+def maintenance_tick(supervisor):
+    with suppress(TickComplete):
+        supervisor._maintain()
+    worker = supervisor.kelly_sync.worker
+    if worker is not None:
+        worker.join(5)
+        assert not worker.is_alive(), "Kelly sync did not finish"
+
+
+def holding_rows(dom):
+    return [
+        cells for table in dom.all("div", "holdings") for row in table.all("tr")
+        if (cells := row.all("td"))
+    ]
+
+
+def exit_rows(dom):
+    return [row for exits in dom.all("ul", "paper-exits") for row in exits.all("li")]
+
+
+def capture_day(home, day, clock):
+    import hourly_visual
+
+    config = home / CONFIG
+    evidence = home / DATA / "reports/_evidence"
+    owner = launch_receipt(home, day, {
+        "launch": f"{int(day[-2:]):032x}", "day": day, "name": f"trend507-{day}",
+        "session": "replay", "tab": "replay", "space": "sp0", "terminal": "t1",
+        "argv": ["replay"], "prior_launches": [],
+    })
+    inbox = evidence / day / "inbox"
+    inbox.mkdir(parents=True)
+
+    def command(action, payload=None, options=()):
+        slot = clock().replace(minute=0, second=0, microsecond=0)
+        write(config / "daily-state/scheduled-slot.json", {
+            "day": day, "launch": owner["launch"], "mode": "normal",
+            "slot": slot.isoformat(timespec="minutes"),
+        })
+        state = evidence / ".hourly-visual.json"
+        sys.argv = [
+            "hourly_visual.py", "--state", str(state),
+            "--slot", slot.isoformat(timespec="minutes"), "--day", day,
+            "--launch", owner["launch"], *options, action,
+        ]
+        if payload is not None:
+            request = inbox / "synthetic-input.json"
+            write(request, payload)
+            sys.argv.append(str(request))
+        hourly_visual.current_time = clock
+        with redirect_stdout(StringIO()) as response:
+            assert hourly_visual.main() == 0, f"collection rejected {day} {action}"
+        return json.loads(response.getvalue())
+
+    return owner, inbox, command
 
 
 def play(saved, pin, output):
@@ -304,50 +363,13 @@ def play(saved, pin, output):
     supervisor = new_service()
 
     def tick():
-        with suppress(TickComplete):
-            supervisor._maintain()
-        worker = supervisor.kelly_sync.worker
-        if worker is not None:
-            worker.join(5)
-            assert not worker.is_alive(), "Kelly sync did not finish"
+        maintenance_tick(supervisor)
 
     def callback(message, value):
         with FeishuCardActionHandler(
             supervisor.service, supervisor.notifier,
         ) as handler:
             click_feishu_button(handler, message, value)
-
-    def day_setup(day):
-        owner = launch_receipt(home, day, {
-            "launch": f"{int(day[-2:]):032x}", "day": day, "name": f"trend507-{day}",
-            "session": "replay", "tab": "replay", "space": "sp0", "terminal": "t1",
-            "argv": ["replay"], "prior_launches": [],
-        })
-        inbox = evidence / day / "inbox"
-        inbox.mkdir(parents=True)
-
-        def command(action, payload=None, options=()):
-            slot = now.replace(minute=0, second=0, microsecond=0)
-            write(config / "daily-state/scheduled-slot.json", {
-                "day": day, "launch": owner["launch"], "mode": "normal",
-                "slot": slot.isoformat(timespec="minutes"),
-            })
-            state = evidence / ".hourly-visual.json"
-            sys.argv = [
-                "hourly_visual.py", "--state", str(state),
-                "--slot", slot.isoformat(timespec="minutes"), "--day", day,
-                "--launch", owner["launch"], *options, action,
-            ]
-            if payload is not None:
-                request = inbox / "synthetic-input.json"
-                write(request, payload)
-                sys.argv.append(str(request))
-            hourly_visual.current_time = clock
-            with redirect_stdout(StringIO()) as response:
-                assert hourly_visual.main() == 0, f"collection rejected {day} {action}"
-            return json.loads(response.getvalue())
-
-        return owner, inbox, command
 
     def held(temperature, day, inbox, command, *, symbol="SOL"):
         [target] = command("held-watch")["targets"]
@@ -387,14 +409,10 @@ def play(saved, pin, output):
 
     def check_sol_holding(day, *, pending):
         dom = Parser((reports / f"{day}.html").read_text()).root
-        [sol] = [
-            cells for table in dom.all("div", "holdings") for row in table.all("tr")
-            if (cells := row.all("td")) and cells[0].text() == SYMBOL
-        ]
+        [sol] = [cells for cells in holding_rows(dom) if cells[0].text() == SYMBOL]
         assert sol[1].text() == "−2 SOL"
         pending_exits = [
-            row for exits in dom.all("ul", "paper-exits") for row in exits.all("li")
-            if row.text().startswith(f"{CODE} · 退出待核")
+            row for row in exit_rows(dom) if row.text().startswith(f"{CODE} · 退出待核")
         ]
         assert bool(pending_exits) == pending, f"SOL exit pending expected {pending}"
 
@@ -412,7 +430,7 @@ def play(saved, pin, output):
 
         for scene in fixture:
             day = scene["day"]
-            owner, inbox, command = day_setup(day)
+            owner, inbox, command = capture_day(home, day, clock)
             for entry in scene["submissions"]:
                 now = datetime.fromisoformat(entry["observed_at"])
                 slot = now.replace(minute=0, second=0, microsecond=0)

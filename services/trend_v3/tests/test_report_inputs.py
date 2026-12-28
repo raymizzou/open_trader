@@ -24,6 +24,7 @@ from test_daily_class_json import (
     SERVICE,
     crypto_held_row,
     hourly_command,
+    stock_held_row,
     submit_boards,
 )
 from test_daily_tab_schedule import (
@@ -399,6 +400,58 @@ def test_committed_crypto_held_maps_detail_and_real_frame_time(capture_builder):
     frame = edition / proof["frame"]["path"]
     assert frame.read_bytes() == b"fixture/held-crypto"
     assert proof["frame"]["sha256"] == sha256(frame.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("crypto_rejected", [False, True])
+def test_held_report_input_keeps_valid_market_after_other_market_rejected(
+    capture_builder, crypto_rejected, monkeypatch,
+):
+    _, _, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    at = f"{DAY}T08:05:00+08:00"
+    stock = stock_held_row(at)
+    crypto = crypto_held_row("SOL", at)
+    invalid, valid = (crypto, stock) if crypto_rejected else (stock, crypto)
+    with pytest.raises(AssertionError, match="invalid .*held observation"):
+        bad = invalid | {"data_date": "2026-12-13"}
+        run("held", {"observed_at": at, "observations": [bad]}, hour="08", slot_day=DAY)
+    run("held", {"observed_at": at, "observations": [valid]}, hour="08", slot_day=DAY)
+    before = build("before-held", cutoff=f"{DAY}T08:04:00+08:00")
+    assert not (before / "held-exit-observations.json").exists()
+    after = build("after-held", cutoff=f"{DAY}T08:06:00+08:00")
+    manifest = json.loads((after / "held-exit-observations.json").read_bytes())
+    [entry] = manifest["records"]
+    raw = (after / entry["path"]).read_bytes()
+    assert sha256(raw).hexdigest() == entry["sha256"]
+    record = json.loads(raw)
+    assert {key: record[key] for key in (
+        "market", "instrument_type", "instrument_id", "code", "data_date",
+        "surface", "updated_at", "observed_at", "temperature",
+    )} == {key: valid[key] for key in (
+        "market", "instrument_type", "instrument_id", "code", "data_date",
+        "surface", "updated_at", "observed_at", "temperature",
+    )}
+    assert record["labels"] == valid["signals"]
+    assert (after / record["frame"]["path"]).read_text() == valid["source"]
+
+    from trend_v3 import paper_exit
+
+    # Supply the two verified origins independently of the capture under test.
+    origins = [{
+        "code": row["code"], "instrument_id": row["instrument_id"],
+        "market": row["market"], "state": "pending", "quantity": "100",
+        "origin": {"opened_at": f"{BASIS}T09:30:00+08:00"},
+    } for row in (stock, crypto)]
+    origins[1].update(product="crypto", direction="short")
+    monkeypatch.setattr(paper_exit, "stock_origins", lambda *_: origins)
+    projection = json.loads((after / "reader-projection.json").read_bytes())
+    frozen = paper_exit.freeze_exits(
+        after, after, projection, manifest["revision"], manifest["source_release"],
+        capture={key: manifest[key] for key in ("revision", "source_release")},
+    )
+    assert {row["code"]: row["state"] for row in frozen["rows"]} == {
+        valid["code"]: "due", invalid["code"]: "pending",
+    }
 
 
 def _read_directory(edition):

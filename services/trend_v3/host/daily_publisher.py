@@ -199,7 +199,7 @@ def _collection_facts(edition, watermark):
         "targets": collection["targets"],
     }
     if (manifest := edition / OBSERVATIONS).exists():
-        facts["crypto_held"] = sorted(
+        facts["held"] = sorted(
             [row[field] for field in ("code", "data_date", "temperature", "labels")]
             for path in observation_refs(read_json(manifest))
             for row in (read_json(edition / path),)

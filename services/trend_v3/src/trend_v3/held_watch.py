@@ -7,8 +7,9 @@ from stat import S_ISDIR
 
 from .daily_class_store import DailyJsonMissingError, read_capture_watermark
 from .favorite_heat import instrument_key, nonzero_position
+from .market_calendars import builtin_market_calendars, target_dates
 from .paper_authority import private_bytes, strict_json
-from .paper_evidence import TAIPEI, instant
+from .paper_evidence import TAIPEI, a_share_symbol, instant
 from .paper_facts import FactsMissing, crypto_query_code
 from .paper_report import atomic_private
 from .paper_store import readonly_store
@@ -16,6 +17,7 @@ from .paper_store import readonly_store
 WATCH_FILE = "held-watch.json"
 FIELDS = {"code", "market", "product_type", "name"}
 WATCH_FIELDS = {"schema_version", "updated_at", "symbols"}
+CN_STOCK_MARKETS = {"CN", "SH", "SZ"}
 
 
 def _watch_symbols(path):
@@ -65,6 +67,10 @@ def write_held_watch(root, database, now):
     atomic_private(path, json.dumps(watch, sort_keys=True).encode())
 
 
+def cn_held_data_date(day):
+    return target_dates(day, builtin_market_calendars(day, markets=("CN",)))["CN"]
+
+
 def read_held_watch(root, day, now):
     def skip(reason):
         return {"status": "skip", "reason": reason}
@@ -75,7 +81,7 @@ def read_held_watch(root, day, now):
 
     try:
         rows = _watch_symbols(root / WATCH_FILE)
-        crypto = {}
+        crypto, stocks = {}, {}
         for row in rows:
             if not isinstance(row, dict) or row.keys() != FIELDS or not all(
                 isinstance(value, str) and value for value in row.values()
@@ -87,13 +93,19 @@ def read_held_watch(root, day, now):
                            "product_type": "crypto", "name": symbol}:
                     raise ValueError("invalid crypto held watch row")
                 crypto[row["code"]] = symbol
+            elif row["market"] in CN_STOCK_MARKETS and row["product_type"] == "stock":
+                prefix, _, number = row["code"].partition(".")
+                exchange, symbol = a_share_symbol(row["market"], number)
+                if exchange is None or prefix != exchange or number != symbol:
+                    raise ValueError("invalid stock held watch row")
+                stocks[row["code"]] = symbol
     except FileNotFoundError:
         return skip("missing")
     except (FactsMissing, OSError, ValueError):
         return skip("corrupt")
     if not rows:
         return skip("empty")
-    if not crypto:
+    if not (crypto or stocks):
         return skip("unsupported_market")
 
     reports = root / "reports"
@@ -108,6 +120,19 @@ def read_held_watch(root, day, now):
     basis = (report_day - timedelta(days=1)).isoformat()
     targets = [{"search": crypto[code], "data_date": basis}
                for code in sorted(crypto.keys() - collected)]
+    stock_day = cn_held_data_date(day) if stocks else None
+    if stock_day:
+        stock_collected = {
+            row["code"] for row in observations
+            if row["market"] == "CN" and row["instrument_type"] == "stock"
+            and row["data_date"] == stock_day
+        }
+        targets.extend(
+            {"search": stocks[code], "market": "CN", "data_date": stock_day}
+            for code in sorted(stocks.keys() - stock_collected)
+        )
     if not targets:
-        return skip("already_collected")
+        return skip(
+            "calendar_unavailable" if stocks and not stock_day else "already_collected",
+        )
     return {"status": "ready", "targets": targets}

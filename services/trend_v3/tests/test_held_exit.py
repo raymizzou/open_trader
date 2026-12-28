@@ -40,6 +40,7 @@ from test_paper_entry import (
 from trend_v3 import kelly_paper, paper_cli, paper_exit, paper_report
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import offline_verified_reader, report_kelly
+from trend_v3.market_calendars import builtin_applicability
 from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
 from trend_v3.paper_futu import FutuPaperBroker
 
@@ -379,7 +380,7 @@ def expand_opening_report(home, root, now):
 
 
 def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
-               shares=100, entry_price="20", expansion=None):
+               shares=100, entry_price="20", expansion=None, cn_currency="CNY"):
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     release_dir.mkdir(parents=True)
     discipline = release_dir / "纪律.md"
@@ -394,7 +395,7 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
     root, live, now, _, _ = frozen_bridge(
         home,
         [(stock, market, "qualified")],
-        late=not cn,
+        late=not cn, cn_currency=cn_currency,
     )
     sdk = cn_sdk if cn else PlanningOpenD()
     clock, call = tab_cli(home, monkeypatch, sdk, live, start=now)
@@ -514,6 +515,7 @@ def publish_exit_edition(
     *,
     calendar_sdk=None,
     formal_calendar_required=False,
+    cn_calendar=None,
     opening_source=None,
     revision="v03",
     boundary=None,
@@ -560,6 +562,10 @@ def publish_exit_edition(
             "sha256": sha256(window.read_bytes()).hexdigest(),
             "source_revision": revision, "source_release": RELEASE,
         }
+    if cn_calendar is not None:
+        target, proof = cn_calendar
+        projection["collection"]["targets"]["CN"] = target
+        projection["collection"]["target_evidence"]["CN"] = proof
     if calendar_sdk is not None:
         broker = FutuPaperBroker({"port": 11111}, sdk=calendar_sdk)
         try:
@@ -2701,6 +2707,184 @@ def test_recorded_policy_does_not_require_historical_right_side(reason):
     assert scheduled_policy(legacy) == (
         "trend-v3-held-stock-danger/v1" if reason == "危险信号" else None
     )
+
+
+def cn_builtin_calendar():
+    calendar = builtin_applicability(DAY)
+    return calendar["targets"]["CN"], calendar["target_evidence"]["CN"]
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "no-acquired-at", "changed-content", "wrong-target", "withdrawn",
+    "after-cutoff", "invalid-acquired-at",
+])
+def test_formal_cn_stock_exit_checks_builtin_calendar(tmp_path, monkeypatch, capsys,
+                                                     delivery_host, case):
+    sdk = BridgeOpenD()
+    root, live, _, clock, _ = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    clock.at += timedelta(seconds=4)
+    target, proof = cn_builtin_calendar()
+    proof = proof.copy()
+    if case == "verified":
+        proof["acquired_at"] = clock.at.isoformat()
+        proof["observed_at"] = (clock.at - timedelta(minutes=1)).isoformat()
+    elif case == "changed-content":
+        proof["sessions"] = proof["sessions"][1:]
+    elif case == "wrong-target":
+        target = proof["sessions"][-2]
+    elif case == "withdrawn":
+        target, proof["state"] = None, "unknown"
+    elif case == "after-cutoff":
+        proof["acquired_at"] = (clock.at + timedelta(seconds=1)).isoformat()
+    elif case == "invalid-acquired-at":
+        proof["acquired_at"] = None
+    publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=(target, proof),
+        code="SH.699998", market="CN", instrument_id="exact-CN-699998.SH",
+        temperature="平",
+    )
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    [row] = report.selection["held_exits"]["rows"]
+    if case in {"verified", "no-acquired-at"}:
+        assert row["state"] == "due"
+        assert "calendar_sha256" not in row["proof"]
+        assert paper_exit.scheduled_policy(row) is None
+    else:
+        assert row["state"] == "pending"
+        assert row["reason"] == "exit_market_calendar_unverified"
+
+
+@pytest.mark.parametrize("case", ["short-inventory", "superseded"])
+def test_cn_stock_preopen_dispatch_requires_current_approval_and_sellable_inventory(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
+):
+    root, live, sdk = next_day_held_launch(tmp_path, monkeypatch, capsys)
+    clock = SimpleNamespace(at=datetime.fromisoformat(f"{DAY}T08:05:00+08:00"))
+    sdk.positions[0]["can_sell_qty"] = 0
+    sdk.snapshot_time = f"{DATA_DAY} 15:00:00"
+    assert test_paper_entry.run_daily_plan(
+        tmp_path, sdk, clock.at, live, monkeypatch, command=("status",),
+    ) == 0
+    capsys.readouterr()
+    args = {
+        "formal_calendar_required": True, "cn_calendar": cn_builtin_calendar(),
+        "code": "SH.699998", "market": "CN",
+        "instrument_id": "exact-CN-699998.SH", "temperature": "平",
+    }
+    _, boundary = publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch, **args,
+    )
+    service = held_approval_service(tmp_path, root, clock)
+    [frozen] = frozen_report(root, DAY, "v03", RELEASE).selection["held_exits"]["rows"]
+    assert frozen["state"] == "due", frozen
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    assert item["state"] == "actionable" and item.get("is_exit"), inspection
+    [queued] = approve_current_held_exits(service, DAY)
+    assert queued["state"] == "queued_preopen"
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
+
+    if case == "superseded":
+        clock.at = clock.at.replace(hour=9, minute=5)
+        publish_exit_edition(
+            tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+            revision="v04", boundary=boundary, **args,
+        )
+        [new] = service.inspect_report(DAY)["items"]
+        assert new["state"] == "actionable" and new.get("approve_token")
+        sdk.positions[0]["can_sell_qty"] = 100
+    else:
+        sdk.positions[0]["can_sell_qty"] = 99
+    clock.at = clock.at.replace(hour=9, minute=30)
+    sdk.snapshot_time = f"{DAY} 09:30:00"
+    dispatched = service.dispatch_due_openings(DAY)
+    if case == "superseded":
+        assert not dispatched
+    else:
+        [blocked] = dispatched
+        assert blocked["state"] not in {"active", "filled", "unknown"}
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
+
+
+@pytest.mark.parametrize("currency", [None, "CNY"], ids=["missing", "cny"])
+def test_cn_stock_opening_currency_preserves_origin_and_gross_kelly(
+    tmp_path, monkeypatch, capsys, delivery_host, currency,
+):
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=sdk, cn_currency=currency,
+    )
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=cn_builtin_calendar(),
+        code="SH.699998", market="CN", instrument_id="exact-CN-699998.SH",
+        temperature="平",
+    )
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    [frozen] = report.selection["held_exits"]["rows"]
+    evidence = root / "reports/_evidence" / DAY / "v03"
+    [readback] = paper_exit.retained_exits(
+        report.projection, report.selection, report.info, evidence,
+    )
+    initial = (0, 0, "—", "—", "—", "—")
+    assert frozen["state"] == readback["state"] == "due"
+    assert readback["origin"]["group"] == "Verified board group"
+    assert readback["origin"]["currency"] == "CNY"
+    place = sdk.place_order
+
+    def sell_order(**params):
+        status, orders = place(**params)
+        orders[0]["order_id"] = "synthetic-currency-sell"
+        return status, orders
+
+    monkeypatch.setattr(sdk, "place_order", sell_order)
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    approve_current_held_exits(held_approval_service(tmp_path, root, clock))
+    assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
+        ("BUY", 100), ("SELL", 100),
+    ]
+    assert report_kelly(root, evidence, report, clock.at)["metrics"][
+        "Verified board group"
+    ] == initial
+    clock.at += timedelta(seconds=1)
+    sdk.history.append(sdk.writes[-1] | {
+        "order_id": "synthetic-currency-sell", "order_status": "FILLED_ALL",
+        "dealt_qty": 100, "dealt_avg_price": "22",
+    })
+    sdk.positions = []
+    for _ in range(2):
+        clock.at += timedelta(seconds=1)
+        assert call("reconcile", plan["id"]) == 0
+        stats = report_kelly(root, evidence, report, clock.at)
+        assert stats["metrics"]["Verified board group"] == (
+            1, 1, "100.00%", "10.00%", "—", "—",
+        )
+
+
+@pytest.mark.parametrize("currency", ["USD", ""], ids=["conflict", "empty-string"])
+def test_cn_stock_opening_source_rejects_non_cny_currency(
+    tmp_path, monkeypatch, capsys, currency,
+):
+    from trend_v3 import kelly_report
+
+    root, _, _, _, _ = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=BridgeOpenD())
+    evidence = root / "reports/_evidence"
+    with closing(sqlite3.connect(evidence / ".paper-entry/state.sqlite3")) as db:
+        (body,) = db.execute("SELECT body FROM plans").fetchone()
+    [line] = json.loads(body)["lines"]
+    report = frozen_report(root, DAY, "v02", RELEASE)
+    [source] = kelly_report.retained_bridge(
+        report.projection, report.selection, report.info, evidence,
+    )
+    group, _, _ = kelly_report._opening_label(report, line, evidence)
+    assert group == "Verified board group"
+    monkeypatch.setattr(kelly_report, "retained_bridge",
+                        lambda *_: [source | {"currency": currency}])
+    with pytest.raises(ValueError, match="opening source is unverified"):
+        kelly_report._opening_label(report, line, evidence)
 
 
 def test_held_calendar_records_real_early_request_range():
