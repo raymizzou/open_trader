@@ -11,7 +11,7 @@ import os
 import re
 import stat
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from hashlib import sha256
@@ -26,6 +26,7 @@ from uuid import uuid4
 from . import paper_cli
 from .class_versions import same_class_version, same_scan_version
 from .collection_recovery import daily_pool_has_records, load_daily_pool
+from .kelly_paper_source import frozen_report
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -38,30 +39,25 @@ from .paper_authority import (
     scheduled_launch,
 )
 from .paper_entry import (
-    CRYPTO_DISPATCH_SLACK,
-    LATE_DISPATCH_SLACK,
-    OPEN_DISPATCH_SLACK,
     OPEN_WAKE_SLACK,
-    LateAuthorization,
     PaperEntry,
+    approval_deadline,
     encode,
-    late_deadline,
     late_trade_date,
     plan_identity_matches,
 )
 from .paper_evidence import (
-    BRIDGE_MARKETS,
+    QUOTE_RETRY_REASONS,
     TAIPEI,
     TEMPERATURES,
+    UNAVAILABLE_REASONS,
     bridge_projection,
     day,
     decimal,
     format_quantity,
     instant,
-    parent_class_entry_gap,
     parent_temperature_direction_ok,
     parse_row_signals,
-    product_for,
     quantity_decimal,
     text,
 )
@@ -74,12 +70,9 @@ from .paper_exit import (
     retained_exits,
 )
 from .paper_facts import (
-    late_execution_terms,
-    previous_close_gap,
     produce,
     retained_bridge,
     retained_opening_strengths_verified,
-    verify_member_page_strength,
 )
 from .paper_futu import BrokerUnavailable
 from .paper_hk_inverse import order_product as hk_inverse_order
@@ -112,13 +105,6 @@ DECISION_FIELDS = {
     "expires_at",
 }
 CLASS_WAITING = "当前大类下钻尚未完成，暂不生成委托"
-UNAVAILABLE_REASONS = {
-    "account_or_size_unverified",
-    "broker_disconnected",
-    "paper_account_unavailable",
-    "paper_market_facts_unavailable",
-    "simulate_account_unavailable",
-}
 
 
 class ApprovalAuthError(ValueError):
@@ -400,17 +386,6 @@ class ActionSigner:
         return None
 
 
-@dataclass(frozen=True)
-class DeferredLateDecision:
-    plan_id: str
-    item_id: str
-    reply: dict
-    scope: dict
-    deadline: datetime
-    guard_band: timedelta
-    authorization: LateAuthorization
-
-
 class ApprovalService:
     def __init__(self, config, signer, *, broker_factory=None, clock=None):
         self.config = config
@@ -424,10 +399,8 @@ class ApprovalService:
         self.broker_factory = broker_factory or self._broker
         self.wake_event = Event()
         self.maintenance_wake = Event()
-        self.pending_card_syncs = set()
-        self._deferred_late = {}
-        self._decision_queue_lock = Lock()
         self.locks = defaultdict(RLock)
+        self.quote_retry_times = {}
         self.refresh_locks = defaultdict(RLock)
         self.synced_plans = {}
         self.pending_display_refreshes = set()
@@ -485,7 +458,6 @@ class ApprovalService:
             check_opening_lines=lambda plan, lines: self.check_opening_lines(
                 plan, lines, report_date,
             ),
-            recheck_late=lambda line, now: late_execution_terms(broker, line, now),
             allow_wave=allow_wave if database is None else None,
         )
 
@@ -737,6 +709,19 @@ class ApprovalService:
             expand_wave = matched and _wave_openings_unlocked(
                 plan, artifacts[0], readiness
             )
+            retry_quotes = matched and not expand_wave and (
+                self._retry_planning(plan) or any(
+                    row.get("reason") in QUOTE_RETRY_REASONS
+                    and wave_allows_line(readiness, artifacts[0], row)
+                    for row in (*plan.get("skipped", ()), *plan.get("observations", ()))
+                )
+            )
+            if retry_quotes:
+                created = current[1]
+                last_retry = max(
+                    created, self.quote_retry_times.get(report_date, created),
+                )
+                retry_quotes = now - last_retry >= timedelta(minutes=1)
             today = now.astimezone(TAIPEI).date()
             next_day = day(report_date) + timedelta(days=1)
             info = artifacts[2]
@@ -748,18 +733,17 @@ class ApprovalService:
             if (
                 not missed_open and planning_budget
                 and planning_state != last_planning_state and readiness["wave_ready"]
-                and (
-                    not matched or expand_wave
-                    or self._retry_planning(plan)
-                )
+                and (not matched or expand_wave or retry_quotes)
             ):
                 try:
-                    if expand_wave:
+                    if expand_wave or retry_quotes:
                         if self.live_clock:
                             now = max(now, self.live_clock())
                         projected = self._entry(scope, report_date)
                         if not projected.wave_dispatch_pending(plan, now):
                             planning = True
+                            if retry_quotes:
+                                self.quote_retry_times[report_date] = now
                     else:
                         planning = True
                 except ValueError as error:
@@ -790,7 +774,7 @@ class ApprovalService:
             try:
                 self._plan_for_inspection(
                     scope, artifacts, matched, now, readiness,
-                    expand_wave=expand_wave,
+                    expand_wave=expand_wave or retry_quotes, retry_quotes=retry_quotes,
                 )
             except ValueError as error:
                 live_now = max(now, self.live_clock()) if self.live_clock else now
@@ -858,7 +842,7 @@ class ApprovalService:
 
     def _plan_for_inspection(
         self, scope, artifacts, matched, now, readiness,
-        *, expand_wave,
+        *, expand_wave, retry_quotes=False,
     ):
         report_date = scope["date"]
         binding = ("revision", "source", "projection_sha256", "selection_sha256")
@@ -866,6 +850,12 @@ class ApprovalService:
         digest = sha256(
             (info["projection_sha256"] + info["selection_sha256"]).encode()
         ).hexdigest()
+
+        def adds_item(plan, proposed):
+            known = {PaperEntry.economic_key(line) for line in plan["lines"]}
+            return any(
+                PaperEntry.economic_key(line) not in known for line in proposed["lines"]
+            )
 
         @contextmanager
         def guard(at, proposed):
@@ -888,8 +878,9 @@ class ApprovalService:
                     and live == readiness
                     and live["wave_ready"]
                     and (
-                        (plan is not None and _wave_openings_unlocked(
-                            plan, latest[0], live,
+                        (plan is not None and (
+                            adds_item(plan, proposed) if retry_quotes
+                            else _wave_openings_unlocked(plan, latest[0], live)
                         ))
                         if expand_wave
                         else wave_allows_plan(proposed, proposed["lines"], latest, live)
@@ -905,7 +896,9 @@ class ApprovalService:
                 now=now,
                 edition=(int(info["revision"][1:]), digest),
                 commit_guard=guard,
-                expansion_needed=expansion_needed if expand_wave else None,
+                expansion_needed=(
+                    expansion_needed if expand_wave and not retry_quotes else None
+                ),
                 expand_wave=expand_wave,
             )
 
@@ -1191,12 +1184,10 @@ class ApprovalService:
                     "reason_text": PAPER_REASONS.get(reason, "原持仓或退出条件待核"),
                 }
 
-    def _line_item(self, entry, store, plan, line, approvals, now):
-        item_id = line["item"]
-        opens = instant(line["opens_at"])
+    @staticmethod
+    def _order_fields(plan, line, inverse):
         crypto = line.get("contract_type") == "PERPETUAL"
         long = line["direction"] == "long"
-        inverse = hk_inverse_order(line)
         if line.get("action") in EXIT_ACTIONS:
             side = "平多" if long else "平空"
             if line.get("exit_kind") == "trim-third":
@@ -1226,14 +1217,11 @@ class ApprovalService:
                     "timezone",
                 )
             },
-            "item_id": item_id,
+            "item_id": line["item"],
             "plan_id": plan["id"],
-            "is_preopen": now < opens,
             "route_label": "Binance Demo USDS-M 1x" if crypto else "Futu SIMULATE",
             "direction_label": direction,
         }
-        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
-            result["execution_window_end"] = cutoff.isoformat()
         if not result["unit"]:
             result["unit"] = (
                 line["code"].removeprefix("CC.").removesuffix("USDT")
@@ -1242,6 +1230,14 @@ class ApprovalService:
                 if line["product"] == "future"
                 else "股"
             )
+        return result
+
+    def _line_item(self, entry, store, plan, line, approvals, now):
+        item_id, opens = line["item"], instant(line["opens_at"])
+        inverse = hk_inverse_order(line)
+        result = self._order_fields(plan, line, inverse) | {"is_preopen": now < opens}
+        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
+            result["execution_window_end"] = cutoff.isoformat()
         approved = approvals.get(item_id)
         decision = entry.decision(store, plan["id"], line)
         if approved is not None and quantity_decimal(approved["quantity"]) == 0:
@@ -1257,12 +1253,24 @@ class ApprovalService:
             }
         attempt = entry.attempt(store, line)
         approved_at = instant(approved["at"]) if approved is not None else None
+        if approved_at is not None:
+            result["approved_at"] = approved["at"]
         if attempt is not None and not (
             approved_at is not None and approved_at >= opens
             and entry.first_not_submitted(attempt)
         ):
-            return result | self._receipt(attempt, line)
-        if approved is not None and now < opens:
+            stamp = store.execute(
+                "SELECT submitted_at FROM attempt_dispatches WHERE token = ?",
+                (attempt["token"],),
+            ).fetchone()
+            return result | self._receipt(attempt, line) | {
+                "submitted_at": stamp[0] if stamp else None,
+            }
+        scheduled_opening = (
+            approved_at is not None and approved_at < opens
+            and entry.opening_event(store, plan, line, approved["at"]) is not None
+        )
+        if scheduled_opening and now < opens and decision is None:
             queued = result | {
                 "state": "queued_preopen",
                 "state_text": "已同意 · 已入盘前队列（待开盘自动报单）",
@@ -1275,14 +1283,14 @@ class ApprovalService:
         if approved is not None:
             reason = (decision or {}).get("reason")
             if reason is None and approved_at is not None:
-                if approved_at < opens:
+                if scheduled_opening:
                     if now <= opens + OPEN_WAKE_SLACK:
                         return result | {
                             "state": "queued_preopen",
                             "state_text": "已同意 · 开盘报单处理中",
                         }
                     reason = "missed_open"
-                elif now >= late_deadline(line, approved_at):
+                elif now >= approval_deadline(line, approved_at):
                     reason = "late_dispatch_deadline"
                 elif late_trade_date(line, approved_at) and late_trade_date(line, now):
                     return result | {
@@ -1438,10 +1446,6 @@ class ApprovalService:
                     status="ok" if previous == action else "already_decided",
                     idempotent=True,
                 )
-                with self._decision_queue_lock:
-                    deferred = self._deferred_late.get((report_date, item_id))
-                if deferred is not None and deferred.plan_id == plan_id:
-                    result["deferred_late"] = True
                 return result
             if (
                 action == "approve" and line.get("action") not in EXIT_ACTIONS
@@ -1464,13 +1468,8 @@ class ApprovalService:
                 )
             ):
                 raise ApprovalWindowError("本项目报单时段已结束")
-            if (
-                (preopen and now > opens + OPEN_WAKE_SLACK)
-                or (
-                    not preopen and now >= min(expiry, late_deadline(line, decision_at))
-                )
-            ):
-                raise ApprovalWindowError("本项目报单时段已结束")
+            if action == "approve" and now >= approval_deadline(line, decision_at):
+                raise ApprovalWindowError("同意已过期，或者本项目报单时段已结束")
             reply = {
                 "event_id": "interactive-" + uuid4().hex,
                 "plan": plan_id,
@@ -1482,7 +1481,8 @@ class ApprovalService:
                 "at": decision_at.isoformat(),
                 "delivered_at": delivered.isoformat(),
                 "decision": action,
-                "late_timing_disclosed": not preopen,
+                "late_timing_disclosed": True,
+                "interactive_immediate": action == "approve",
                 "items": [
                     {
                         "item": item_id,
@@ -1495,7 +1495,7 @@ class ApprovalService:
                 raise ApprovalStaleError("计划时间待核")
             entry_context = (
                 self._live(scope, report_date, reply=reply)
-                if action == "approve" and now >= opens
+                if action == "approve"
                 else nullcontext(self._entry(scope, report_date, reply=reply))
             )
             outcomes = []
@@ -1503,28 +1503,23 @@ class ApprovalService:
                 recorded = entry.record_reply(plan_id, reply, now=now)
                 if not recorded or not recorded["recorded"]:
                     raise ApprovalStaleError("模拟盘决定未写入，请重新载入日报")
-                if action == "approve" and now >= opens:
+                if action == "approve":
                     call_now = max(now, clock())
-                    deadline = (
-                        opens + OPEN_DISPATCH_SLACK if preopen
-                        else min(expiry, late_deadline(line, decision_at))
-                    )
-                    if call_now >= deadline:
-                        raise ApprovalAuthError("互动审批授权无效或已过期")
-                    if not preopen and self._defer_late(
-                        entry, plan_id, line, reply, scope, call_now, deadline,
-                    ):
-                        self._invalidate_plan_display(report_date)
-                        return self._decision_result(
-                            artifacts, plan, item_id, now,
-                        ) | {"deferred_late": True}
-                    timing = (
-                        {"opening": opens, "wake_now": wake_now} if preopen
-                        else {"late_reply": reply, "deadline_cap": deadline}
-                    )
-                    outcomes = entry.submit(
-                        plan_id, now=call_now, item=item_id, **timing
-                    )
+                    deadline = approval_deadline(line, decision_at)
+                    if call_now < deadline:
+                        outcomes = entry.submit(
+                            plan_id, now=call_now, item=item_id, late_reply=reply,
+                            deadline_cap=deadline,
+                        )
+                    with transaction(self.database) as store:
+                        if not entry.attempt(store, line) and not entry.decision(
+                            store, plan_id, line,
+                        ):
+                            reason = (outcomes[0].get("reason") if outcomes else None)
+                            entry.finalize(
+                                store, plan_id, line,
+                                reason or "late_dispatch_deadline",
+                            )
                     if any(
                         row["state"] in {"active", "unknown", "filled"}
                         for row in outcomes
@@ -1532,13 +1527,10 @@ class ApprovalService:
                         entry.reconcile(
                             plan_id, now=call_now, items={item_id}, pending_only=True
                         )
-            if action == "withdraw" or (
-                action == "approve" and preopen and (now < opens or any(
-                    row["state"] == "skipped" and row.get("reason") == WAVE_REASON
-                    for row in outcomes
-                ))
-            ):
+            if action == "withdraw":
                 self.wake_event.set()
+            if action == "approve":
+                self.maintenance_wake.set()
             result = self._decision_result(artifacts, plan, item_id, now)
             self._invalidate_plan_display(report_date)
         self._try_refresh_report(report_date, now)
@@ -1555,139 +1547,6 @@ class ApprovalService:
             "item": item,
             "report": {key: value for key, value in report.items() if key != "items"},
         }
-
-    def _defer_late(self, entry, plan_id, line, reply, scope, now, deadline):
-        guard = (
-            CRYPTO_DISPATCH_SLACK if line.get("product") == "crypto"
-            else LATE_DISPATCH_SLACK
-        )
-        opening = min(entry.approved_openings(plan_id, now=now), default=None)
-        if opening is None or opening >= deadline or opening - now > guard:
-            return False
-        item_id = line["item"]
-        token = entry.take_late_authorization(plan_id, item_id, reply["event_id"])
-        if token is None:
-            raise ApprovalStaleError("模拟盘决定未取得当次报单授权")
-        with self._decision_queue_lock:
-            self._deferred_late[(scope["date"], item_id)] = DeferredLateDecision(
-                plan_id, item_id, reply, scope, deadline, guard, token,
-            )
-        self.wake_event.set()
-        return True
-
-    def queue_card_sync(self, date, message_id):
-        with self._decision_queue_lock:
-            self.pending_card_syncs.add((date, message_id))
-        self.maintenance_wake.set()
-
-    def take_card_syncs(self):
-        with self._decision_queue_lock:
-            ready = self.pending_card_syncs.copy()
-            self.pending_card_syncs.clear()
-        return ready
-
-    def deferred_late_days(self):
-        with self._decision_queue_lock:
-            return {date for date, _ in self._deferred_late}
-
-    def _late_for_day(self, report_date):
-        with self._decision_queue_lock:
-            return [item for (date, _), item in self._deferred_late.items()
-                    if date == report_date]
-
-    @staticmethod
-    def _late_wake(item, opening, now):
-        if (
-            now >= item.deadline or opening is None or opening >= item.deadline
-            or opening - now > item.guard_band
-        ):
-            return now
-        if opening > now:
-            return opening
-        return min(item.deadline, opening + OPEN_DISPATCH_SLACK)
-
-    def next_deferred_late_wake(self, report_date, *, now):
-        items = self._late_for_day(report_date)
-        if not items:
-            return None
-        opening = self.next_opening_wake(report_date, now=now)
-        return min(self._late_wake(item, opening, now) for item in items)
-
-    def dispatch_deferred_late(self, report_date, *, now):
-        if not self._late_for_day(report_date):
-            return []
-        outcomes = []
-        with self._locked(report_date):
-            clock = self.live_clock or self.clock
-            now = max(now, clock())
-            current = self._current(report_date)
-            current_plan = current[0] if current else None
-            if current_plan is not None and not self.check_plan(
-                current_plan, report_date,
-            ):
-                current_plan = None
-            opening = (self.next_opening_wake(report_date, now=now)
-                       if current_plan is not None else None)
-            for pending in self._late_for_day(report_date):
-                now = max(now, clock())
-                same_plan = (
-                    current_plan is not None and current_plan["id"] == pending.plan_id
-                )
-                expired = now >= pending.deadline
-                if same_plan and self._late_wake(pending, opening, now) > now:
-                    continue
-                if not same_plan or expired:
-                    pending.authorization.consumed = True
-                    if same_plan:
-                        outcome = self._expire_deferred_late(
-                            report_date, current_plan, pending,
-                        )
-                        if outcome is not None:
-                            outcomes.append(outcome)
-                with self._decision_queue_lock:
-                    del self._deferred_late[(report_date, pending.item_id)]
-                if not same_plan or expired:
-                    continue
-                with self._live(
-                    pending.scope, report_date, reply=pending.reply,
-                ) as entry:
-                    if not entry.adopt_late_authorization(pending.authorization):
-                        continue
-                    call_now = max(now, clock())
-                    if call_now >= pending.deadline:
-                        if self.check_plan(current_plan, report_date):
-                            outcome = self._expire_deferred_late(
-                                report_date, current_plan, pending,
-                            )
-                            if outcome is not None:
-                                outcomes.append(outcome)
-                        continue
-                    submitted = entry.submit(
-                        pending.plan_id, now=call_now, item=pending.item_id,
-                        late_reply=pending.reply, deadline_cap=pending.deadline,
-                    )
-                    outcomes.extend(submitted)
-                    if any(row["state"] in {"active", "unknown", "filled"}
-                           for row in submitted):
-                        entry.reconcile(
-                            pending.plan_id, now=max(now, clock()),
-                            items={pending.item_id}, pending_only=True,
-                        )
-            if dispatch_mutated(outcomes):
-                self._invalidate_plan_display(report_date)
-        return outcomes
-
-    def _expire_deferred_late(self, report_date, plan, pending):
-        entry = self._entry(pending.scope, report_date)
-        line = next(line for line in plan["lines"] if line["item"] == pending.item_id)
-        with transaction(self.database) as store:
-            if (
-                entry.attempt(store, line) is None
-                and entry.decision(store, pending.plan_id, line) is None
-            ):
-                return entry.finalize(
-                    store, pending.plan_id, line, "late_dispatch_deadline",
-                )
 
     def _try_refresh_report(self, report_date, now):
         try:
@@ -1768,6 +1627,8 @@ class ApprovalService:
                     and opens <= now <= opens + OPEN_WAKE_SLACK
                     and projected.attempt(store, line) is None
                     and projected.decision(store, plan["id"], line) is None
+                    and projected.opening_event(store, plan, line, approval["at"])
+                    is not None
                 ]
             outcomes = []
             if due:
@@ -1796,6 +1657,45 @@ class ApprovalService:
         if refresh and changed:
             self.refresh_report(report_day, now=now)
         return outcomes
+
+    def order_receipts(self, report_day, *, plan_id=None, item_id=None):
+        """Read every attempt for the report day, even after its plan retires."""
+        with readonly_store(self.database) as store:
+            if store is None:
+                return []
+            store.row_factory = Row
+            rows = store.execute(
+                """SELECT a.*, p.body, d.submitted_at FROM attempts a
+                   JOIN plans p ON p.id = a.plan
+                   LEFT JOIN attempt_dispatches d ON d.token = a.token
+                   WHERE p.report_day = ? AND a.plan = COALESCE(?, a.plan)
+                     AND a.item = COALESCE(?, a.item) ORDER BY a.rowid""",
+                (report_day, plan_id, item_id),
+            ).fetchall()
+        receipts, names = [], {}
+        for row in rows:
+            plan = json.loads(row["body"])
+            line = {line["item"]: line for line in plan["lines"]}[row["item"]]
+            code, paths = line["code"], line.get("observation_paths", ())
+            if paths and row["plan"] not in names:
+                names[row["plan"]] = {}
+                with suppress(OSError, ValueError, KeyError, TypeError):
+                    frozen = frozen_report(
+                        self.config.data_root, report_day, plan["report_version"],
+                        plan["report_context"]["release"],
+                    )
+                    if frozen.matches(plan):
+                        names[row["plan"]] = {
+                            path: asset.get("name") for path, *_, asset in
+                            bridge_projection(frozen.projection)}
+            plan_names = names.get(row["plan"], {})
+            name = next((plan_names[p] for p in paths if plan_names.get(p)), code)
+            receipts.append(self._order_fields(plan, line, hk_inverse_order(line))
+                            | self._receipt(row, line) | {
+                "name": name, "is_exit": line.get("action") in EXIT_ACTIONS,
+                "quantity": row["quantity"], "submitted_at": row["submitted_at"],
+            })
+        return receipts
 
     def _pending_receipts(self, report_day):
         with readonly_store(self.database) as store:
@@ -2325,30 +2225,6 @@ def _wave_exits(artifacts, directory):
     )
 
 
-def _has_ready_wave_candidate(artifacts, evidence, classes):
-    if not classes:
-        return False
-    report, selection, info = artifacts
-    try:
-        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
-        return any(
-            row["group"] in classes
-            and row["state"] == "qualified"
-            and product_for(
-                row["instrument_type"],
-                BRIDGE_MARKETS.get(row["market"], row["market"]),
-            )
-            not in (None, "option")
-            and parent_class_entry_gap(report, row) is None
-            and verify_member_page_strength(report, selection, row, evidence)
-            and previous_close_gap(report, row, evidence, defer_broker_close=True)
-            is None
-            for row in rows or ()
-        )
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        return False
-
-
 def wave_readiness(report_date, artifacts, now, paths):
     """Evaluate frozen scheduled evidence without contacting a broker."""
     result = {
@@ -2381,7 +2257,6 @@ def wave_readiness(report_date, artifacts, now, paths):
         ),
         key=lambda item: (_board_page(item[1], start, end) or item[0], item[0]),
     )
-    latest = boards[-1][1] if boards else {}
     parents = _archived_parents(boards, start, end)
     collection = projection.get("collection") or {}
     rows = (collection.get("parent_board") or {}).get("groups", ())
@@ -2423,7 +2298,6 @@ def wave_readiness(report_date, artifacts, now, paths):
         for direction in ("long", "short")
         for group in projection.get(direction, ())
     }
-    ready_threshold_classes = set()
     for row in rows:
         market, name = cash_calendar_market(row.get("market")), row["name"]
         if row.get("indicator") == "flashing_yellow":
@@ -2455,42 +2329,11 @@ def wave_readiness(report_date, artifacts, now, paths):
             result["pending_drill_classes"].append(name)
         else:
             result["ready_classes"].append(name)
-            if direction:
-                ready_threshold_classes.add(name)
     due_exit, pending = _wave_exits(artifacts, evidence_day)
     if pending:
         result["pending_exit_codes"] = pending
     due_exit = due_exit and now >= midnight
-    board_timestamp = _board_time(
-        latest.get("page_time_iso")
-        or latest.get("page_timestamp")
-        or projection.get("board_version"),
-        start,
-        end,
-    )
-    board_waiting = (
-        latest.get("page_indicator") == "flashing_yellow"
-        or board_timestamp is None
-        or not start <= board_timestamp < end
-        or (cutoff is not None and board_timestamp > cutoff)
-    )
-    before_fallback = cutoff is None or now - cutoff < timedelta(minutes=45)
-    exit_waiting = pending and before_fallback
-    drill_waiting = (
-        not board_waiting
-        and not exit_waiting
-        and before_fallback
-        and result["pending_drill_classes"]
-        and not _has_ready_wave_candidate(
-            artifacts, paths[0].parent.parent, ready_threshold_classes
-        )
-    )
-    result["openings_ready"] = bool(
-        not board_waiting
-        and not exit_waiting
-        and not drill_waiting
-        and result["ready_classes"]
-    )
+    result["openings_ready"] = bool(result["ready_classes"])
     result["wave_ready"] = result["openings_ready"] or due_exit
     return result
 

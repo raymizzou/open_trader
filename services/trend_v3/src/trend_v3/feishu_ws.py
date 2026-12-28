@@ -663,21 +663,22 @@ class FeishuCardActionHandler:
 
     def _decide(self, value, message_id, received_at):
         date = value["report_date"]
-        if value["action"] == "approve" and not self._confirmed_action(
-            value, message_id,
-        ):
-            return
-        rejected = None
+        approving = value["action"] == "approve"
+        card_updated = approving and not self._confirmed_action(value, message_id)
+        rejected = "审批卡片已更新，请在新卡上操作" if card_updated else None
         try:
-            result = self.service.decide(**value, now=received_at)
+            if not card_updated:
+                self.service.decide(**value, now=received_at)
         except (BrokerUnavailable, OSError, ValueError, sqlite3.Error) as error:
             rejected = str(error) if isinstance(error, ValueError) else "审批状态待核"
             LOGGER.warning("Feishu card decision could not complete (%s)", date)
-        else:
-            if result.get("deferred_late") is True:
-                self.service.queue_card_sync(date, message_id)
-                return
-        self._sync_decision(value, message_id, rejected)
+        if approving and rejected is not None and self.notifier is not None:
+            try:
+                self.notifier.notify_rejected_click(value, received_at, rejected)
+            except (NotificationError, OSError, ValueError, sqlite3.Error):
+                LOGGER.warning("Could not report the rejected click (%s)", date)
+        if not card_updated:
+            self._sync_decision(value, message_id, rejected)
 
     def _sync_decision(self, value, message_id, rejected):
         date = value["report_date"]

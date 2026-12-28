@@ -1326,6 +1326,11 @@ def test_historical_crypto_trim_keeps_its_verified_receipt_after_full_close(
 def test_pending_crypto_exit_upgrades_to_verified_closure(
     tmp_path, monkeypatch, capsys
 ):
+    from test_held_exit import held_approval_service
+    from test_interactive_notify import CardHTTP, make_notifier
+
+    from trend_v3.interactive_web import Supervisor
+
     opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
     opened.clock.at = NOW + timedelta(minutes=2)
     before_trim = prepare_exits(
@@ -1392,6 +1397,28 @@ def test_pending_crypto_exit_upgrades_to_verified_closure(
     assert "卖出 0.0013 BTC" in summary
     assert f"平仓日期 {cli[-1]}" in summary
     assert "退出待核" not in html and "缺市场日历" not in html
+
+    date = opened.clock.at.date().isoformat()
+    service = held_approval_service(tmp_path, opened.root, opened.clock)
+    report = service.inspect_report(date)
+    assert report["revision"] == "v06"
+    assert close["lines"][0]["item"] not in {
+        row.get("item_id") for row in report["items"]
+    }
+    feishu = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, feishu, request_json=feishu.request,
+        inspect_report=service.inspect_report,
+    )
+    for _ in range(2):
+        supervisor = Supervisor(service, startup_pin=RELEASE, notifier=notifier)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+        supervisor._maintain()
+    [notice] = [
+        row["content"] for row in feishu.messages
+        if "已成交" in row["content"] and "数量 0.0013" in row["content"]
+    ]
+    assert "CC.BTCUSDT" in notice and "平仓" in notice and "成交均价" in notice
 
 
 @pytest.mark.parametrize(

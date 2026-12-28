@@ -444,7 +444,7 @@ def test_live_shaped_tree_freezes_and_replays_to_opener(tmp_path, monkeypatch):
         pytest.param("partial", "pending", id="partial"),
         pytest.param("advance-partial", "pending", id="advance-partial"),
         pytest.param("drift", None, id="drift"),
-        pytest.param("row-gone", None, id="row-gone"),
+        pytest.param("row-gone", "complete", id="row-gone"),
         pytest.param("advance-complete", "complete", id="advance-complete"),
     ],
 )

@@ -972,6 +972,44 @@ def record_stale_class_watermarks(scope, rows, updated):
         by_date[row_date] = max(by_date.get(row_date, stamp), stamp)
 
 
+def reusable_board_classes(state, args, board, observed, rows, histories):
+    if not rows or declared_member_targets(board, args.day, observed):
+        return []
+    seen = {row["name"]: row for row in rows}
+    page = page_time(board).isoformat()
+    reusable = []
+    for name, history in histories.items():
+        latest, (direction, version, row_date), since = direction_epoch_state(history)
+        row = seen.get(name)
+        if direction is None or row_date is None or since is None:
+            continue
+        key = list(version)
+        strength = strength_value(row.get("strength")) if row else None
+        if (
+            instant(latest[0]) > observed
+            or row is not None and (
+                row.get("indicator") != "flashing_yellow"
+                or row.get("row_date") != row_date
+                or strength is not None and strength_direction(strength) != direction
+                or not same_class_version(key, row_date, class_version_key(row, page), row_date)
+            )
+        ):
+            continue
+        if completed_matches(state, name, key, row_date, direction=direction):
+            reusable.append(name)
+        elif name == "BTC" and not state.get("completed", {}).get(name):
+            # BTC's page tree is bound to the running collector release.
+            candidate = {"version": key, "row_date": row_date, "direction": direction,
+                         "direction_since": since}
+            progress, _ = crypto_live_progress(
+                args, candidate, observed,
+                continuous_since=crypto_continuity_start(history),
+            )
+            if progress["complete"]:
+                reusable.append(name)
+    return reusable
+
+
 def board_observation(state, args, board, observed):
     empty = {"candidates": [], "class_decisions": [], "candidate_reasons": {}}
     if not visual_scope(board):
@@ -1037,8 +1075,11 @@ def board_observation(state, args, board, observed):
     epochs = {}
     stale_observed_classes = set()
     changed = set()
+    reusable = reusable_board_classes(state, args, board, observed, rows, histories)
+    if reusable:
+        empty["carried_classes"] = sorted(reusable)
     if rows and settled_header:
-        absent = histories.keys() - {row["name"] for row in rows}
+        absent = histories.keys() - {row["name"] for row in rows} - set(reusable)
         for name in absent:
             latest, _, _ = direction_epoch_state(histories[name])
             if tuple(map(instant, latest)) > (observed, updated):
@@ -2663,10 +2704,11 @@ def crypto_board_history(boards):
     for board in boards:
         row = next((row for row in board["rows"] if row["name"] == "BTC"), None)
         if row is None:
-            if board["complete"] and board.get("page_indicator") in (None, "green"):
-                yield board_withdrawal_epoch(
-                    board["observed_at"], board["page_timestamp"],
-                )
+            if (
+                board["complete"] and board.get("page_indicator") in (None, "green")
+                and "BTC" not in board.get("carried_classes", ())
+            ):
+                yield board_withdrawal_epoch(board["observed_at"], board["page_timestamp"])
             continue
         strength = strength_value(row.get("strength"))
         if not (
@@ -3637,6 +3679,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         }
         if decisions:
             record["daily_class_decisions"] = decisions
+        if result.get("carried_classes"):
+            record["carried_classes"] = result["carried_classes"]
         if record.get("page_indicator") not in (None, "green", "flashing_yellow"):
             del record["page_indicator"]
         if targets := declared_member_targets(payload, args.day, observed):
@@ -4209,6 +4253,8 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
         if record["complete"] and record.get("page_indicator") in (None, "green"):
             visible = {row["name"] for row in record["rows"]}
             for name in seen.keys() - visible:
+                if name in record.get("carried_classes", ()):
+                    continue
                 if name not in withdrawn_classes:
                     direction_history.setdefault(name, []).append(
                         board_withdrawal_epoch(at, page),
@@ -4241,7 +4287,26 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
     ordered = sorted(boards, key=page_order)
     baseline = next((board for board in reversed(ordered) if board["complete"]), None)
     latest, rows = baseline or ordered[0], {}
+    settled, carried = {}, {}
     for record in ordered:
+        if record["complete"]:
+            carried = {name: settled[name] for name in record.get("carried_classes", ())
+                       if name in settled}
+        for row in record["rows"]:
+            if (
+                settled_indicator(row) and board_text(row.get("source"))
+                and row.get("row_date") is not None
+                and strength_value(row.get("strength")) is not None
+                and (record["complete"] or daily_partial_row_verified(row))
+            ):
+                key = class_version_key(row, record["page_timestamp"])
+                settled[row["name"]] = row | {
+                    "version_key": key, "page_timestamp": record["page_timestamp"],
+                    "observed_at": record["observed_at"],
+                    "first_observed_at": first_rows[
+                        row["name"], version_scope(key, row["row_date"]), row["row_date"]
+                    ],
+                }
         if (
             baseline and record is not baseline
             and page_order(record) <= page_order(baseline)
@@ -4257,6 +4322,12 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
             page, at = record["page_timestamp"], record["observed_at"]
             for row in record["rows"]:
                 name, row_date = row["name"], row.get("row_date")
+                kept = carried.get(name)
+                if (record["complete"]
+                        and row.get("indicator") == "flashing_yellow" and kept
+                        and kept["row_date"] == row_date):
+                    rows[name] = kept
+                    continue
                 if (daily_delivery and not record["complete"]
                         and not daily_partial_row_verified(row)):
                     continue
@@ -4295,6 +4366,8 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                         "version_key": version, "page_timestamp": page,
                         "observed_at": at, "first_observed_at": first,
                     }
+    for name, row in carried.items():
+        rows.setdefault(name, row)
     for name, row in rows.items():
         _, (direction, version, row_date), since = direction_epoch_state(
             direction_history.get(name, ()),
@@ -5455,15 +5528,24 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
             "blocking_step": "no verified board observed by cutoff",
         }
     rows = board_rows(board["rows"])
+    baseline_rows = board_rows(baseline["rows"]) if baseline else {}
+    present = rows.keys() & baseline_rows.keys()
     complete = (
-        board["complete"] and len(rows) == len(baseline["rows"])
-        and count_reconciled(baseline, baseline.get("header_count"), len(rows))
+        baseline is not None and board["complete"] and len(present) == len(baseline["rows"])
+        and count_reconciled(baseline, baseline.get("header_count"), len(present))
     )
     if complete:
+        carried = set(baseline.get("carried_classes", ()))
+        raw_rows = {row["name"]: row for row in baseline["rows"]}
+        rows = {name: baseline_rows[name] if name in carried else row
+                for name, row in rows.items() if name in present}
         for source_row in board["rows"]:
-            row = rows.get(source_row["name"])
+            name = source_row["name"]
+            row = rows.get(name)
             if row is None:
                 continue
+            if name in carried:
+                source_row = raw_rows[name]
             if "market" in source_row:
                 row.setdefault("market", source_row["market"])
             if "indicator" in source_row:
@@ -5869,7 +5951,9 @@ def project_daily_class_snapshots(evidence, day, *, pool_inputs=None, checkpoint
         ), None)
         if decision:
             reason = decision["daily_class_decisions"][name]
-            if reason in DAILY_PENDING_REASONS:
+            if reason == "updating" and name in decision.get("carried_classes", ()):
+                pass
+            elif reason in DAILY_PENDING_REASONS:
                 snapshot = incomplete_daily_snapshot(
                     snapshot, "pending_update", reason, decision["observed_at"],
                 )
@@ -6087,7 +6171,7 @@ def sync_daily_json_from_hourly(
                 )
                 if (
                     reason == "updating" and prior.get("status") == "complete"
-                    and name in state.get("completed", {}) and name != "BTC"
+                    and name in result.get("carried_classes", ())
                     and not partial_board and not retry_board and not has_calendar
                 ):
                     continue

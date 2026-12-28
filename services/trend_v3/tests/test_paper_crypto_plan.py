@@ -32,7 +32,6 @@ from trend_v3.paper_broker import CompositePaperBroker, futu_route
 from trend_v3.paper_cli import public_plan
 from trend_v3.paper_entry import PaperEntry
 from trend_v3.paper_facts import (
-    late_execution_terms,
     produce,
     retained_bridge,
     verify_member_page_strength,
@@ -1065,7 +1064,6 @@ def test_crypto_execution_requires_approval_across_submit_and_cycle(
             broker,
             session(),
             verify_reply=offline_reply,
-            recheck_late=lambda line, at: late_execution_terms(broker, line, at),
         )
         report, facts = produced_bridge(fixture, broker, now=now)
         plan = service.plan(report, facts, now=now)
@@ -1429,7 +1427,6 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
     broker = composite(PlanningOpenD(), http)
     service = PaperEntry(
         tmp_path / "paper.sqlite", broker, session(), verify_reply=offline_reply,
-        recheck_late=lambda line, at: late_execution_terms(broker, line, at),
     )
     data, facts = produced_bridge(fixture, broker)
     plan = service.plan(data, facts, now=NOW)
@@ -1593,7 +1590,7 @@ class TwoMarketOpenD(PlanningOpenD):
         )
 
 
-def test_plain_futu_multi_account_submit_reuses_one_snapshot(tmp_path):
+def test_plain_futu_multi_account_submit_restores_accounts_without_snapshot(tmp_path):
     sdk = TwoMarketOpenD()
     broker = FutuPaperBroker({"port": 11111}, sdk=sdk)
     assert broker.account_scope() == {}
@@ -1639,9 +1636,7 @@ def test_plain_futu_multi_account_submit_reuses_one_snapshot(tmp_path):
         "US.ABC": "active",
         "HK.00700": "active",
     }
-    assert sorted(
-        params["acc_id"] for kind, params in sdk.calls if kind == "funds"
-    ) == [42, 43]
+    assert not [params for kind, params in sdk.calls if kind == "funds"]
     assert {(row["code"], row["acc_id"]) for row in sdk.writes} == {
         ("US.ABC", 42),
         ("HK.00700", 43),

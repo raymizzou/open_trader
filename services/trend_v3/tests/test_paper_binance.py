@@ -1422,7 +1422,7 @@ def test_min_notional_uses_live_mark_price_on_both_sides():
     assert all((method, path) != premium for method, path, *_ in http.calls)
 
 
-def test_capacity_preflight_blocks_undersized_frozen_order_before_attempt(tmp_path):
+def test_broker_receives_frozen_order_below_planning_notional_minimum(tmp_path):
     from decimal import Decimal
 
     from test_paper_entry import OPEN, PREOPEN, approval
@@ -1439,14 +1439,26 @@ def test_capacity_preflight_blocks_undersized_frozen_order_before_attempt(tmp_pa
     (line,) = plan["lines"]
     assert line["quantity"] == "0.0008"
     assert service.approve(plan["id"], approval(plan), now=PREOPEN)
-    (skipped,) = service.submit(plan["id"], now=OPEN)
-    assert (skipped["state"], skipped["reason"]) == (
-        "skipped",
-        "approved_size_unavailable",
-    )
+    orders = []
+
+    def accepted(params):
+        orders.append(params)
+        return order_receipt(
+            clientOrderId=params["newClientOrderId"], origQty=params["quantity"],
+            status="NEW", executedQty="0", cumQuote="0", avgPrice="0",
+        )
+
+    http.responses["POST", "/fapi/v1/order"] = accepted
+    first_call = len(http.calls)
+    (submitted,) = service.submit(plan["id"], now=OPEN)
+    assert submitted["state"] == "active"
+    [order] = orders
+    assert order["quantity"] == "0.0008"
     with transaction(service.database) as store:
-        assert store.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
-    assert all(method == "GET" for method, *_ in http.calls)
+        assert store.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 1
+    assert not any(
+        path == "/fapi/v1/premiumIndex" for _, path, *_ in http.calls[first_call:]
+    )
     assert broker.capacity(line) == Decimal(0)
 
     usdt.update(marginBalance="5000", availableBalance="5000")

@@ -965,6 +965,8 @@ def next_day_held_launch(home, monkeypatch, capsys):
 
 
 def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=False):
+    from test_paper_approval import request_for, seed_scheduled_preopen
+
     from trend_v3 import paper_cli
 
     root, live, sdk = next_day_held_launch(home, monkeypatch, capsys)
@@ -1013,7 +1015,9 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     if flat:
         assert line["signal"] == "当期个股温度为平"
     service = held_approval_service(home, root, clock)
-    [queued] = approve_current_held_exits(service, today)
+    inspection = service.inspect_report(today)
+    [item] = inspection["items"]
+    queued = seed_scheduled_preopen(service, request_for(item, inspection))["item"]
     assert queued["state"] == "queued_preopen" and len(sdk.writes) == 1
     wait((opening - clock.at).total_seconds())
     assert clock.at == opening
@@ -1878,7 +1882,8 @@ def test_unverified_exit_skips_broker(
             2 if case in {"other-tab", "wrong-approval", "changed-rule"} else 0
         )
         capsys.readouterr()
-    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
+    sides = [order["trd_side"] for order in sdk.writes]
+    assert sides == (["BUY", "SELL"] if case in {"closed", "halted"} else ["BUY"])
     assert not (root / "kelly-paper/paper-kelly.sqlite").exists()
 
 
@@ -2759,6 +2764,10 @@ def test_formal_cn_stock_exit_checks_builtin_calendar(tmp_path, monkeypatch, cap
 def test_cn_stock_preopen_dispatch_requires_current_approval_and_sellable_inventory(
     tmp_path, monkeypatch, capsys, delivery_host, case,
 ):
+    from test_paper_approval import request_for
+
+    from trend_v3.paper_approval import ApprovalStaleError
+
     root, live, sdk = next_day_held_launch(tmp_path, monkeypatch, capsys)
     clock = SimpleNamespace(at=datetime.fromisoformat(f"{DAY}T08:05:00+08:00"))
     sdk.positions[0]["can_sell_qty"] = 0
@@ -2781,8 +2790,7 @@ def test_cn_stock_preopen_dispatch_requires_current_approval_and_sellable_invent
     inspection = service.inspect_report(DAY)
     [item] = inspection["items"]
     assert item["state"] == "actionable" and item.get("is_exit"), inspection
-    [queued] = approve_current_held_exits(service, DAY)
-    assert queued["state"] == "queued_preopen"
+    request = request_for(item, inspection)
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
     if case == "superseded":
@@ -2794,16 +2802,16 @@ def test_cn_stock_preopen_dispatch_requires_current_approval_and_sellable_invent
         [new] = service.inspect_report(DAY)["items"]
         assert new["state"] == "actionable" and new.get("approve_token")
         sdk.positions[0]["can_sell_qty"] = 100
+        with pytest.raises(ApprovalStaleError):
+            service.decide(**request)
     else:
         sdk.positions[0]["can_sell_qty"] = 99
+        blocked = service.decide(**request)["item"]
+        assert blocked["state"] == "blocked"
+        assert blocked["reason"] == "exit_inventory_unverified"
     clock.at = clock.at.replace(hour=9, minute=30)
     sdk.snapshot_time = f"{DAY} 09:30:00"
-    dispatched = service.dispatch_due_openings(DAY)
-    if case == "superseded":
-        assert not dispatched
-    else:
-        [blocked] = dispatched
-        assert blocked["state"] not in {"active", "filled", "unknown"}
+    assert service.dispatch_due_openings(DAY) == []
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
 

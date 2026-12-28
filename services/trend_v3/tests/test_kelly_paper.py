@@ -93,7 +93,6 @@ class Replay:
             self.broker,
             session(),
             verify_reply=offline_reply,
-            recheck_late=lambda line, now: (line, None),
         )
         projection, facts = report("FIXTURE" if submit else "UNROUTED")
         if not submit:
@@ -426,10 +425,12 @@ class BridgeReplay(Replay):
     """Replay the frozen bridge with signed approval and an offline Futu SDK."""
 
     def __init__(self, tmp_path, monkeypatch):
+        submitted_before_session = OPEN.replace(hour=0, minute=5) - timedelta(hours=13)
         self.folder = tmp_path.resolve() / "private"
         self.folder.mkdir(mode=0o700, parents=True)
         self.root, _, now, self.revision, _ = frozen_bridge(
             self.folder, [("FIXTURE", "US", "qualified")], late=True,
+            cutoff_at=submitted_before_session,
         )
         # Retain a complete synthetic reader board so normal catalog/preview
         # consumers can replay this same frozen scenario without patched metadata.
@@ -500,18 +501,28 @@ class BridgeReplay(Replay):
         self.plan = service._current(DAY)[0]
         assert self.plan["lines"][0]["quantity"] == 300
         [stock] = inspection["items"]
-        assert service.decide(**request_for(stock, inspection))["item"]["state"] == (
-            "queued_preopen"
-        )
+        request = request_for(stock, inspection)
+        assert service.decide(**request)["item"]["state"] == "active"
+        assert service.decide(**request)["idempotent"]
+        (submitted,) = sdk.writes
+        assert clock.at.date() < OPEN.date()
         clock.at = OPEN + timedelta(seconds=1)
         sdk.snapshot_time = f"{DAY} 09:30:00"
-        [submitted_order] = service.dispatch_due_openings(DAY)
-        assert submitted_order["state"] == "active"
-        (submitted,) = sdk.writes
+        assert service.dispatch_due_openings(DAY) == []
         sdk.history = [submitted | {
             "order_id": "paper-a", "order_status": "FILLED_ALL",
             "dealt_qty": 300, "dealt_avg_price": "10",
         }]
+        history_ranges = []
+
+        def by_submission_date(*, start, end, **params):
+            history_ranges.append((start, end))
+            placed = submitted_before_session.date().isoformat()
+            return sdk.query(
+                "history", params, sdk.history if start <= placed <= end else []
+            )
+
+        monkeypatch.setattr(sdk, "history_order_list_query", by_submission_date)
         sdk.positions = [{
             "acc_id": 42, "code": "US.FIXTURE", "currency": "USD",
             "qty": 300, "can_sell_qty": 300, "market_val": "3000",
@@ -519,6 +530,8 @@ class BridgeReplay(Replay):
         }]
         clock.at += timedelta(seconds=1)
         assert service.reconcile_active_orders(DAY)
+        assert history_ranges == [(submitted_before_session.date().isoformat(), DAY)]
+        assert len(sdk.writes) == 1
         view = service.inspect_report(DAY)
         [settled] = view["items"]
         assert settled["state"] == "filled" and settled["filled"] == "300"

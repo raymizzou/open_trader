@@ -988,7 +988,7 @@ def test_signed_decision_places_hk_buy_once_and_displays_fill(tmp_path, outcome)
     "gap",
     ["price", "lot", "capacity", "account", "working_order", "gross", "quote"],
 )
-def test_hk_proxy_budget_rechecked(tmp_path, gap):
+def test_hk_proxy_budget_rechecked(tmp_path, gap, monkeypatch):
     fixture = archive(tmp_path, clock="09:20")
     _, info = freeze(tmp_path, fixture)
     verify_reader(tmp_path, fixture, info)
@@ -998,8 +998,6 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap):
     inspection = service.inspect_report(REPORT_DAY, now=now)
     item = next(item for item in inspection["items"] if item["code"] == "HK.07399")
     assert item["quantity"] == 20 and sdk.writes == []
-    decision = service.decide(**request_for(item, inspection), now=now)
-    assert decision["item"]["state"] == "queued_preopen"
 
     now = at("09:30")
     sdk.snapshot_time = now.isoformat()
@@ -1026,13 +1024,7 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap):
             }
         ]
     elif gap == "quote":
-        snapshot = sdk.get_market_snapshot
-
-        def wrong_instrument(**params):
-            status, [row] = snapshot(**params)
-            return status, [row | {"code": "HK.07376"}]
-
-        sdk.get_market_snapshot = wrong_instrument
+        monkeypatch.setattr(sdk, "get_market_snapshot", lambda **_: (-1, "unavailable"))
     elif gap == "working_order":
         sdk.order_list_query = lambda **params: sdk.query(
             "orders",
@@ -1051,9 +1043,22 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap):
                 }
             ],
         )
-    result = service.dispatch_due_openings(REPORT_DAY, now=now)
-    assert sdk.writes == []
-    assert not result or result[0]["state"] == "skipped"
+    current = service.inspect_report(REPORT_DAY, now=now)
+    click = next(item for item in current["items"] if item["code"] == "HK.07399")
+    first_quote = len(sdk.quote_calls)
+    result = service.decide(**request_for(click, current), now=now)
+    assert sdk.quote_calls[first_quote:] == []
+    if gap == "account":
+        assert sdk.writes == []
+        assert result["item"]["state"] == "blocked"
+    else:
+        [order] = sdk.writes
+        assert (order["code"], order["qty"], order["order_type"]) == (
+            "HK.07399",
+            20,
+            "MARKET",
+        )
+        assert result["item"]["state"] == "active"
 
 
 @pytest.mark.parametrize(
@@ -1181,6 +1186,7 @@ def test_hk_proxy_exit_is_manual_sell(tmp_path, monkeypatch, inventory):
         sdk.positions[0]["can_sell_qty"] = 50
     elif inventory == "ambiguous":
         sdk.positions.append(sdk.positions[0].copy())
+    monkeypatch.setattr(sdk, "get_market_snapshot", lambda **_: (-1, "unavailable"))
     approved = request_for(exit_item, review)
     result = service.decide(**approved, now=now)["item"]
     assert service.decide(**approved, now=now)["idempotent"]
