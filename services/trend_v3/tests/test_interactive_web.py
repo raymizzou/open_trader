@@ -550,6 +550,42 @@ def test_feishu_decision_updates_card_and_keeps_receipt_on_patch_failure(
     assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
 
 
+def test_supervisor_notifies_filled_us_order_on_previous_taipei_report_day(tmp_path):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import FilledOpenD
+    from test_paper_entry import DAY, OPEN
+
+    from trend_v3.interactive_web import Supervisor, report_days
+
+    clock = SimpleNamespace(now=OPEN - timedelta(minutes=10))
+    sdk = FilledOpenD()
+    service, _, _ = approval_case(
+        tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
+    )
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    plan = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(plan, now=clock.now) == "om_1"
+    next_day = (datetime.fromisoformat(DAY) + timedelta(days=1)).date()
+    clock.now = datetime.fromisoformat(f"{next_day}T00:30+08:00")
+    assert DAY not in report_days(service, clock.now)
+    plan = service.inspect_report(DAY)
+    [stock] = [item for item in plan["items"] if item["code"] == "US.ABC"]
+    assert service.decide(**request_for(stock, plan))["item"]["state"] == "filled"
+    for _ in range(2):
+        supervisor = Supervisor(service, startup_pin="fixture", notifier=notifier)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+        supervisor._maintain()
+    _, sent, filled = http.messages
+    assert "已发送委托" in sent["content"] and "US.ABC" in sent["content"]
+    assert "已成交" in filled["content"] and "US.ABC" in filled["content"]
+    assert len(sdk.writes) == 1
+
+
 def test_supervisor_patches_active_order_when_broker_reconciles_fill(tmp_path):
     import json
     from queue import Queue

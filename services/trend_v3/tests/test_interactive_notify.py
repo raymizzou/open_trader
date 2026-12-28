@@ -133,6 +133,7 @@ def test_rejected_click_notice_omits_unavailable_order_details(tmp_path):
     )
     [message] = http.messages
     card = json.loads(message["content"])
+    assert "委托状态待核" in card["header"]["title"]["content"]
     assert card["elements"][0]["content"] == "原因 同意已过期"
 
 

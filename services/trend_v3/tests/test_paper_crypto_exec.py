@@ -780,6 +780,10 @@ def test_crypto_approval_uses_frozen_size_and_keeps_quantity_step_check(
     assert [order["quantity"] for order in order_calls] == (
         [] if reason else ["0.0022"]
     )
+    if change == "step":
+        assert binance_writes(http) == []
+        assert sum(path == "/fapi/v1/exchangeInfo"
+                   for _, path, *_ in http.calls[initial_calls:]) == 1
     assert not any(path in {"/fapi/v1/premiumIndex", "/fapi/v1/ticker/price"}
                    for _, path, *_ in http.calls[initial_calls:])
     with transaction(database) as store:

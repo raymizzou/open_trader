@@ -645,6 +645,8 @@ def trade_day(config, signer, day, at, database, trade, parse):
                                                         else "approve"):
                         requests.append((message, value))
 
+        with closing(sqlite3.connect(database)) as db:
+            prior_tokens = {token for (token,) in db.execute("SELECT token FROM attempts")}
         for step, key in (("approval", "approvals"), ("duplicate", "duplicates")):
             if step == "duplicate":
                 broker = service()
@@ -667,10 +669,11 @@ def trade_day(config, signer, day, at, database, trade, parse):
         broker.reconcile_active_orders(day)
         actual["pending"] = list(broker.pending_receipt_days())
         with closing(sqlite3.connect(database)) as db:
-            sql = "SELECT item, state, filled, order_id, reconciled FROM attempts"
-            rows = db.execute(sql)
-            actual["ledger"] = [[identity[item], *rest] for item, *rest in rows
-                                if item in identity]
+            sql = "SELECT token, item, state, filled, order_id, reconciled FROM attempts"
+            actual["ledger"] = [
+                [identity[item], *rest] for token, item, *rest in db.execute(sql)
+                if token not in prior_tokens
+            ]
         step = "report"
         report = broker.inspect_report(day)
         recorded = {identity[row["item_id"]]: row for row in report["items"]

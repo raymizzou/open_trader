@@ -711,7 +711,7 @@ class ApprovalService:
             retry_quotes = matched and not expand_wave and (
                 self._retry_planning(plan) or any(
                     row.get("reason") in QUOTE_RETRY_REASONS
-                    and wave_allows_class(readiness, row.get("group"))
+                    and wave_allows_line(readiness, artifacts[0], row)
                     for row in (*plan.get("skipped", ()), *plan.get("observations", ()))
                 )
             )

@@ -548,6 +548,78 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
         assert replay.check_trade(trade, empty)[0] == "plan"
 
 
+@pytest.mark.parametrize("unexpected_attempt", [True, False])
+def test_trade_ledger_rejects_unplanned_attempts_created_after_clicks(
+    replay, parse, monkeypatch, tmp_path, unexpected_attempt,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from trend_v3 import feishu_ws, interactive_notify, paper_approval
+
+    monkeypatch.syspath_prepend(str(ENTRY.parent))
+    import replay_held
+
+    database = tmp_path / "state.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE current_plan (report_day)")
+        db.execute(
+            "CREATE TABLE attempts (token, item, state, filled, order_id, reconciled)",
+        )
+        db.execute("INSERT INTO attempts VALUES ('old', 'held', 'filled', 1, '1', 1)")
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / f"{DAY}.html").write_text(reader())
+
+    class Approval:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def inspect_report(self, day):
+            return {"display_synced": True, "wave_ready": True, "items": [{
+                "code": BROKER_CODE, "item_id": "one", "state": "filled",
+                "state_text": "全部成交",
+            }]}
+
+        def _current(self, day):
+            return [{"lines": [{"item": "one", "instrument_id": CODE,
+                                "code": BROKER_CODE, "quantity": 2000}]}]
+
+        def dispatch_due_openings(self, day):
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute(
+                    "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?)",
+                    ("expected", "one", "filled", 2000, "2", 1),
+                )
+                if unexpected_attempt:
+                    db.execute(
+                        "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?)",
+                        ("unexpected", "unplanned", "unknown", None, None, 0),
+                    )
+
+        def reconcile_active_orders(self, day):
+            return []
+
+        def pending_receipt_days(self):
+            return []
+
+    monkeypatch.setattr(paper_approval, "ApprovalService", Approval)
+    monkeypatch.setattr(feishu_ws, "FeishuCardActionHandler", lambda *_: nullcontext())
+    monkeypatch.setattr(replay_held, "configure_feishu", lambda _: None)
+    notifier = SimpleNamespace(notify_if_needed=lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        interactive_notify, "FeishuReportNotifier", lambda *_a, **_kw: notifier,
+    )
+    actual = replay.trade_day(
+        SimpleNamespace(data_root=tmp_path), None, DAY, datetime.fromisoformat(AT),
+        database, {"codes": [CODE], "quantity": 2000, "pending_exit_codes": []}, parse,
+    )
+    if unexpected_attempt:
+        assert actual["error"] == ["fill", "KeyError: 'unplanned'"]
+    else:
+        assert not actual.get("error"), actual
+        assert actual["ledger"] == [[CODE, "filled", 2000, "2", 1]]
+
+
 def test_n7_fake_sdk_round_trips_through_real_futu_adapter(replay):
     from trend_v3.paper_futu import FutuPaperBroker
 

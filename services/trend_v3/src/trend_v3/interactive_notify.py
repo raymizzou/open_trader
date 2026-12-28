@@ -636,10 +636,12 @@ class FeishuReportNotifier:
                 self._notify_order(key, "已发送委托", item)
                 if item["state"] == "filled":
                     self._notify_order(key, "已成交", item)
-            elif item["state"] in {"blocked", "failed"}:
+            elif (
+                item["state"] in {"blocked", "failed"} and not item.get("attempt_token")
+            ):
                 self._notify_order(key, "没有下单成功", item, item.get("reason_text"))
 
-    def notify_rejected_click(self, value, clicked_at, reason):
+    def notify_rejected_click(self, value, clicked_at, reason, *, known_unsent=False):
         date = value["report_date"]
         item = {}
         if self.inspect_report:
@@ -653,7 +655,10 @@ class FeishuReportNotifier:
                      if row.get("item_id") == value["item_id"]), {},
                 )
         key = (date, value["item_id"], clicked_at.isoformat())
-        self._notify_order(key, "没有下单成功", item, reason)
+        if item.get("submitted_at") or item.get("attempt_token"):
+            return
+        title = "没有下单成功" if item or known_unsent else "委托状态待核"
+        self._notify_order(key, title, item, reason)
 
     def _notify_order(self, key, title, item, reason=None):
         identity = ("order-notice", *key, title)

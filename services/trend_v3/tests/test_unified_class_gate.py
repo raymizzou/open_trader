@@ -132,14 +132,23 @@ def test_e2_recorded_btc_retains_its_completed_reading(december_28_replay):
         assert "BTC" in point["completed"], point["submissions"]
 
 
+@pytest.mark.parametrize("stock_class_ready", [True, False])
 def test_e3_btc_orders_while_futu_is_down_and_stock_joins_after_recovery(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, stock_class_ready,
 ):
+    from trend_v3 import paper_approval
+
     now = SimpleNamespace(at=OPEN - timedelta(minutes=10))
     sdk = FilledOpenD()
     service, _, http = approval_case(
-        tmp_path, stock=True, sdk=sdk, cutoff=now.at, clock=lambda: now.at,
+        tmp_path, stock=True, eth=True, sdk=sdk, cutoff=now.at, clock=lambda: now.at,
     )
+    readiness = {
+        "wave_ready": True, "openings_ready": True,
+        "ready_classes": ["Verified board group"], "waiting_classes": [],
+        "pending_drill_classes": ["Short crypto"],
+    }
+    monkeypatch.setattr(paper_approval, "wave_readiness", lambda *_: readiness.copy())
     snapshot = sdk.get_market_snapshot
     outages = []
 
@@ -167,6 +176,14 @@ def test_e3_btc_orders_while_futu_is_down_and_stock_joins_after_recovery(
     assert len(feishu.messages) == 1
     assert len(outages) == requests
     now.at += timedelta(seconds=50)
+    if not stock_class_ready:
+        readiness.update(
+            openings_ready=False, ready_classes=[],
+            pending_drill_classes=["Short crypto", "Verified board group"],
+        )
+        assert service.inspect_report(DAY)["plan_id"] == first["plan_id"]
+        assert len(outages) == requests
+        return
     unchanged = service.inspect_report(DAY)
     assert len(outages) > requests
     assert unchanged["plan_id"] == first["plan_id"]

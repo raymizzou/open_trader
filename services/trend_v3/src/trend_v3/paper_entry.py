@@ -3,12 +3,10 @@
 import hashlib
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from sqlite3 import Row
-from threading import Lock
 from zoneinfo import ZoneInfo
 
 from .paper_broker import (
@@ -119,18 +117,6 @@ def _planning_edition(report, facts):
     return facts.get("report_revision"), (
         facts.get("daily_evidence_hash") or fingerprint([report, facts])
     )
-
-
-@dataclass
-class LateAuthorization:
-    plan_id: str
-    item_id: str
-    event_id: str
-    consumed: bool = False
-    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
-
-    def __reduce_ex__(self, protocol):
-        raise TypeError("late authorization is process-local")
 
 
 def canonical_reply(reply):
@@ -1171,23 +1157,6 @@ class PaperEntry:
                 for item in result.get("late_items", ())
             )
         return result
-
-    def take_late_authorization(self, plan_id, item_id, event_id):
-        try:
-            self.late_authorizations.remove((plan_id, item_id, event_id))
-        except KeyError:
-            return None
-        return LateAuthorization(plan_id, item_id, event_id)
-
-    def adopt_late_authorization(self, token):
-        if not isinstance(token, LateAuthorization):
-            return False
-        with token._lock:
-            if token.consumed:
-                return False
-            self.late_authorizations.add((token.plan_id, token.item_id, token.event_id))
-            token.consumed = True
-            return True
 
     def _record_reply(self, plan_id, reply, now):
         if (

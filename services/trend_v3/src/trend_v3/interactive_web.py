@@ -447,6 +447,15 @@ class Supervisor:
                     self.maintenance_errors.discard(("模拟盘计划检查", date))
 
             if self.notifier is not None:
+                if previous_sent and previous not in active_days:
+                    try:
+                        inspections[previous] = self.service.inspect_report(
+                            previous, now=now,
+                        )
+                    except Exception:
+                        self._log_once("模拟盘计划检查", previous)
+                    else:
+                        self.maintenance_errors.discard(("模拟盘计划检查", previous))
                 for date, inspection in inspections.items():
                     try:
                         self.notifier.notify_orders(inspection, now=now)
@@ -460,16 +469,6 @@ class Supervisor:
                         self._log_once("飞书审批卡维护", date)
                     else:
                         self.maintenance_errors.discard(("飞书审批卡维护", date))
-                if previous_sent and previous not in active_days:
-                    try:
-                        prev_inspection = self.service.inspect_report(previous, now=now)
-                        self.notifier.notify_if_needed(prev_inspection, now=now)
-                    except Exception:
-                        self._log_once("飞书昨日审批卡维护", previous)
-                    else:
-                        self.maintenance_errors.discard(
-                            ("飞书昨日审批卡维护", previous),
-                        )
             at = self.service.clock().astimezone(TAIPEI)
             boundary = datetime.combine(at.date(), time(16), TAIPEI)
             if at >= boundary:

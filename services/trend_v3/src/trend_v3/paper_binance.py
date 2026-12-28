@@ -921,7 +921,7 @@ class BinanceDemoBroker:
         return now
 
     def configure_leverage_1x(
-        self, code: str, *, deadline=None, before_write=None, approved_order=False,
+        self, code: str, *, deadline=None, before_write=None, line=None,
     ) -> int:
         """Prepare a Demo perpetual symbol separately from order admission."""
         self._admission_time(deadline)
@@ -929,7 +929,10 @@ class BinanceDemoBroker:
             symbol = normalize_binance_symbol(code)
         except ValueError:
             raise BrokerUnavailable("Binance Demo symbol is unverified") from None
-        _parse_rules(self._exchange_info(), symbol, approved_order=approved_order)
+        if line is None:
+            _parse_rules(self._exchange_info(), symbol)
+        else:
+            self._line_rules(line, symbol)
         self._one_way()
         risk = self._position_risk(symbol)
         if risk is None:
@@ -955,7 +958,7 @@ class BinanceDemoBroker:
     def prepare_order(self, line, *, deadline=None, before_write=None):
         return self.configure_leverage_1x(
             line["code"], deadline=deadline, before_write=before_write,
-            approved_order=line.get("approved_order") is True,
+            line=line,
         )
 
     def place_market(
