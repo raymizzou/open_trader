@@ -188,12 +188,6 @@ def incomplete(points, *, expected=(), other=None, returncode=0):
     for point in points:
         at, status, plan = point["at"], point["publish"], point["plan"]
         errors.extend(f"{at}: {error}" for error in point.get("errors", []))
-        for row in point["submissions"]:
-            if row["status"] == "complete" and not row.get("completed"):
-                errors.append(
-                    f"{row.get('at', at)} {row['group']}: complete receipt for an "
-                    f"incomplete class, gaps={row.get('gaps', [])!r}"
-                )
         if at in seen:
             errors.append(f"{at}: duplicate checkpoint")
         seen.add(at)
@@ -298,8 +292,17 @@ def case_times(cases):
 
 
 def check_case(case, points):
-    failures = []
-    by_time = {datetime.fromisoformat(point["at"]): point for point in points}
+    failures, by_time = [], {}
+    for point in points:
+        point_at = point["at"]
+        by_time[datetime.fromisoformat(point_at)] = point
+        for row in point["submissions"]:
+            if row["status"] == "complete" and not row.get("completed"):
+                at = row.get("at", point_at)
+                failures.append(
+                    f"{case['id']} {at} {row['group']}: complete receipt for an "
+                    f"incomplete class, gaps={row.get('gaps', [])!r}"
+                )
     for check in case["checks"]:
         at = check["at"]
         if not (point := by_time.get(datetime.fromisoformat(at))):
@@ -998,7 +1001,7 @@ def replay_worker(saved, pin, day, cases, output):
                         completed=group in completed(),
                         accepted=status in accepted_statuses,
                     )
-                    if status == "complete" and not submission["completed"]:
+                    if cases and status == "complete" and not submission["completed"]:
                         try:
                             daily = read_daily_json(reports, evidence, day)
                         except DailyJsonMissingError:

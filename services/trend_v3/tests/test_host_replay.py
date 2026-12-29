@@ -137,9 +137,7 @@ def test_n2_equal_report_ignores_only_edition_and_cutoff(replay, parse):
 
 def test_n3_incomplete_takes_precedence(replay, monkeypatch):
     assert replay is not None, "offline replay completeness check is missing"
-    ok = point(submissions=[
-        {"group": "甲类", "status": "complete", "accepted": True, "completed": True},
-    ])
+    ok = point(submissions=[{"group": "甲类", "status": "complete", "accepted": True}])
     for field, value, reason in [
         ("errors", ["collection command exited 1"], "collection command"),
         ("errors", ["missing original submission"], "missing original"),
@@ -190,29 +188,82 @@ def test_n3_incomplete_takes_precedence(replay, monkeypatch):
     ]
 
 
-def test_n3_complete_receipt_requires_class_complete_at_submission(replay):
-    observed = f"{DAY}T13:51:33+08:00"
+@pytest.mark.parametrize(
+    ("mode", "status", "completed", "journal_complete", "expected_code"),
+    [
+        pytest.param("case", "complete", False, True, 1, id="case-failure"),
+        pytest.param("case", "class_pending", False, True, 0, id="pending-class"),
+        pytest.param("case", "complete", True, True, 0, id="complete-class"),
+        pytest.param("compare", "complete", False, True, 0, id="complete-compare"),
+        pytest.param("compare", "complete", False, False, 2, id="incomplete-compare"),
+    ],
+)
+def test_n3_complete_receipt_requires_class_complete_at_submission(
+    replay, monkeypatch, tmp_path, capsys, mode, status, completed, journal_complete,
+    expected_code,
+):
+    import sys
+    import tempfile
+
+    observed = f"{DAY}T13:55:33+08:00"
+    late_at = f"{DAY}T13:56+08:00"
     receipt = {
-        "at": observed, "group": "甲类", "status": "complete", "accepted": True,
-        "completed": False, "gaps": [{"reason": "missing_date_proof_on_signal"}],
+        "at": observed, "group": "甲类", "status": status, "accepted": True,
+        "completed": completed,
+        "gaps": [] if completed else [{"reason": "missing_date_proof_on_signal"}],
     }
-    checkpoint = point(completed=["甲类"], submissions=[receipt])
-    [error] = replay.incomplete([checkpoint])
-    assert observed in error and "甲类" in error
-    assert "missing_date_proof_on_signal" in error
-    assert not replay.incomplete([
-        checkpoint | {"submissions": [receipt | {"status": "class_pending"}]}
-    ])
-    assert not replay.incomplete([
-        checkpoint | {"submissions": [receipt | {"completed": True, "gaps": []}]}
-    ])
+    script = tmp_path / "repo/services/trend_v3/host/replay.py"
+    script.parent.mkdir(parents=True)
+    script.with_name("replay_cases.json").write_text(json.dumps({
+        "cases": [report_case(completed=["甲类"])],
+    }))
+
+    def isolated(_repo, _run, _source, _input, side, *_args):
+        result = receipt
+        if mode == "compare" and side == "head":
+            result = receipt | {"status": "class_pending"}
+        journal = [
+            {"schedule": [AT, late_at]}, point(record_hours=["07T13"]),
+            point(late_at, completed=["甲类"], submissions=[result]),
+        ]
+        if journal_complete or side == "head":
+            journal.append({"complete": True})
+        points, errors = replay.read_checkpoints(journal)
+        return points, 0, 0.0, errors
+
+    args = (["--compare", "base", "--day", DAY] if mode == "compare"
+            else ["--fixtures", "--case", "C1"])
+    monkeypatch.setattr(replay, "__file__", str(script))
+    monkeypatch.setattr(replay, "isolated_run", isolated)
+    monkeypatch.setattr(
+        replay, "git",
+        lambda _repo, command, *_: "" if command == "status" else "a" * 40,
+    )
+    monkeypatch.setattr(replay.os, "umask", lambda _: 0o77)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "argv", [str(script), *args])
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    assert replay.main() == expected_code
+    output = capsys.readouterr().out
+    if mode == "case" and expected_code == 1:
+        assert "C1: FAIL" in output and "INCOMPLETE" not in output
+        assert f"FAIL C1 {observed} 甲类:" in output
+        assert "missing_date_proof_on_signal" in output
+    elif mode == "case":
+        assert "C1: PASS" in output
+    elif journal_complete:
+        assert "No differences" in output and "INCOMPLETE" not in output
+    else:
+        assert f"INCOMPLETE {DAY} base: Missing completion marker" in output
 
 
 def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch):
     times = [AT, f"{DAY}T14:36+08:00", f"{DAY}T14:58+08:00"]
     checkpoints = [
         point(at, record_hours=["07T13"], submissions=[
-            {"group": "甲类", "status": "complete", "accepted": True, "completed": True}
+            {"group": "甲类", "status": "complete", "accepted": True}
         ])
         for at in times
     ]
@@ -245,10 +296,7 @@ def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch
 def test_n3_incomplete_comparison_keeps_known_differences(replay, monkeypatch):
     base = point(record_hours=["07T13"])
     head = base | {
-        "submissions": [
-            {"group": "甲类", "status": "complete", "accepted": True,
-             "completed": True},
-        ]
+        "submissions": [{"group": "甲类", "status": "complete", "accepted": True}]
     }
     sides = {"head": [head], "base": [base]}
     monkeypatch.setattr(
