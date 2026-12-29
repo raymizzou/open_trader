@@ -226,10 +226,11 @@ Run from a clean checkout. The checked-in `host/replay_cases.json` supplies
 case expectations for every tested revision. Frozen records and diagnostics
 for Mini replays live in `~/.local/share/trend-replay/days/` and `runs/`.
 
-The GitHub CI `replay` job runs C1–C5 from `host/replay_days/` with Python
+The GitHub CI `replay` job runs C1–C7 from `host/replay_days/` with Python
 3.12 or later. `--fixtures` uses the checked-in submissions, placeholder PNGs
-and a temporary HOME. C5 runs only with `--fixtures` because its Monday morning
-submissions are synthetic. Fixture replay also accepts `--head` and `--case`.
+and a temporary HOME. C5 and C7 run only with `--fixtures`. C5 includes
+synthetic Monday morning submissions. C7 uses a synthetic US market day.
+Fixture replay also accepts `--head` and `--case`.
 Use Mini replay for older releases that require a private entry snapshot.
 
 ```sh
@@ -252,12 +253,20 @@ Mini preserves `report.txt`, checkpoint JSONL and stderr. Fixture runs print
 the stderr tail on failure. On Mini, `--export` writes a new fixture from a
 frozen day and refuses to overwrite an existing file.
 
-Replay starts at archived collection submissions. C1 and C5 use offline Feishu
-cards and callbacks to exercise intraday A-share openings through Futu simulation.
-C5 also checks that a rejected opening produces no order or holding. The crypto
-held fixture uses offline Feishu and Binance Demo. Live screen reading, board
+Replay starts at archived collection submissions. C1, C5 and C6 use offline
+Feishu cards and callbacks to exercise A-share openings through Futu simulation.
+C5 also checks that a rejected opening produces no order or holding. C6 starts
+with real submissions that omit stock codes. C7 exercises a US stock opening
+and checks that an ordinary US ETF appears in the report without an approval
+button or an order. The crypto held fixture uses offline Feishu and Binance
+Demo. Live screen reading, board
 probes, intraday release changes, the Web UI and live broker requests are outside
 replay coverage. Offline plan candidates omit broker-side checks.
+
+For C1–C7, replay checks the class completion watermark immediately after each
+submission. A `complete` receipt without a completed class fails replay and
+reports the submission time, class and recorded gaps. A `class_pending` receipt
+records a finished page whose class is still incomplete.
 
 ## Hourly original-tab schedule
 

@@ -27,6 +27,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event
 from time import monotonic
+from zoneinfo import ZoneInfo
 
 TAIPEI = timezone(timedelta(hours=8))
 MINUTE = timedelta(minutes=1)
@@ -36,7 +37,8 @@ ROOT = Path(".local/share/trend-replay")
 PYTHON = "/opt/homebrew/opt/python@3.12/libexec/bin/python3"
 RELEASES = ("skill-releases", "private-entry-releases")
 LEDGER = Path(".paper-entry/state.sqlite3")
-CHECKS = {"completed", "completed_has", "seats", "openable", "candidates"}
+CHECKS = {"completed", "completed_has", "seats", "openable", "candidates",
+          "text_has", "not_openable"}
 OFFLINE_REASONS = {"broker_disconnected", "paper_market_facts_unavailable"}
 HELD_CHECKPOINTS = (
     ("2026-12-24", "opened"), ("2026-12-25", "clear"),
@@ -268,7 +270,10 @@ def load_cases(value):
             required = {"at", "codes", "quantity"}
             deny = trade.get("deny", [])
             if (
-                not required <= trade.keys() <= required | {"deny", "pending_exit_codes"}
+                not required <= trade.keys() <= required | {
+                    "deny", "pending_exit_codes", "market",
+                }
+                or trade.get("market", "CN") not in ("CN", "US")
                 or not isinstance(deny, list)
                 or any(not isinstance(code, str) or code not in trade["codes"]
                        for code in deny)
@@ -287,8 +292,17 @@ def case_times(cases):
 
 
 def check_case(case, points):
-    failures = []
-    by_time = {datetime.fromisoformat(point["at"]): point for point in points}
+    failures, by_time = [], {}
+    for point in points:
+        point_at = point["at"]
+        by_time[datetime.fromisoformat(point_at)] = point
+        for row in point["submissions"]:
+            if row["status"] == "complete" and not row.get("completed"):
+                at = row.get("at", point_at)
+                failures.append(
+                    f"{case['id']} {at} {row['group']}: complete receipt for an "
+                    f"incomplete class, gaps={row.get('gaps', [])!r}"
+                )
     for check in case["checks"]:
         at = check["at"]
         if not (point := by_time.get(datetime.fromisoformat(at))):
@@ -300,6 +314,14 @@ def check_case(case, points):
             if key == "completed_has":
                 got = point["completed"]
                 matches = set(want) <= set(got)
+            elif key == "text_has":
+                got = sorted(set(want) & set(point["text"]))
+                matches = set(want) == set(got)
+            elif key == "not_openable":
+                got = sorted(set(want) & {
+                    code for codes in point["openable"].values() for code in codes
+                })
+                matches = not got
             elif key == "openable":
                 got = {group: (got or {}).get(group) for group in want}
                 matches = all(value is not None and sorted(value) == sorted(want[group])
@@ -314,6 +336,8 @@ def check_case(case, points):
 
 
 def broker_code(code):
+    if re.fullmatch(r"[A-Z]{1,5}", code):
+        return f"US.{code}"
     match = re.fullmatch(r"(\d{6})\.(SH|SZ)", code)
     if match is None:
         raise ValueError(f"Expected an A-share case code, got {code!r}")
@@ -384,16 +408,23 @@ FUTU_CONFIG = {"port": 11111, "accounts": {
     "paper-cn": {"id": 42, "category": "securities", "trade_market": "CN",
                  "currency": "CNY"}
 }}
+US_FUTU_CONFIG = {"port": 11111, "accounts": {
+    "paper-us": {"id": 43, "category": "securities", "trade_market": "US",
+                 "currency": "USD"}
+}}
 
 
 class FakeSDK:
+    market, account, currency, holdings_label = "CN", 42, "CNH", "A股"
+    quote_timezone = TAIPEI
+
     def __init__(self, clock):
         self.clock = clock
         self.orders = []
 
     def OpenSecTradeContext(self, *, filter_trdmarket, **_):
-        if filter_trdmarket != "CN":
-            raise ValueError("fake SDK supports only the CN stock market")
+        if filter_trdmarket != self.market:
+            raise ValueError(f"fake SDK supports only the {self.market} stock market")
         return self
 
     def OpenQuoteContext(self, **_):
@@ -412,8 +443,9 @@ class FakeSDK:
         return code
 
     def get_acc_list(self):
-        return 0, [{"acc_id": 42, "trd_env": "SIMULATE", "acc_status": "ACTIVE",
-                    "trdmarket_auth": ["CN"], "sim_acc_type": "STOCK",
+        return 0, [{"acc_id": self.account, "trd_env": "SIMULATE",
+                    "acc_status": "ACTIVE",
+                    "trdmarket_auth": [self.market], "sim_acc_type": "STOCK",
                     "acc_type": "CASH"}]
 
     def request_trading_days(self, *, code, start, end):
@@ -431,7 +463,7 @@ class FakeSDK:
 
     def get_market_snapshot(self, *, code_list):
         code, = code_list
-        when = self.clock().strftime("%F %T")
+        when = self.clock().astimezone(self.quote_timezone).strftime("%F %T")
         return 0, [{"code": self.stock(code), "update_time": when,
                     "last_price": "10", "lot_size": 100, "suspension": False,
                     "sec_status": "NORMAL"}]
@@ -440,9 +472,8 @@ class FakeSDK:
         code, = code_list
         return 0, [{"code": self.stock(code), "market_state": "AFTERNOON"}]
 
-    @staticmethod
-    def require_account(*, acc_id=None, trd_env=None, **_):
-        if acc_id != 42 or trd_env != "SIMULATE":
+    def require_account(self, *, acc_id=None, trd_env=None, **_):
+        if acc_id != self.account or trd_env != "SIMULATE":
             raise ValueError("fake SDK requires the synthetic simulation account")
 
     def accinfo_query(self, **params):
@@ -461,7 +492,7 @@ class FakeSDK:
 
     def position_list_query(self, *, code=None, **params):
         return 0, [
-            {"acc_id": 42, "code": order["code"], "currency": "CNH",
+            {"acc_id": self.account, "code": order["code"], "currency": self.currency,
              "qty": order["qty"],
              "can_sell_qty": 0, "nominal_price": "10", "cost_price": "10",
              "cost_price_valid": True, "unrealized_pl": "0",
@@ -478,9 +509,22 @@ class FakeSDK:
         self.require_account(**order)
         self.stock(order["code"])
         order.update(order_id=f"fake-{len(self.orders) + 1}", order_status="FILLED_ALL",
-                     dealt_qty=order["qty"], dealt_avg_price="10", currency="CNH")
+                     dealt_qty=order["qty"], dealt_avg_price="10",
+                     currency=self.currency)
         self.orders.append(order)
         return 0, [order]
+
+
+class USFakeSDK(FakeSDK):
+    market, account, currency, holdings_label = "US", 43, "USD", "美股"
+    quote_timezone = ZoneInfo("America/New_York")
+
+    @staticmethod
+    def stock(code, market=None, stock_type="STOCK"):
+        if (not re.fullmatch(r"US\.[A-Z]{1,5}", code)
+                or market not in (None, "US") or stock_type != "STOCK"):
+            raise ValueError("fake SDK supports only US stock codes")
+        return code
 
 
 def read(path):
@@ -555,7 +599,9 @@ def trade_day(config, signer, day, at, database, trade, parse):
     from trend_v3.paper_broker import CompositePaperBroker, futu_route
     from trend_v3.paper_futu import FutuPaperBroker
 
-    sdk = FakeSDK(lambda: at)
+    us = trade.get("market") == "US"
+    sdk = (USFakeSDK if us else FakeSDK)(lambda: at)
+    futu_config = US_FUTU_CONFIG if us else FUTU_CONFIG
     decisions = []
 
     class RecordedApprovalService(ApprovalService):
@@ -566,7 +612,7 @@ def trade_day(config, signer, day, at, database, trade, parse):
 
     def service():
         def factory():
-            adapter = FutuPaperBroker(FUTU_CONFIG, sdk=sdk, clock=lambda: at)
+            adapter = FutuPaperBroker(futu_config, sdk=sdk, clock=lambda: at)
             return CompositePaperBroker([futu_route(adapter)])
         return RecordedApprovalService(config, signer, broker_factory=factory,
                                        clock=lambda: at)
@@ -689,7 +735,7 @@ def trade_day(config, signer, day, at, database, trade, parse):
             for panel in parse(reader.read_text()).root.all("section")
             if panel.attrs.get("id") == "simulation"
             for holdings in panel.all("div", "holdings")
-            if any(title.text() == "A股" for title in holdings.all("h3"))
+            if any(title.text() == sdk.holdings_label for title in holdings.all("h3"))
             for row in holdings.all("tr") if (cells := row.all("td"))
         ]
     except Exception as error:
@@ -852,7 +898,11 @@ def replay_worker(saved, pin, day, cases, output):
     from daily_publisher import publish_day
     from replay_held import OPERATOR
 
-    from trend_v3.daily_class_store import DailyJsonMissingError, read_capture_watermark
+    from trend_v3.daily_class_store import (
+        DailyJsonMissingError,
+        read_capture_watermark,
+        read_daily_json,
+    )
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
     from trend_v3.paper_cli import OfflineBroker
 
@@ -944,12 +994,21 @@ def replay_worker(saved, pin, day, cases, output):
                     )
                     accepted_statuses = {"updated", "unchanged"} if held else {
                         "baseline", "current", "partial", "complete",
-                        "series_pending", "subpools_pending",
+                        "series_pending", "subpools_pending", "class_pending",
                     }
-                    point["submissions"].append(dict(
-                        group=group, status=status, completed=group in completed(),
+                    submission = dict(
+                        at=observed.isoformat(), group=group, status=status,
+                        completed=group in completed(),
                         accepted=status in accepted_statuses,
-                    ))
+                    )
+                    if cases and status == "complete" and not submission["completed"]:
+                        try:
+                            daily = read_daily_json(reports, evidence, day)
+                        except DailyJsonMissingError:
+                            daily = {"classes": {}}
+                        snapshot = daily["classes"].get(group, {})
+                        submission["gaps"] = snapshot.get("gaps", [])
+                    point["submissions"].append(submission)
                 except (OSError, ValueError, KeyError) as error:
                     point["errors"].append(f"{observed.isoformat()} {group}: {error}")
                 record = next(pending, None)
@@ -1295,7 +1354,7 @@ def main():
         f"Total: {monotonic() - start:.1f}s",
         "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
         "and quantities.",
-        "C1 and C5 exercise offline Feishu opening cards and Futu simulation. "
+        "C1, C5, C6 and C7 exercise offline Feishu opening cards and Futu simulation. "
         "The held fixtures exercise offline Feishu, Futu simulation and Binance Demo. "
         "Live screen reading, board probes, intraday release changes, the Web UI "
         "and live broker requests are outside replay coverage.",
