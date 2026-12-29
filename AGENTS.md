@@ -10,31 +10,6 @@ independent-review, or delivery requirements. Read
 an implementation workflow or running development gates, acceptance, merge, or
 deployment; documentation and configuration-only tasks may use the stated exemption.
 
-## 目标与原则
-
-本节记录 Ray 对 Trend V3 的取舍，来自 2026-12-21 至 12-28 的决定，下单部分的范围见 [#764](https://github.com/raymizzou/open_trader/issues/764)。Ray 对当次任务的最新决定优先于本节。
-
-**总目标：** 达标的标的当天走完采集、计划、卡片、委托。除了 Ray 点同意，不需要人插手。
-
-| 环节 | 算成功 |
-| --- | --- |
-| 采集 | 达标的大类当天都采完 |
-| 计划 | 达标且可下模拟单的标的都进计划，没进的写明原因 |
-| 卡片 | 计划里的项目都发出决策卡 |
-| 执行 | 点一次同意，恰好发出一笔委托，结果如实告知 |
-
-**不能变差：** 不重复下单。结果不明的委托先核实，不补发。账户身份和可卖持仓照常核对。未批准的杠杆和反向产品不下单。
-
-| 原则 | 例外 |
-| --- | --- |
-| **大类各管各的。** 一个大类采完且达标就出计划，别的大类怎么变都不影响它 | 本大类没采完，仍要等 |
-| **上游说了算。** 计划只按采集结果制定，执行只按计划办，不重新核对上游的结论 | “不能变差”的几项，以及 #764 明确保留的核对，照常执行 |
-| **计划不回头。** 以第一次有效读数为准，之后的新数据用于下一次计划 | 本大类强度漂出门槛的不下单。Ray 可以撤回或拒绝 |
-| **同意就发一次。** 不查价格、资金和敞口，由券商决定，不自动重试 | 券商明确不支持市价单时，改发一次对手价限价单 |
-| **先上线，再看真实结果。** 能用已有数据当天验证的，不等第二天 | 合并和部署仍须 Ray 批准 |
-
-原则没有覆盖、互相冲突，或者要改目标时，问 Ray。本节不授予合并、部署、下单或删除的权限。
-
 ## Session bootstrap
 
 On the first repository action of each session, silently verify the repository
