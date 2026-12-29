@@ -10,6 +10,9 @@ independent-review, or delivery requirements. Read
 an implementation workflow or running development gates, acceptance, merge, or
 deployment; documentation and configuration-only tasks may use the stated exemption.
 
+Project trade-offs and measured goals: [PRINCIPLES.md](PRINCIPLES.md) and
+[GOALS.md](GOALS.md). Read them before proposing a plan or asking Ray to choose.
+
 ## Session bootstrap
 
 On the first repository action of each session, silently verify the repository
