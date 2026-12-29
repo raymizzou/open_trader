@@ -137,7 +137,9 @@ def test_n2_equal_report_ignores_only_edition_and_cutoff(replay, parse):
 
 def test_n3_incomplete_takes_precedence(replay, monkeypatch):
     assert replay is not None, "offline replay completeness check is missing"
-    ok = point(submissions=[{"group": "甲类", "status": "complete", "accepted": True}])
+    ok = point(submissions=[
+        {"group": "甲类", "status": "complete", "accepted": True, "completed": True},
+    ])
     for field, value, reason in [
         ("errors", ["collection command exited 1"], "collection command"),
         ("errors", ["missing original submission"], "missing original"),
@@ -188,11 +190,29 @@ def test_n3_incomplete_takes_precedence(replay, monkeypatch):
     ]
 
 
+def test_n3_complete_receipt_requires_class_complete_at_submission(replay):
+    observed = f"{DAY}T13:51:33+08:00"
+    receipt = {
+        "at": observed, "group": "甲类", "status": "complete", "accepted": True,
+        "completed": False, "gaps": [{"reason": "missing_date_proof_on_signal"}],
+    }
+    checkpoint = point(completed=["甲类"], submissions=[receipt])
+    [error] = replay.incomplete([checkpoint])
+    assert observed in error and "甲类" in error
+    assert "missing_date_proof_on_signal" in error
+    assert not replay.incomplete([
+        checkpoint | {"submissions": [receipt | {"status": "class_pending"}]}
+    ])
+    assert not replay.incomplete([
+        checkpoint | {"submissions": [receipt | {"completed": True, "gaps": []}]}
+    ])
+
+
 def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch):
     times = [AT, f"{DAY}T14:36+08:00", f"{DAY}T14:58+08:00"]
     checkpoints = [
         point(at, record_hours=["07T13"], submissions=[
-            {"group": "甲类", "status": "complete", "accepted": True}
+            {"group": "甲类", "status": "complete", "accepted": True, "completed": True}
         ])
         for at in times
     ]
@@ -225,7 +245,10 @@ def test_n3_journal_requires_every_checkpoint_and_completion(replay, monkeypatch
 def test_n3_incomplete_comparison_keeps_known_differences(replay, monkeypatch):
     base = point(record_hours=["07T13"])
     head = base | {
-        "submissions": [{"group": "甲类", "status": "complete", "accepted": True}]
+        "submissions": [
+            {"group": "甲类", "status": "complete", "accepted": True,
+             "completed": True},
+        ]
     }
     sides = {"head": [head], "base": [base]}
     monkeypatch.setattr(
@@ -523,7 +546,10 @@ def test_n6_trade_stops_on_first_unverified_display(replay, monkeypatch, tmp_pat
         record_hours=["07T13"],
         trades={"C1": actual},
         candidates=[CODE],
-        submissions=[{"group": "甲类", "status": "complete", "accepted": True}],
+        submissions=[
+            {"group": "甲类", "status": "complete", "accepted": True,
+             "completed": True},
+        ],
     )
     result = ([checkpoint], 0, 0.0, [])
     monkeypatch.setattr(replay, "isolated_run", lambda *args: result)
@@ -951,7 +977,10 @@ def test_linux_fixture_launch_needs_no_mini_paths_or_sandbox(
         assert Path(env["HOME"]).is_dir() and Path(env["TMPDIR"]).is_dir()
         checkpoint = point(
             record_hours=["07T13"], candidates=[CODE],
-            submissions=[{"group": "甲类", "status": "complete", "accepted": True}],
+            submissions=[
+                {"group": "甲类", "status": "complete", "accepted": True,
+                 "completed": True},
+            ],
         )
         rows = [{"schedule": [AT]}, checkpoint, {"complete": True}]
         Path(command[-1]).write_text("\n".join(map(json.dumps, rows)))

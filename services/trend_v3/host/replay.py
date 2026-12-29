@@ -188,6 +188,12 @@ def incomplete(points, *, expected=(), other=None, returncode=0):
     for point in points:
         at, status, plan = point["at"], point["publish"], point["plan"]
         errors.extend(f"{at}: {error}" for error in point.get("errors", []))
+        for row in point["submissions"]:
+            if row["status"] == "complete" and not row.get("completed"):
+                errors.append(
+                    f"{row.get('at', at)} {row['group']}: complete receipt for an "
+                    f"incomplete class, gaps={row.get('gaps', [])!r}"
+                )
         if at in seen:
             errors.append(f"{at}: duplicate checkpoint")
         seen.add(at)
@@ -889,7 +895,11 @@ def replay_worker(saved, pin, day, cases, output):
     from daily_publisher import publish_day
     from replay_held import OPERATOR
 
-    from trend_v3.daily_class_store import DailyJsonMissingError, read_capture_watermark
+    from trend_v3.daily_class_store import (
+        DailyJsonMissingError,
+        read_capture_watermark,
+        read_daily_json,
+    )
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
     from trend_v3.paper_cli import OfflineBroker
 
@@ -981,12 +991,21 @@ def replay_worker(saved, pin, day, cases, output):
                     )
                     accepted_statuses = {"updated", "unchanged"} if held else {
                         "baseline", "current", "partial", "complete",
-                        "series_pending", "subpools_pending",
+                        "series_pending", "subpools_pending", "class_pending",
                     }
-                    point["submissions"].append(dict(
-                        group=group, status=status, completed=group in completed(),
+                    submission = dict(
+                        at=observed.isoformat(), group=group, status=status,
+                        completed=group in completed(),
                         accepted=status in accepted_statuses,
-                    ))
+                    )
+                    if status == "complete" and not submission["completed"]:
+                        try:
+                            daily = read_daily_json(reports, evidence, day)
+                        except DailyJsonMissingError:
+                            daily = {"classes": {}}
+                        snapshot = daily["classes"].get(group, {})
+                        submission["gaps"] = snapshot.get("gaps", [])
+                    point["submissions"].append(submission)
                 except (OSError, ValueError, KeyError) as error:
                     point["errors"].append(f"{observed.isoformat()} {group}: {error}")
                 record = next(pending, None)

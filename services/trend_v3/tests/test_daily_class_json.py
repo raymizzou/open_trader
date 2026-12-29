@@ -2089,6 +2089,56 @@ def test_corrupt_and_post_commit_missing_json_fail_fast_and_controlled_pool_rebu
             assert saved.read_bytes() == bad
 
 
+@pytest.mark.parametrize(
+    "parent_lagging", [False, True], ids=["hk-date", "parent-date"],
+)
+def test_members_receipt_waits_for_class_date_proof(tmp_path, parent_lagging):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    name, prior_date = "测试组合", "2026-12-11"
+    parent = group(name, market=None, data_date=prior_date if parent_lagging else TRADE,
+                   strength=86, temperature="温", version="v2")
+    reading = board(f"{TRADE}T17:31", STAMP, [parent])
+    del reading["applicability"]
+    calendars = ("--builtin-calendars",)
+    assert run("board", reading, options=calendars if parent_lagging else ())[
+        "candidates"
+    ] == [name]
+    row = member("09999.HK", market="HK", instrument_type="stock",
+                 data_date=prior_date, strength=91, signals=["温转热"],
+                 detail_source="frames/hk-detail.png") | {"code": "09999.HK"}
+
+    def submit(clock, version, page_timestamp, instrument):
+        return run("members", membership(
+            name, f"{TRADE}T{clock}", [instrument], class_version=version,
+            page_timestamp=page_timestamp, subpool_directory=False,
+        ), hour=clock.split(":")[0])
+
+    reply = submit("17:32", "v2", STAMP, row)
+    snapshot = read_daily_json(reports, evidence, DAY)["classes"][name]
+    assert reply["complete"] is True and reply["raw_complete"] is True
+    if parent_lagging:
+        [stale] = reply["stale_members"]
+        assert (stale["instrument_id"], stale["status"]) == ("09999.HK", "stale_date")
+    assert snapshot["status"] == "interrupted" and snapshot["completed_at"] is None
+    assert reply["status"] == "class_pending"
+    assert reply["gaps"] == snapshot["gaps"]
+    assert [(gap["scope"], gap["reason"]) for gap in reply["gaps"]] == [
+        (f"{name}/09999.HK", "missing_date_proof_on_signal"),
+    ]
+
+    updated = parent | {"row_date": TRADE, "version": "v3"}
+    reading = board(f"{TRADE}T18:31", mark("18:30"), [updated])
+    assert run("board", reading, hour="18", options=calendars)[
+        "candidates"
+    ] == [name]
+    reply = submit("18:32", "v3", mark("18:30"), row | {"data_date": TRADE})
+    snapshot = read_daily_json(reports, evidence, DAY)["classes"][name]
+    assert reply["status"] == "complete" and reply["raw_complete"] is True
+    assert snapshot["status"] == "complete" and snapshot["gaps"] == []
+    assert snapshot["completed_at"] is not None
+
+
 def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
     hk = group(NAME, market="HK", data_date=TRADE, strength=86,
                temperature="温", version="v2")
@@ -2128,8 +2178,11 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
             assert {gap["reason"] for gap in saved["gaps"]} == {
                 "missing_candidate_code",
             }
+            assert result["status"] == "class_pending"
+            assert result["gaps"] == saved["gaps"]
             continue
         assert saved["status"] == "complete"
+        assert result["status"] == "complete"
         [asset] = saved["assets"]
         assert asset["name"] is None
         assert asset["code"] == "3032.HK"

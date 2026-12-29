@@ -1367,7 +1367,7 @@ def test_stale_member_completes_scan_without_current_change_or_retry(host):
         "A", "2026-12-02T08:03:00", [*current, holiday],
     ))
     assert result["complete"] is True
-    assert result["status"] == "complete"
+    assert result["status"] == "class_pending"
     assert [row["instrument_id"] for row in result["members"]] == [
         row["instrument_id"] for row in current
     ]
@@ -11377,7 +11377,7 @@ def test_hourly_subpool_hketf_inverse_mirror_and_detail_date_gate(host):
     scan("20:06", tech, direct)
     scan("20:07", leveraged, stale)
     result = scan("20:08", commodity, member("2840.HK", market="HK", data_date=None))
-    assert result["status"] == "complete" and result["complete"] is True
+    assert result["status"] == "class_pending" and result["complete"] is True
 
     export = export_subpools(host, "20:09")
     coverage = export["classes"]["香港ETF"]["subpool_coverage"]

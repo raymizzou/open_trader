@@ -263,6 +263,11 @@ Demo. Live screen reading, board
 probes, intraday release changes, the Web UI and live broker requests are outside
 replay coverage. Offline plan candidates omit broker-side checks.
 
+For C1–C7, replay checks the class completion watermark immediately after each
+submission. A `complete` receipt without a completed class fails replay and
+reports the submission time, class and recorded gaps. A `class_pending` receipt
+records a finished page whose class is still incomplete.
+
 ## Hourly original-tab schedule
 
 On the host, run the installed `~/.config/trend-animals/run-daily.py --replace-tab`
