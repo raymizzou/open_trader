@@ -1,0 +1,151 @@
+{
+ "day": "2026-12-30",
+ "submissions": [
+  {
+   "observed_at": "2026-12-30T06:00:30+08:00",
+   "kind": "board_observations",
+   "group": "金融资产",
+   "options": [
+    "--builtin-calendars"
+   ],
+   "frames": {
+    "capture-frames/constructed-c7-board.png": {
+     "id": "constructed-c7-board",
+     "suffix": ".png",
+     "observed_at": "2026-12-30T06:00:30+08:00"
+    }
+   },
+   "payload": {
+    "group": "金融资产",
+    "observed_at": "2026-12-30T06:00:30+08:00",
+    "app": "趋势动物Pro",
+    "page": "大类资产",
+    "page_timestamp": "12/30 05:45",
+    "page_time_iso": "2026-12-30T05:45:00+08:00",
+    "source": "capture-frames/constructed-c7-board.png",
+    "head_evidence": "capture-frames/constructed-c7-board.png",
+    "header_count": 2,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-c7-board.png",
+    "rows": [
+     {
+      "name": "美股",
+      "market": "US",
+      "strength": 89,
+      "temperature": "温",
+      "row_date": "2026-12-29",
+      "source": "capture-frames/constructed-c7-board.png#美股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "美国ETF",
+      "market": "US",
+      "strength": 87,
+      "temperature": "温",
+      "row_date": "2026-12-29",
+      "source": "capture-frames/constructed-c7-board.png#美国ETF",
+      "indicator": null,
+      "signals": []
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-30T06:02:20+08:00",
+   "kind": "member_observations",
+   "group": "美股",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-c7-aapl.png": {
+     "id": "constructed-c7-aapl",
+     "suffix": ".png",
+     "observed_at": "2026-12-30T06:02:20+08:00"
+    },
+    "capture-frames/constructed-c7-aapl-detail.png": {
+     "id": "constructed-c7-aapl-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-30T06:02:20+08:00"
+    }
+   },
+   "payload": {
+    "group": "美股",
+    "observed_at": "2026-12-30T06:02:20+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-c7-aapl.png",
+    "page_timestamp": "12/30 05:50",
+    "page_time_iso": "2026-12-30T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-c7-aapl.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "AAPL",
+      "name": "构造美股",
+      "market": "US",
+      "instrument_type": "stock",
+      "data_date": "2026-12-29",
+      "temperature": "热",
+      "strength": 94,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-c7-aapl.png",
+      "detail_source": "capture-frames/constructed-c7-aapl-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-30T06:02:40+08:00",
+   "kind": "member_observations",
+   "group": "美国ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-c7-spy.png": {
+     "id": "constructed-c7-spy",
+     "suffix": ".png",
+     "observed_at": "2026-12-30T06:02:40+08:00"
+    },
+    "capture-frames/constructed-c7-spy-detail.png": {
+     "id": "constructed-c7-spy-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-30T06:02:40+08:00"
+    }
+   },
+   "payload": {
+    "group": "美国ETF",
+    "observed_at": "2026-12-30T06:02:40+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-c7-spy.png",
+    "page_timestamp": "12/30 05:50",
+    "page_time_iso": "2026-12-30T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-c7-spy.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "SPY",
+      "name": "构造美国ETF",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-29",
+      "temperature": "热",
+      "strength": 94,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-c7-spy.png",
+      "detail_source": "capture-frames/constructed-c7-spy-detail.png"
+     }
+    ]
+   }
+  }
+ ]
+}

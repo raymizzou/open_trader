@@ -2094,8 +2094,12 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
                temperature="温", version="v2")
     subpools = ["乙基金", "甲基金"]
     expected_paths = sorted([NAME, child] for child in subpools)
-    for omit_code in (False, True):
-        reports, run = hourly_command(tmp_path / str(omit_code))
+    for supplied_code, identifier in (
+        ("3032.HK", "3032.HK"),
+        (None, "3032.HK"),
+        (None, "3032"),
+    ):
+        reports, run = hourly_command(tmp_path / f"{supplied_code}-{identifier}")
         submit_boards(run, hk)
         directory = [
             subpool_row(child, 85, "温", kind="etf_group") for child in subpools
@@ -2104,11 +2108,11 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
             NAME, f"{TRADE}T17:32", directory, class_version="v2", page_timestamp=STAMP,
         ))
         hit = member(
-            "3032.HK", market="HK", data_date=TRADE, strength=91,
+            identifier, market="HK", data_date=TRADE, strength=91,
             signals=["温转热"], leveraged=False, detail_source="frames/3032-detail.png",
         )
-        if not omit_code:
-            hit["code"] = "3032.HK"
+        if supplied_code:
+            hit["code"] = supplied_code
         for minute, child in enumerate(subpools, start=33):
             result = run("members", membership(
                 NAME, f"{TRADE}T17:{minute}", [hit], class_version="v2",
@@ -2117,7 +2121,7 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
             ))
         assert result["complete"]
         saved = read_daily_json(reports, reports / "_evidence", DAY)["classes"][NAME]
-        if omit_code:
+        if identifier == "3032":
             assert saved["status"] == "interrupted"
             assert saved["assets"] == saved["observations"] == []
             assert saved["completed_at"] is None
@@ -2547,11 +2551,38 @@ def test_with_crypto_member_codes_preserves_other_rows(
     row = member("BTC", market=market, instrument_type=kind) | code_fields
     payload = {"group": "BTC", "members": [row]}
     result = visual.with_crypto_member_codes(payload)
-    assert result == {"group": "BTC", "members": [
-        member("BTC", market=market, instrument_type=kind) | code_fields,
-    ]}
+    expected = {"code": "BTC"} if (market, kind) == ("US", "stock") else code_fields
+    assert result == {"group": "BTC", "members": [row | expected]}
     if "code" in code_fields:
         assert type(result["members"][0]["code"]) is type(code_fields["code"])
+
+
+@pytest.mark.parametrize(("market", "kind", "instrument_id", "fields", "expected"), [
+    pytest.param("CN", "stock", "601156.SH", {}, {"code": "601156.SH"}, id="cn-stock"),
+    pytest.param("港股", "stock", "00300.HK", {"code": None},
+                 {"code": "00300.HK"}, id="hk-stock"),
+    pytest.param("美股", "stock", "AAPL", {"code": ""},
+                 {"code": "AAPL"}, id="us-stock"),
+    pytest.param("美国ETF", "ETF", "SPY", {}, {"code": "SPY"}, id="us-etf"),
+    pytest.param("CN", "stock", "000001.SZ", {"code": "SZ.000001"}, {},
+                 id="existing-code"),
+    pytest.param("CN", "convertible_bond", "113001.SH", {}, {}, id="convertible-bond"),
+    pytest.param("香港ETF", "etf_group", "3032.HK", {}, {}, id="subpool-directory"),
+    pytest.param("CN", "industry", "601156.SH", {}, {}, id="industry"),
+    pytest.param("US", "fx", "USD", {}, {}, id="fx"),
+    pytest.param("US", "futures", "GC", {}, {}, id="future"),
+    pytest.param("CN", "stock", "601156", {}, {}, id="incomplete-cn"),
+    pytest.param("HK", "ETF", "3032", {}, {}, id="incomplete-hk"),
+    pytest.param("US", "stock", "BRK.B", {}, {}, id="incomplete-us"),
+])
+def test_with_crypto_member_codes_validates_stock_and_etf_identity(
+    visual, market, kind, instrument_id, fields, expected,  # noqa: F811
+):
+    row = member(instrument_id, market=market, instrument_type=kind) | fields
+    payload = {"members": [row]}
+    original = json.loads(json.dumps(payload))
+    assert visual.with_crypto_member_codes(payload) == {"members": [row | expected]}
+    assert payload == original
 
 
 def test_with_crypto_member_codes_preserves_navigation_and_request(visual):  # noqa: F811

@@ -451,6 +451,11 @@ def with_crypto_member_codes(payload):
     members = payload.get("members")
     if not isinstance(members, list):
         return payload
+    equity_codes = {
+        "CN": r"[0-9]{6}\.(?:SH|SZ)",
+        "HK": r"[0-9]{4,5}\.HK",
+        "US": r"[A-Z]{1,5}",
+    }
 
     def with_code(row):
         if isinstance(row, dict):
@@ -470,6 +475,13 @@ def with_crypto_member_codes(payload):
                 and board_text(instrument_id)
             ):
                 return row | {"code": instrument_id}
+            if row.get("code") in (None, "") and board_text(market):
+                exchange = BRIDGE_MARKETS.get(market, market)
+                pattern = equity_codes.get(exchange)
+                if (pattern and observation_product(kind, exchange) in {"stock", "etf"}
+                        and isinstance(instrument_id, str)
+                        and re.fullmatch(pattern, instrument_id)):
+                    return row | {"code": instrument_id}
             if (
                 market == "CN" and kind == "stock" and isinstance(instrument_id, str)
                 and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", instrument_id)
