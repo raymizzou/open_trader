@@ -67,7 +67,9 @@ WITH item AS (
 ), orders AS (
   SELECT EXISTS (SELECT 1 FROM approvals a WHERE a.plan=t.plan AND a.item=t.item AND a.quantity<>'0') approved,
     EXISTS (SELECT 1 FROM danger_authorizations g WHERE g.token=t.token) standing,
-    t.number>1 AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.token=t.token) extra
+    t.number>1 AND NOT EXISTS (SELECT 1 FROM attempts b JOIN retries r ON r.token=b.token
+      JOIN attempt_dispatches d ON d.token=t.token AND d.mode='retry' AND d.event_id=r.event_id
+      WHERE b.economic_key=t.economic_key AND b.number=t.number-1) extra
   FROM attempts t
 )
 SELECT 'card', sum(ok AND carded), sum(ok), NULL FROM daily
