@@ -2551,8 +2551,10 @@ def test_with_crypto_member_codes_preserves_other_rows(
     row = member("BTC", market=market, instrument_type=kind) | code_fields
     payload = {"group": "BTC", "members": [row]}
     result = visual.with_crypto_member_codes(payload)
-    expected = {"code": "BTC"} if (market, kind) == ("US", "stock") else code_fields
-    assert result == {"group": "BTC", "members": [row | expected]}
+    expected = member("BTC", market=market, instrument_type=kind) | code_fields
+    if (market, kind) == ("US", "stock"):
+        expected["code"] = "BTC"
+    assert result == {"group": "BTC", "members": [expected]}
     if "code" in code_fields:
         assert type(result["members"][0]["code"]) is type(code_fields["code"])
 
