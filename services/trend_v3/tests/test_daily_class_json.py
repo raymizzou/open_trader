@@ -50,6 +50,7 @@ from trend_v3.candidate_channel import classify_candidate_channel
 from trend_v3.collection_recovery import load_daily_pool, write_pool_record
 from trend_v3.daily_class_store import read_daily_json, upsert_class
 from trend_v3.market_calendars import builtin_applicability
+from trend_v3.report_inputs import build_report_inputs
 
 SKILL = SERVICE / ".agents/skills/trend-v3-daily-report"
 COMMODITIES = "商品期货"
@@ -933,6 +934,7 @@ def test_first_class_persists_immediately_and_independent_session_reads_back(tmp
         ]
         if minute < 37:
             rows[0].update(
+                name="合成香港宽基ETF",
                 signals=["温转热"], strength=86, data_date=TRADE,
                 detail_source=f"frames/{minute}00-detail.png",
             )
@@ -951,10 +953,42 @@ def test_first_class_persists_immediately_and_independent_session_reads_back(tmp
     assert datetime.fromisoformat(b["completed_at"]) == datetime.fromisoformat(
         mark("17:37")
     )
+    actionable = [item for item in expected if item[1][-1] == "宽基ETF"]
+    observed = [item for item in expected if item not in actionable]
     assert sorted((row["instrument_id"], row["path"]) for row in b["assets"]) == sorted(
-        expected
+        actionable
     )
+    assert sorted(
+        (row["instrument_id"], row["path"]) for row in b["observations"]
+    ) == sorted(observed)
     assert set(target.parent.iterdir()) == {target}
+    assert ("3400.HK", [NAME, "反向ETF"]) in observed
+    assert ("3600.HK", [NAME, "杠杆ETF"]) in observed
+    capture = build_report_inputs(
+        reports, reports / "_evidence", tmp_path / "report-capture",
+        day=DAY, cutoff=mark("09:00", DAY), launch=NEW, launched_at=mark("16:00"),
+        revision="v01", release="a" * 40, source_release="b" * 40,
+        calendar=builtin_applicability(DAY),
+    )
+    projection = json.loads((capture / "reader-projection.json").read_bytes())
+    [hong_kong] = [row for row in projection["long"] if row["name"] == NAME]
+    cards = {row["code"]: row for row in hong_kong["direct"]}
+    assert cards["3400.HK"]["watch_eligible"] is False
+    assert cards["3600.HK"]["watch_eligible"] is False
+    published = tmp_path / "published"
+    publisher = subprocess.run(
+        [
+            sys.executable, str(SERVICE / "report_entry/generate.py"),
+            "--service-dir", str(SERVICE), "publish-report", str(published),
+            str(capture), "--release", "a" * 40, "--source-release", "b" * 40,
+        ],
+        env=os.environ | {"HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=20,
+    )
+    assert publisher.returncode == 0, publisher.stderr
+    reader = (published / "reports" / f"{DAY}.html").read_text()
+    assert "3400.HK" in reader and "3600.HK" in reader
+
 
 
 
@@ -2158,7 +2192,8 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
             NAME, f"{TRADE}T17:32", directory, class_version="v2", page_timestamp=STAMP,
         ))
         hit = member(
-            identifier, market="HK", data_date=TRADE, strength=91,
+            identifier, name="合成恒生科技ETF", market="HK",
+            data_date=TRADE, strength=91,
             signals=["温转热"], leveraged=False, detail_source="frames/3032-detail.png",
         )
         if supplied_code:
@@ -2184,7 +2219,7 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
         assert saved["status"] == "complete"
         assert result["status"] == "complete"
         [asset] = saved["assets"]
-        assert asset["name"] is None
+        assert asset["name"] == "合成恒生科技ETF"
         assert asset["code"] == "3032.HK"
         assert asset["path"] == expected_paths[0]
         assert asset["paths"] == expected_paths

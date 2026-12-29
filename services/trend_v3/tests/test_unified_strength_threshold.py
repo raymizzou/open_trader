@@ -11,6 +11,51 @@ from trend_v3.collection_recovery import load_daily_pool
 
 
 @pytest.mark.parametrize(
+    ("market", "code", "name", "subpool", "flags", "direction", "expected"),
+    [
+        ("US", "FBTC", "Fidelity Wise Origin Bitcoin Fund", None, {},
+         "short", "futu_simulate"),
+        ("US", "FTGC", "First Trust Global Tactical Commodity Strategy Fund", None,
+         {}, "long", "futu_simulate"),
+        ("US", "RDVY", "First Trust Rising Dividend Achievers ETF", None, {},
+         "long", "futu_simulate"),
+        ("US", "SDVY", "First Trust SMID Cap Rising Dividend Achievers ETF", None, {},
+         "long", "futu_simulate"),
+        ("US", "SPY", "SPDR S&P 500 ETF", "美国做多ETF", {"leveraged": False},
+         "long", "read_only"),
+        ("US", "SPY", "SPDR S&P 500 ETF", "美国反向ETF", {"inverse_proxy": False},
+         "long", "read_only"),
+        ("US", "FUNDS", "指数2倍 ETF", None, {"leveraged": False},
+         "long", "read_only"),
+        ("US", "FUNDS", "Index 3x ETF", None, {"leveraged": False},
+         "long", "read_only"),
+        ("US", "SPY", "SPDR S&P 500 ETF", None,
+         {"leveraged": False, "inverse_proxy": True}, "long", "read_only"),
+        ("US", "SPY", None, None, {"leveraged": False}, "long", "read_only"),
+        ("HK", "2800.HK", "盈富基金", None, {}, "long", "futu_simulate"),
+        ("HK", "2800.HK", "盈富基金", None, {}, "short", "read_only"),
+        *(("HK", "2800.HK", f"{prefix} Index ETF", None, {"leveraged": False},
+           "long", "read_only") for prefix in ("XL", "FL", "XI", "FI")),
+        ("US", "XLK", "XL Sector ETF", None, {}, "long", "futu_simulate"),
+        ("SH", "510300.SH", "沪深300ETF", None, {}, "long", "read_only"),
+    ],
+)
+def test_etf_channel_requires_name_and_rejects_any_risk_evidence(
+    market, code, name, subpool, flags, direction, expected,
+):
+    member = {
+        "market": market, "instrument_type": "ETF", "instrument_id": code,
+        "code": code, "name": name, "data_date": "2026-12-28", "removed": False,
+        "strength": 15 if direction == "short" else 85,
+        "signals": ["凉转寒" if direction == "short" else "温转热"],
+    } | flags
+    candidate = classify_candidate_channel(
+        member, group="ETF", direction=direction, subpool=subpool,
+    )
+    assert candidate["channel"] == expected
+
+
+@pytest.mark.parametrize(
     ("market", "kind", "code", "group", "expected_channel"),
     [
         ("US", "stock", "AAPL", "美股", "futu_simulate"),
@@ -32,6 +77,7 @@ def test_member_channel_enforces_unified_strength_boundaries_and_missing(
         "instrument_type": kind,
         "instrument_id": code,
         "code": code,
+        "name": "Avantis US Large Cap Value ETF" if code == "AVLV" else code,
         "currency": "USD",
         "data_date": "2026-12-14",
         "removed": False,
@@ -1650,6 +1696,7 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         approval,
         frozen_bridge,
         private_input,
+        seed_legacy_security_plan,
         update_selection,
     )
 
@@ -1724,6 +1771,8 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
     )
     plan, _ = service._current(DAY)
     assert plan["id"] == published["id"]
+    if surface.startswith("dispatch"):
+        plan, _ = seed_legacy_security_plan(service, DAY)
     lines = {line["code"]: line for line in plan["lines"]}
     assert {code: line.get("action") for code, line in lines.items()} == {
         "SH.698887": None, "SH.697776": None, "SH.699998": "exit-long",
@@ -1771,7 +1820,7 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
                 "plan_id": plan["id"], "item_id": line["item"], "action": action,
             }
             signed = service.signer.sign_decision(
-                **args, issued_at=clock.at, expires_at=expires,
+                **args, issued_at=clock.at, expires_at=expires, round_number=0,
             )
             return service.decide(
                 **args, signature=signed, issued_at=clock.at.isoformat(),

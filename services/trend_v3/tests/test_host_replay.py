@@ -363,8 +363,10 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         ],
     }
     candidates, blocked = replay.plan_candidates(plan)
-    assert candidates == [CODE, "600002.SH", "600003.SH"]
+    assert candidates == [CODE]
     assert blocked == [
+        ["600002.SH", "broker_disconnected"],
+        ["600003.SH", "paper_market_facts_unavailable"],
         ["600004.SH", "wave_not_ready"],
         ["600005.SH", "observation_unverified"],
     ]
@@ -389,6 +391,12 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         "C5",
         "C6",
         "C7",
+        "E1-first",
+        "E1",
+        "E2-long",
+        "E2-short",
+        "E3",
+        "E4",
     }
     assert replay.check_case(case, [checkpoint]) == []
     for key, variants in {
@@ -1090,12 +1098,17 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
     ("args", "expected"),
     [
         pytest.param([], ["C1", "C2", "C3", "C4", "C6"], id="frozen"),
-        pytest.param(["--fixtures"], ["C1", "C2", "C3", "C4", "C5", "C6", "C7"],
-                     id="fixtures"),
+        pytest.param(
+            ["--fixtures"],
+            ["C1", "C2", "C3", "C4", "C5", "C6", "C7",
+             "E1-first", "E1", "E2-long", "E2-short", "E3", "E4"],
+            id="fixtures",
+        ),
         pytest.param(["--case", "C5"], [], id="frozen-c5"),
         pytest.param(["--fixtures", "--case", "C5"], ["C5"], id="fixtures-c5"),
         pytest.param(["--case", "C7"], [], id="frozen-c7"),
         pytest.param(["--fixtures", "--case", "C7"], ["C7"], id="fixtures-c7"),
+        pytest.param(["--case", "E1"], [], id="frozen-e1"),
     ],
 )
 def test_replay_selects_fixture_only_cases_by_mode(

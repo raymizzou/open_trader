@@ -14,6 +14,7 @@ from .kelly_paper_source import frozen_report, has_position_history, read_execut
 from .paper_authority import REVISION, read_json, require_private_dir, strict_json
 from .paper_evidence import day, quantity_decimal
 from .paper_exit import EXIT_ACTIONS, verified_crypto_flat_at
+from .paper_store import execution_line
 
 LOGGER = logging.getLogger(__name__)
 RETRY_DELAY = timedelta(minutes=10)
@@ -43,6 +44,10 @@ def _opening_groups(database, now):
             line = lines[row["item"]]
             if line.get("product") != "crypto":
                 continue
+            execution = execution_line(db, plan, line, row)
+            if execution is None:
+                continue
+            plan, line = execution
             if line.get("action") not in EXIT_ACTIONS:
                 revision = plan["report_version"]
                 if (

@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .class_versions import same_scan_version
+from .market_calendars import cash_session_kind
 from .paper_authority import private_bytes, strict_json
 from .paper_evidence import (
     BRIDGE_MARKETS,
@@ -32,6 +33,7 @@ from .paper_evidence import (
     observation_signal,
     opening_field_proofs_match,
     option_series_opening_eligible,
+    ordinary_etf,
     paper_report_projection,
     parent_board_requires_entry_check,
     parent_class_entry_gap,
@@ -558,14 +560,23 @@ def session_time(
     else:
         timezone, currency = future["timezone"], future["currency"]
     stamp = report_day.isoformat()
-    days = broker.planning_quote(
-        "request_trading_days", code=code, start=stamp, end=stamp
-    )
-    if not days:
-        raise FactsMissing("market_no_session")
-    if len(days) != 1 or days[0].get("time") != stamp:
-        raise FactsMissing("opening_unverified")
-    kind = days[0].get("trade_date_type")
+    if broker is None:
+        kind = cash_session_kind(quote_market, report_day)
+        if kind is None:
+            raise FactsMissing("market_calendar_unverified")
+        if kind == "CLOSED":
+            raise FactsMissing("market_no_session")
+        source = "verified local exchange calendar"
+    else:
+        days = broker.planning_quote(
+            "request_trading_days", code=code, start=stamp, end=stamp
+        )
+        if not days:
+            raise FactsMissing("market_no_session")
+        if len(days) != 1 or days[0].get("time") != stamp:
+            raise FactsMissing("opening_unverified")
+        kind = days[0].get("trade_date_type")
+        source = "OpenD request_trading_days and regular exchange hours"
     if future is not None:
         sitting = future["sittings"].get(kind)
         if sitting is None:
@@ -582,7 +593,7 @@ def session_time(
         raise FactsMissing("opening_unverified")
     session = {
         "state": "verified",
-        "source": "OpenD request_trading_days and regular exchange hours",
+        "source": source,
         "market": quote_market,
         "report_date": stamp,
         "session_date": stamp,
@@ -616,6 +627,7 @@ def quotes(
     future=None,
     bridge=False,
     live=False,
+    verify_shortability=True,
 ):
     kind = {"stock": "STOCK", "etf": "ETF", "future": "FUTURE"}[product]
     basic = exact_row(
@@ -637,11 +649,13 @@ def quotes(
         or (product == "future" and basic.get("main_contract") is not False)
     ):
         raise FactsMissing("product_unverified")
-    snapshot = exact_row(
-        broker.planning_quote("get_market_snapshot", code_list=[code]),
-        code,
-        "reference_price_unverified",
-    )
+    try:
+        market_snapshot = broker.planning_quote("get_market_snapshot", code_list=[code])
+    except (OSError, BrokerUnavailable):
+        if not verify_shortability:
+            raise FactsMissing("reference_price_unverified") from None
+        raise
+    snapshot = exact_row(market_snapshot, code, "reference_price_unverified")
     if (bridge or live) and (
         snapshot.get("suspension") is True or snapshot.get("sec_status") == "SUSPENDED"
     ):
@@ -678,7 +692,7 @@ def quotes(
         lot = 1
     elif not lot or lot < 1 or lot != integer(snapshot.get("lot_size")):
         raise FactsMissing("reference_price_or_lot_unverified")
-    if direction == "short" and product != "future":
+    if verify_shortability and direction == "short" and product != "future":
         borrow = integer(snapshot.get("short_available_volume"))
         if snapshot.get("enable_short_sell") is not True or not borrow or borrow < lot:
             raise FactsMissing("short_capacity_unverified")
@@ -988,18 +1002,15 @@ def build_route(
             raise FactsMissing("route_unverified")
         extra["quote_market"] = quote_market
     if market == "HK" and future is None and inverse is None:
+        if direction == "short":
+            raise FactsMissing("short_route_unsupported")
         symbol = hk_symbol(symbol)
     if inverse is not None:
         if (market, product, direction) != ("HK", "etf", "long"):
             raise FactsMissing("etf_exposure_unverified")
         extra["inverse_factor"] = inverse.factor
-    elif product == "etf":
-        if (
-            type(leverage := raw.read(selected, "etfLeverage")) is not int
-            or leverage != 1
-        ):
-            raise FactsMissing("etf_exposure_unverified")
-        extra["leverage"] = 1
+    elif product == "etf" and not ordinary_etf(asset, market, asset.get("group")):
+        raise FactsMissing("etf_exposure_unverified")
     if future is None and quote_market not in EQUITIES:
         raise FactsMissing("opening_unverified")
     code = future["code"] if future else f"{quote_market}.{symbol}"
@@ -1015,6 +1026,18 @@ def build_route(
             not allow_late or now.astimezone(zone).date() != report_day
         ):
             raise FactsMissing("missed_open")
+    if product in {"stock", "etf"}:
+        session, currency = session_time(
+            None, code, quote_market, report_day, when, now, allow_late=allow_late,
+        )
+        if asset.get("currency") not in (None, currency):
+            raise FactsMissing("currency_unverified")
+        session["market"] = market
+        return {
+            **extra, "code": code, "currency": currency, "order_type": "MARKET",
+            "environment": "SIMULATE",
+            "approved_fraction": str(inverse.entry_fraction) if inverse else "0.02",
+        }, session
     session, currency = verified_session or session_time(
         broker,
         code,
@@ -2068,8 +2091,8 @@ def read_observation_source(
         if field == "eligibility":
             if proof.get("value") is not True or (
                 observation_product(row["instrument_type"], row["market"]) == "etf"
-                and (record.get("leveraged") is not False
-                     or record.get("inverse_proxy") is True)
+                and not ordinary_etf(record, BRIDGE_MARKETS.get(market, market),
+                                     row["group"], scan.get("subpool"))
             ):
                 raise ValueError("own observation eligibility is unverified")
             return True
@@ -2194,26 +2217,11 @@ def closing_update_gap(
     if market not in EQUITIES:
         return None  # Other products retain their existing verified route rules.
     timezone, _, _, closes, half_close = EQUITIES[market]
-    if broker is not None:
-        stamp = expected.isoformat()
-        inverse = hk_inverse_observation(row)
-        days = broker.planning_quote(
-            "request_trading_days",
-            code=inverse.code if inverse else f"{market}.{symbol}",
-            start=stamp,
-            end=stamp,
-        )
-        if len(days) != 1 or days[0].get("time") != stamp:
-            return "market_calendar_unverified"
-        kind = days[0].get("trade_date_type")
-        if kind == "MORNING" and half_close:
-            closes = half_close
-        elif kind != "WHOLE":
-            return "market_calendar_unverified"
-    elif market not in {"SH", "SZ"}:
-        # The trusted sync adapter never queries a broker. Exact exchange/half-day
-        # verification belongs to the planner, before a line can be eligible.
-        return None
+    kind = cash_session_kind(market, expected)
+    if kind == "MORNING" and half_close:
+        closes = half_close
+    elif kind != "WHOLE":
+        return "market_calendar_unverified"
     return (
         "platform_close_unverified"
         if updated < datetime.combine(expected, closes, ZoneInfo(timezone)) else None
@@ -2353,6 +2361,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             "instrument_type": kind,
             "currency": row["currency"],
         }
+        if product_for(kind, market) == "etf":
+            asset.update(name=row.get("name"), group=row["group"])
         when = day(row["target_day"])
         item["asset"] = asset
         product = product_for(kind, market)
@@ -2370,7 +2380,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         mapping = None
         try:
             if product == "etf" and inverse is None and "etfLeverage" in row["facts"]:
-                raw.read({}, "etfLeverage")
+                leverage = raw.read({}, "etfLeverage")
+                if type(leverage) is not int or leverage != 1:
+                    raise FactsMissing("etf_exposure_unverified")
             if product == "future":
                 mapping = read_future_mapping(raw, {}, asset, report_day)
             if product not in {"future", "crypto", "option"} and (
@@ -2394,7 +2406,7 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             item["reason"] = "option_paper_unsupported"
             continue
         try:
-            if product != "future" and (
+            if product == "crypto" and (
                 gap := previous_close_gap(report, row, root, broker=broker)
             ) is not None:
                 item["reason"] = gap

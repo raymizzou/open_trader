@@ -39,7 +39,6 @@ RELEASES = ("skill-releases", "private-entry-releases")
 LEDGER = Path(".paper-entry/state.sqlite3")
 CHECKS = {"completed", "completed_has", "seats", "openable", "candidates",
           "text_has", "not_openable"}
-OFFLINE_REASONS = {"broker_disconnected", "paper_market_facts_unavailable"}
 HELD_CHECKPOINTS = (
     ("2026-12-24", "opened"), ("2026-12-25", "clear"),
     *(("2026-12-26", checkpoint) for checkpoint in (
@@ -138,10 +137,7 @@ def plan_candidates(plan):
     for row in plan.get("skipped", []) + (plan.get("observations") or []):
         code, reason = row.get("instrument_id") or row.get("code"), row.get("reason")
         if code and reason:
-            if reason in OFFLINE_REASONS:
-                candidates.add(code)
-            else:
-                blocked.add((code, reason))
+            blocked.add((code, reason))
     return sorted(candidates), [list(row) for row in sorted(blocked)]
 
 
@@ -269,14 +265,22 @@ def load_cases(value):
             trade = case["trade"]
             required = {"at", "codes", "quantity"}
             deny = trade.get("deny", [])
+            observe_only = trade.get("observe_only", [])
             if (
                 not required <= trade.keys() <= required | {
-                    "deny", "pending_exit_codes", "market",
+                    "deny", "pending_exit_codes", "market", "fraction",
+                    "short", "manual_exits", "click_price", "retry_price", "offline",
+                    "observe_only",
                 }
-                or trade.get("market", "CN") not in ("CN", "US")
+                or trade.get("market", "CN") not in ("CN", "US", "HK", "mixed")
+                or ({"retry_price", "offline", "click_price", "short", "manual_exits"}
+                    & trade.keys() and not case.get("fixture_only"))
                 or not isinstance(deny, list)
                 or any(not isinstance(code, str) or code not in trade["codes"]
                        for code in deny)
+                or not isinstance(observe_only, list)
+                or any(not isinstance(code, str) or code not in trade["codes"]
+                       or code in deny for code in observe_only)
             ):
                 raise ValueError(f"Invalid trade: {trade!r}")
         start, end = window(case["day"])
@@ -336,8 +340,12 @@ def check_case(case, points):
 
 
 def broker_code(code):
+    if re.fullmatch(r"(?:(?:SH|SZ)\.\d{6}|HK\.\d{5}|US\.[A-Z]{1,5})", code):
+        return code
     if re.fullmatch(r"[A-Z]{1,5}", code):
         return f"US.{code}"
+    if match := re.fullmatch(r"(\d{4,5})\.HK", code):
+        return f"HK.{match[1].zfill(5)}"
     match = re.fullmatch(r"(\d{6})\.(SH|SZ)", code)
     if match is None:
         raise ValueError(f"Expected an A-share case code, got {code!r}")
@@ -347,14 +355,20 @@ def broker_code(code):
 
 def check_trade(trade, observed):
     codes, qty = sorted(trade["codes"]), trade["quantity"]
+    planned = Decimal(trade["fraction"]) if "fraction" in trade else qty
     denied = sorted(set(trade.get("deny", [])))
-    approved = [code for code in codes if code not in denied]
+    observed_only = set(trade.get("observe_only", ()))
+    approved = [code for code in codes if code not in denied and code not in observed_only]
     plan = observed.get("plan", [])
     symbols = {code: broker_code(code) for code in codes}
     orders = observed.get("orders", [])
     order_ids = {row[0]: row[4] for row in orders}
     count = len(approved)
-    buy_orders = sorted((symbols[code], qty, "BUY", "SIMULATE") for code in approved)
+    short = set(trade.get("short", ()))
+    orders_expected = sorted(
+        (symbols[code], qty, "SELL" if code in short else "BUY", "SIMULATE")
+        for code in approved
+    )
     receipt_rows = observed.get("ledger", [])
     display_rows = sorted(observed.get("display", []))
     reader = observed.get("reader", {})
@@ -364,15 +378,17 @@ def check_trade(trade, observed):
         for action, label in (("approve", "【同意】"), ("deny", "【拒绝】"))
     )
     steps = {
-        "plan": ([(code, symbols[code], qty, True) for code in codes],
+        "plan": ([(code, symbols[code], planned, True) for code in codes],
                  sorted((code, symbol, Decimal(str(n)), ready)
                         for code, symbol, n, ready in plan)),
-        "reader": ((codes, sorted(symbols.values())),
-                   (sorted(set(reader.get("openable", [])) & set(codes)),
+        "reader": ((sorted(symbols.values()), sorted(symbols.values())),
+                   (sorted({broker_code(code) for code in reader.get("openable", [])
+                            if code in codes or code in symbols.values()} & set(symbols.values())),
                     sorted(reader.get("items", [])))),
         "card": ((buttons, 0), (card, observed.get("before_clicks"))),
-        "approval": ([["ok", False]] * len(codes), observed.get("approvals")),
-        "order": (buy_orders, sorted(tuple(row[:4]) for row in orders)),
+        "approval": ([["ok", False]] * (len(codes) - len(observed_only)),
+                     observed.get("approvals")),
+        "order": (orders_expected, sorted(tuple(row[:4]) for row in orders)),
         "duplicate": (([["ok", True]] * count, count, count),
                       (observed.get("duplicates"), observed.get("after_duplicate"),
                        observed.get("after_dispatch"))),
@@ -384,7 +400,7 @@ def check_trade(trade, observed):
                  ))),
         "report": (
             (True, [[code, "全部成交"] for code in approved], denied,
-             sorted(code.split(".")[0] for code in approved)),
+             sorted(symbols[code].split(".")[1] for code in approved)),
             (observed.get("display_synced"), display_rows,
              sorted(observed.get("denied", [])), sorted(observed.get("holdings", []))),
         ),
@@ -392,6 +408,28 @@ def check_trade(trade, observed):
     if "pending_exit_codes" in trade:
         steps["pending exits"] = (
             trade["pending_exit_codes"], observed.get("pending_exit_codes"),
+        )
+    if "fraction" in trade:
+        steps["plan detail"] = ([], observed.get("proportional_plan_details"))
+    if "manual_exits" in trade:
+        steps["card manual exit notice"] = (
+            sorted(trade["manual_exits"]), observed.get("manual_exits"),
+        )
+    if "click_price" in trade:
+        steps["signed holdings"] = (
+            sorted((symbols[code], -qty if code in short else qty,
+                    Decimal(str(trade["click_price"]))) for code in approved),
+            sorted((code, Decimal(n), Decimal(price))
+                   for code, n, price in observed.get("positions", [])),
+        )
+    if trade.get("offline"):
+        steps = {key: steps[key] for key in ("plan", "reader", "card", "plan detail")}
+        steps["broker calls during planning"] = (0, observed.get("broker_calls"))
+        steps["existing fill history"] = (1, observed.get("prior_fills"))
+    if trade.get("retry_price"):
+        steps["two failed rounds"] = (
+            (["reference_price_unverified"] * 2, 3, 0, True),
+            tuple(observed.get("failed_rounds", [])),
         )
     for step, (expected, actual) in steps.items():
         if observed.get("error", [None])[0] == step:
@@ -408,15 +446,12 @@ FUTU_CONFIG = {"port": 11111, "accounts": {
     "paper-cn": {"id": 42, "category": "securities", "trade_market": "CN",
                  "currency": "CNY"}
 }}
-US_FUTU_CONFIG = {"port": 11111, "accounts": {
-    "paper-us": {"id": 43, "category": "securities", "trade_market": "US",
-                 "currency": "USD"}
-}}
 
 
 class FakeSDK:
     market, account, currency, holdings_label = "CN", 42, "CNH", "A股"
     quote_timezone = TAIPEI
+    price = "10"
 
     def __init__(self, clock):
         self.clock = clock
@@ -458,14 +493,14 @@ class FakeSDK:
     def get_stock_basicinfo(self, *, market, stock_type, code_list):
         code, = code_list
         return 0, [{"code": self.stock(code, market, stock_type),
-                    "stock_type": "STOCK", "lot_size": 100,
+                    "stock_type": stock_type, "lot_size": 100,
                     "suspension": False, "delisting": False}]
 
     def get_market_snapshot(self, *, code_list):
         code, = code_list
         when = self.clock().astimezone(self.quote_timezone).strftime("%F %T")
         return 0, [{"code": self.stock(code), "update_time": when,
-                    "last_price": "10", "lot_size": 100, "suspension": False,
+                    "last_price": self.price, "lot_size": 100, "suspension": False,
                     "sec_status": "NORMAL"}]
 
     def get_market_state(self, *, code_list):
@@ -494,9 +529,11 @@ class FakeSDK:
         return 0, [
             {"acc_id": self.account, "code": order["code"], "currency": self.currency,
              "qty": order["qty"],
-             "can_sell_qty": 0, "nominal_price": "10", "cost_price": "10",
+             "can_sell_qty": 0, "nominal_price": self.price,
+             "cost_price": order["dealt_avg_price"],
              "cost_price_valid": True, "unrealized_pl": "0",
-             "market_val": str(order["qty"] * 10), "position_side": "LONG"}
+             "market_val": str(order["qty"] * float(order["dealt_avg_price"])),
+             "position_side": "SHORT" if order["trd_side"] == "SELL" else "LONG"}
             for order in self.order_list_query(code=code, **params)[1]
         ]
 
@@ -508,8 +545,9 @@ class FakeSDK:
     def place_order(self, **order):
         self.require_account(**order)
         self.stock(order["code"])
-        order.update(order_id=f"fake-{len(self.orders) + 1}", order_status="FILLED_ALL",
-                     dealt_qty=order["qty"], dealt_avg_price="10",
+        order.update(order_id=f"{self.market}-fake-{len(self.orders) + 1}",
+                     order_status="FILLED_ALL",
+                     dealt_qty=order["qty"], dealt_avg_price=self.price,
                      currency=self.currency)
         self.orders.append(order)
         return 0, [order]
@@ -522,9 +560,78 @@ class USFakeSDK(FakeSDK):
     @staticmethod
     def stock(code, market=None, stock_type="STOCK"):
         if (not re.fullmatch(r"US\.[A-Z]{1,5}", code)
-                or market not in (None, "US") or stock_type != "STOCK"):
-            raise ValueError("fake SDK supports only US stock codes")
+                or market not in (None, "US") or stock_type not in {"STOCK", "ETF"}):
+            raise ValueError("fake SDK supports only US stock and ETF codes")
         return code
+
+
+class HKFakeSDK(FakeSDK):
+    market, account, currency, holdings_label = "HK", 44, "HKD", "港股"
+
+    @staticmethod
+    def stock(code, market=None, stock_type="STOCK"):
+        if (not re.fullmatch(r"HK\.\d{5}", code)
+                or market not in (None, "HK") or stock_type not in {"STOCK", "ETF"}):
+            raise ValueError("fake SDK supports only HK stock and ETF codes")
+        return code
+
+
+class OpeningFakeSDK:
+    def __init__(self, market, clock, *, offline=False):
+        self.adapters = {
+            adapter.market: adapter(clock) for adapter in (FakeSDK, USFakeSDK, HKFakeSDK)
+            if market in ("mixed", adapter.market)
+        }
+        self.broker_calls = 0
+        self.offline = offline
+        self.price = "10"
+
+    @property
+    def orders(self):
+        return [row for adapter in self.adapters.values() for row in adapter.orders]
+
+    def settings(self):
+        return {"port": 11111, "accounts": {
+            f"paper-{adapter.market.lower()}": {
+                "id": adapter.account, "category": "securities",
+                "trade_market": adapter.market,
+                "currency": "CNY" if adapter.market == "CN" else adapter.currency,
+            }
+            for adapter in self.adapters.values()
+        }}
+
+    def OpenSecTradeContext(self, *, filter_trdmarket, **kwargs):
+        self.connect()
+        adapter = self.adapters[filter_trdmarket]
+        adapter.price = self.price
+        return adapter.OpenSecTradeContext(filter_trdmarket=filter_trdmarket, **kwargs)
+
+    def OpenQuoteContext(self, **_):
+        self.connect()
+        return self
+
+    def connect(self):
+        from trend_v3.paper_futu import BrokerUnavailable
+
+        self.broker_calls += 1
+        if self.offline:
+            raise BrokerUnavailable("constructed disconnected replay")
+
+    def close(self):
+        pass
+
+    def __getattr__(self, name):
+        if name not in {"get_stock_basicinfo", "get_market_snapshot", "get_market_state"}:
+            raise AttributeError(name)
+
+        def read_quote(*, code_list, **kwargs):
+            code, = code_list
+            market = code.split(".")[0]
+            adapter = self.adapters["CN" if market in ("SH", "SZ") else market]
+            adapter.price = self.price
+            return getattr(adapter, name)(code_list=code_list, **kwargs)
+
+        return read_quote
 
 
 def read(path):
@@ -592,6 +699,31 @@ def clear_current_plans(database, day):
             db.execute("DELETE FROM current_plan WHERE report_day >= ?", (day,))
 
 
+def seed_disconnected_history(database, day, at, scope):
+    """Place one constructed earlier fill in the isolated replay database."""
+    from trend_v3.paper_entry import encode, fingerprint
+    from trend_v3.paper_store import transaction
+
+    earlier = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    plan = {"id": "offline-history", "date": earlier, "lines": [{
+        "item": "historical", "code": "US.ABCD", "market": "US", "product": "stock",
+        "currency": "USD", "direction": "long", "quantity": 100, "reference_price": "10",
+        "account": "paper-us", "account_identity": scope["paper-us"]["identity"],
+        "multiplier": "1", "lot": 100,
+    }], "account_scope": {"paper-us": scope["paper-us"]}}
+    plan["content_hash"] = fingerprint({k: v for k, v in plan.items() if k != "id"})
+    stamp = (at - timedelta(days=1)).isoformat()
+    with transaction(database) as db:
+        db.execute("INSERT INTO plans VALUES (?, ?, ?, ?)",
+                   (plan["id"], earlier, encode(plan), stamp))
+        db.execute(
+            """INSERT INTO attempts VALUES (
+                'fixture-history', 'fixture-history', ?, 'historical', '100', 1,
+                'filled', 'fixture-history-order', '100', '1000', NULL, ?)""",
+            (plan["id"], stamp),
+        )
+
+
 def trade_day(config, signer, day, at, database, trade, parse):
     from trend_v3.feishu_ws import FeishuCardActionHandler
     from trend_v3.interactive_notify import FeishuReportNotifier
@@ -599,9 +731,9 @@ def trade_day(config, signer, day, at, database, trade, parse):
     from trend_v3.paper_broker import CompositePaperBroker, futu_route
     from trend_v3.paper_futu import FutuPaperBroker
 
-    us = trade.get("market") == "US"
-    sdk = (USFakeSDK if us else FakeSDK)(lambda: at)
-    futu_config = US_FUTU_CONFIG if us else FUTU_CONFIG
+    sdk = OpeningFakeSDK(trade.get("market", "CN"), lambda: at,
+                         offline=trade.get("offline", False))
+    futu_config = sdk.settings()
     decisions = []
 
     class RecordedApprovalService(ApprovalService):
@@ -624,6 +756,9 @@ def trade_day(config, signer, day, at, database, trade, parse):
         else:
             for path in database.parent.glob("state.sqlite3*"):
                 path.unlink()
+        if trade.get("offline"):
+            evidence = FutuPaperBroker(futu_config, sdk=sdk).account_scope()
+            seed_disconnected_history(database, day, at, evidence)
         broker = service()
         try:
             report = broker.inspect_report(day)
@@ -644,8 +779,13 @@ def trade_day(config, signer, day, at, database, trade, parse):
         identity = {line["item"]: line["instrument_id"] for line in lines}
         items = {row.get("item_id"): row for row in report["items"]}
         actual["plan"] = [
-            [identity[line["item"]], line["code"], str(line["quantity"]),
+            [identity[line["item"]], line["code"],
+             str(line.get("approved_fraction", line.get("quantity"))),
              bool(items.get(line["item"], {}).get("approve_token"))] for line in lines
+        ]
+        actual["proportional_plan_details"] = [
+            line["code"] for line in lines
+            if "approved_fraction" in line and {"quantity", "reference_price"} & line.keys()
         ]
         step = "reader"
         reader = config.data_root / "reports" / f"{day}.html"
@@ -671,8 +811,10 @@ def trade_day(config, signer, day, at, database, trade, parse):
         notifications.notify_if_needed(report, now=at)
         actual["before_clicks"] = len(sdk.orders)
         actual["card"] = []
+        warnings = set()
         requests = []
         deny = set(trade.get("deny", []))
+        observed_only = set(trade.get("observe_only", []))
         for message, card in feishu.sent:
             elements = card["elements"]
             for index, element in enumerate(elements):
@@ -685,11 +827,62 @@ def trade_day(config, signer, day, at, database, trade, parse):
                     code = items.get(item, {}).get("code", "")
                     preceding = elements[index - 1].get("content", "") if index else ""
                     visible = code and re.search(rf"\b{re.escape(code)}\b", preceding)
+                    if visible and "程序暂不提醒平仓" in preceding:
+                        warnings.add(identity[item])
                     actual["card"].append([code if visible else "", action,
                                            button.get("text", {}).get("content", "")])
-                    if item in identity and action == ("deny" if identity[item] in deny
-                                                        else "approve"):
+                    if (item in identity and identity[item] not in observed_only
+                            and action == ("deny" if identity[item] in deny
+                                           else "approve")):
                         requests.append((message, value))
+
+        actual["manual_exits"] = sorted(warnings)
+        if trade.get("offline"):
+            actual["broker_calls"] = sdk.broker_calls
+            with closing(sqlite3.connect(database)) as db:
+                actual["prior_fills"] = db.execute(
+                    "SELECT count(*) FROM attempts WHERE state='filled'",
+                ).fetchone()[0]
+            return actual
+
+        if trade.get("click_price"):
+            sdk.price = str(trade["click_price"])
+        if trade.get("retry_price"):
+            original = [(message, value) for message, value in requests
+                        if value["action"] == "approve"]
+            [(message, first)] = original
+            latest = first
+            signatures = {first["signature"]}
+            reasons = []
+            stale_ignored = True
+            sdk.price = None
+            for _ in range(2):
+                at += timedelta(seconds=1)
+                with FeishuCardActionHandler(broker, notifications) as handler:
+                    click_feishu_button(handler, message, latest)
+                refreshed = broker.inspect_report(day)
+                result = next(row for row in refreshed["items"]
+                              if row["item_id"] == latest["item_id"])
+                reasons.append(result.get("reason"))
+                [latest] = [
+                    button["value"] for element in feishu.messages[message]["elements"]
+                    for button in element.get("actions", [])
+                    if button.get("value", {}).get("action") == "approve"
+                    and button["value"]["item_id"] == first["item_id"]
+                ]
+                signatures.add(latest["signature"])
+                broker = service()
+                notifications = notifier(broker)
+                decisions.clear()
+                with FeishuCardActionHandler(broker, notifications) as handler:
+                    click_feishu_button(handler, message, first)
+                stale_ignored &= not decisions or decisions == [["ok", True]]
+            actual["failed_rounds"] = [
+                reasons, len(signatures), len(sdk.orders), stale_ignored,
+            ]
+            requests = [(msg, value) for msg, value in requests if value["action"] == "deny"]
+            requests.append((message, latest))
+            sdk.price = str(trade["retry_price"])
 
         with closing(sqlite3.connect(database)) as db:
             prior_tokens = {token for (token,) in db.execute("SELECT token FROM attempts")}
@@ -720,12 +913,18 @@ def trade_day(config, signer, day, at, database, trade, parse):
                 [identity[item], *rest] for token, item, *rest in db.execute(sql)
                 if token not in prior_tokens
             ]
+            actual["positions"] = [
+                [row["code"], row["quantity"], row["average_entry"]]
+                for (raw,) in db.execute("SELECT body FROM positions")
+                if (row := json.loads(raw)).get("quantity") is not None
+            ] if "click_price" in trade else []
         step = "report"
         report = broker.inspect_report(day)
         recorded = {identity[row["item_id"]]: row for row in report["items"]
                     if row.get("item_id") in identity}
         actual["display"] = [[code, row["state_text"]]
-                             for code, row in recorded.items() if code not in deny]
+                             for code, row in recorded.items()
+                             if code not in deny and code not in observed_only]
         actual["denied"] = [
             code for code, row in recorded.items() if row["state"] == "denied"
         ]
@@ -735,7 +934,8 @@ def trade_day(config, signer, day, at, database, trade, parse):
             for panel in parse(reader.read_text()).root.all("section")
             if panel.attrs.get("id") == "simulation"
             for holdings in panel.all("div", "holdings")
-            if any(title.text() == sdk.holdings_label for title in holdings.all("h3"))
+            if any(title.text() in {route.holdings_label for route in sdk.adapters.values()}
+                   for title in holdings.all("h3"))
             for row in holdings.all("tr") if (cells := row.all("td"))
         ]
     except Exception as error:
@@ -1352,9 +1552,10 @@ def main():
     report.extend(f"INCOMPLETE {error}" for error in errors)
     report.extend([
         f"Total: {monotonic() - start:.1f}s",
-        "Offline candidates omit calendar, contracts, crypto routing, quotes, balances "
-        "and quantities.",
+        "Offline candidates use local market calendars. Quote, account and quantity "
+        "checks are exercised only in the synthetic broker trades.",
         "C1, C5, C6 and C7 exercise offline Feishu opening cards and Futu simulation. "
+        "The constructed E cases exercise securities openings. "
         "The held fixtures exercise offline Feishu, Futu simulation and Binance Demo. "
         "Live screen reading, board probes, intraday release changes, the Web UI "
         "and live broker requests are outside replay coverage.",

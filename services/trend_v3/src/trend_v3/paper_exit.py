@@ -38,6 +38,7 @@ from .paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS
 from .paper_hk_inverse import observation_product as hk_inverse_observation
 from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import FLAT_REASON
+from .paper_store import execution_line
 
 OBSERVATIONS = "held-exit-observations.json"
 OBSERVATION_SCHEMA = "trend-v3-held-exit-observations/v1"
@@ -348,16 +349,22 @@ def _opening_fill_chain(openings, load_plan):
     for attempt, terms in openings:
         plan_id = attempt["plan"]
         plan = load_plan(plan_id)
+        frozen = terms
+        if plan is not None and "approved_fraction" in terms:
+            frozen = next(
+                (item for item in plan["lines"] if item["item"] == terms["item"]), None,
+            )
         if (
-            plan is None or attempt["economic_key"] != first["economic_key"]
+            plan is None or frozen is None
+            or attempt["economic_key"] != first["economic_key"]
             or terms["item"] != first_terms["item"]
-            or not same_opening_approval_line(plan, terms, root_plan)
+            or not same_opening_approval_line(plan, frozen, root_plan)
         ):
             return False
         if (
             prior_plans - {plan_id}
             and not prior_plans <= (
-                {plan_id} | carried_attempt_plan_ids(plan, terms, load_plan)
+                {plan_id} | carried_attempt_plan_ids(plan, frozen, load_plan)
             )
         ):
             return False
@@ -1760,6 +1767,12 @@ def same_round_available(store, line, *, reservation=None):
     ):
         plan = strict_json(attempt["body"])
         (other,) = [item for item in plan["lines"] if item["item"] == attempt["item"]]
+        execution = execution_line(store, plan, other, attempt)
+        if execution is None:
+            if (other["code"], other["market"]) == (line["code"], line["market"]):
+                return False
+            continue
+        _, other = execution
         key = fingerprint(
             [
                 other["account_identity"],
@@ -1829,6 +1842,8 @@ def verified_crypto_flat_at(
 
 def placed_exit_codes(store, report_day):
     """Keep a symbol out of new entry plans for its exit session."""
+    from .paper_risk import PortfolioUnknown
+
     rows = store.execute(
         """SELECT attempts.item, plans.body FROM attempts
            JOIN plans ON plans.id=attempts.plan
@@ -1838,7 +1853,10 @@ def placed_exit_codes(store, report_day):
     codes = set()
     for row in rows:
         plan = strict_json(row["body"])
-        (line,) = [item for item in plan["lines"] if item["item"] == row["item"]]
+        matching = [item for item in plan["lines"] if item["item"] == row["item"]]
+        if len(matching) != 1:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        (line,) = matching
         if line.get("action") in EXIT_ACTIONS:
             codes.add(line["code"])
     return codes

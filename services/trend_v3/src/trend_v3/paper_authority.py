@@ -331,6 +331,19 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             )
             continue
         direction = "做多" if line["direction"] == "long" else "开空"
+        if fraction := line.get("approved_fraction"):
+            manual_close = ""
+            if line.get("inverse_factor") is None and (
+                line["direction"] == "short" or line["product"] == "etf"
+            ):
+                manual_close = " | 程序暂不提醒平仓"
+            approvals[line["item"]] = (
+                f"第{number}项 | {line['item']} | {line['code']} | "
+                f"{line['signal']} {direction} | 账户净资产的 "
+                f"{'1' if fraction == '0.01' else '2'}% | "
+                f"市价 {line['opens_at']} {line['timezone']}{manual_close}"
+            )
+            continue
         if line.get("contract_type") == "PERPETUAL":
             approvals[line["item"]] = (
                 f"第{number}项 | {line['item']} | {line['code']} | U本位1x永续合约 | "
@@ -381,13 +394,20 @@ def delivery_card(plan, *, historical=False, include_observations=False):
                     f"{code} | 已跳过（碎单保护）" + (f" | {labels}" if labels else "")
                 )
     if not historical and plan["lines"]:
-        if context:
-            rows.append("回复「确认全部」「只确认第1项」或「确认第1、3项」。")
+        proportional = any("approved_fraction" in line for line in plan["lines"])
+        if proportional:
+            rows.append("按比例的证券开仓请在飞书卡片上点同意。")
+        if context and any("approved_fraction" not in line for line in plan["lines"]):
+            if proportional:
+                rows.append("「确认全部」只确认可用文字批准的项目，也可按项目编号确认。")
+            else:
+                rows.append("回复「确认全部」「只确认第1项」或「确认第1、3项」。")
             if len(plan["lines"]) == 1:
                 rows.append("若紧接此卡且期间没有其他对话，也可回复「同意」。")
         if any(
             line.get("action") != "exit-long"
             and line.get("contract_type") != "PERPETUAL"
+            and "approved_fraction" not in line
             for line in plan["lines"]
         ):
             opening_terms = (
@@ -611,11 +631,14 @@ def reply_from_text(content, plan, scope, event_id, delivered, at):
     if not decision or (decision == "retry") != (len(words) == 5):
         return None
     by_id = {line["item"]: line for line in plan["lines"]}
-    selected = (
-        list(by_id)
-        if words[2] == "全部" and decision != "retry"
-        else words[2].split(",")
-    )
+    if words[2] == "全部" and decision != "retry":
+        text_items = [
+            item for item, line in by_id.items() if "approved_fraction" not in line
+        ]
+        # Preserve the Feishu-specific refusal when the card has no text items.
+        selected = text_items or list(by_id)
+    else:
+        selected = words[2].split(",")
     if (
         not selected
         or len(set(selected)) != len(selected)
@@ -625,7 +648,7 @@ def reply_from_text(content, plan, scope, event_id, delivered, at):
     items = [
         {
             "item": item,
-            "quantity": by_id[item]["quantity"],
+            "quantity": by_id[item].get("quantity"),
             "open": by_id[item]["opens_at"],
         }
         for item in selected

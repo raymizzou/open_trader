@@ -164,10 +164,13 @@ def public_plan(plan):
         "date": plan["date"],
         "report_version": plan["report_version"],
         "lines": [
-            {field: row[field] for field in public_fields}
+            {field: row[field] for field in public_fields if field in row}
             | {
                 field: row[field]
-                for field in ("action", "sellable", "exit_kind", "position_quantity")
+                for field in (
+                    "action", "sellable", "exit_kind", "position_quantity",
+                    "approved_fraction",
+                )
                 if field in row
             }
             | (
@@ -613,6 +616,8 @@ def run_action(
             )
             if decision is not None:
                 emit({"plan": plan["id"], **decision})
+                if decision.get("reason") == "approval_requires_feishu":
+                    return 2
                 if args.command == "cycle":
                     wait_for_open(
                         service,
@@ -653,9 +658,15 @@ def run_action(
             not latest
             or latest["decision"] != "retry"
             or [item["item"] for item in latest["items"]] != [args.retry_item]
-            or not record(latest)
         ):
             emit({"plan": plan["id"], "reason": "retry_not_authorized"})
+            return 2
+        decision = record(latest)
+        if not decision:
+            emit({"plan": plan["id"], "reason": "retry_not_authorized"})
+            return 2
+        if decision.get("reason") == "approval_requires_feishu":
+            emit({"plan": plan["id"], **decision})
             return 2
         emit(
             public_results(

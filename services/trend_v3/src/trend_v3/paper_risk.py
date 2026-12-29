@@ -14,6 +14,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_hk_inverse import order_product
+from .paper_store import execution_line
 
 ENTRY_FRACTION = Decimal("0.02")
 # Present unresolved orders before verified orders, then existing holdings.
@@ -192,6 +193,12 @@ class Portfolio:
         budget = min(limits)
         step_cost = decimal_product(unit, step)
         if budget < step_cost:
+            if "approved_fraction" in row:
+                if limits[1] < step_cost:
+                    return 0, "approved_size_exceeds_available_funds"
+                if limits[2] < step_cost:
+                    return 0, "approved_size_exceeds_exposure"
+                return 0, "approval_below_round_lot"
             return 0, "account_or_size_unverified"
         steps = min(step_count(budget, step_cost), step_count(Decimal(2**53), step))
         sized = decimal_product(Decimal(steps), step)
@@ -268,7 +275,14 @@ def existing_reservations(
         if invalid_size and not ignored_accounts and ignore_attempt is None:
             raise PortfolioUnknown("portfolio_exposure_unverified")
         plan = json.loads(attempt["body"])
-        row = next(line for line in plan["lines"] if line["item"] == attempt["item"])
+        matching = [line for line in plan["lines"] if line["item"] == attempt["item"]]
+        if len(matching) != 1:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        (row,) = matching
+        execution = execution_line(store, plan, row, attempt)
+        if execution is None:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        plan, row = execution
         if row["account"] in ignored_accounts or (
             ignore_attempt is not None
             and row["account"] not in portfolio.accounts

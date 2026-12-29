@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import require_private_dir, strict_json
-from .paper_evidence import decimal, instant, quantity_value, text
+from .paper_evidence import decimal, instant, quantity_decimal, quantity_value, text
 
 EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
     token TEXT NOT NULL REFERENCES attempts(token),
@@ -22,6 +22,12 @@ EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
 DANGER_AUTHORIZATIONS = """CREATE TABLE IF NOT EXISTS danger_authorizations (
     token TEXT PRIMARY KEY REFERENCES attempts(token) ON DELETE CASCADE,
     body TEXT NOT NULL, submitted_at TEXT
+)"""
+
+ATTEMPT_BASIS = """CREATE TABLE IF NOT EXISTS attempt_basis (
+    token TEXT PRIMARY KEY REFERENCES attempts(token) ON DELETE CASCADE,
+    account_scope TEXT NOT NULL, approved_fraction TEXT NOT NULL,
+    lot INTEGER NOT NULL, multiplier TEXT NOT NULL
 )"""
 
 SCHEMA = (
@@ -69,7 +75,53 @@ SCHEMA = (
         submitted_at TEXT,
         reference_price TEXT NOT NULL
     )""",
+    ATTEMPT_BASIS,
 )
+
+
+def execution_line(store, plan, line, attempt):
+    """Resolve immutable approval terms against one committed execution."""
+    if "approved_fraction" not in line:
+        return plan, line
+    if attempt is None or attempt["item"] != line["item"]:
+        return None
+    basis = store.execute(
+        """SELECT b.*, d.reference_price FROM attempt_basis b
+           JOIN attempt_dispatches d ON d.token=b.token WHERE b.token=?""",
+        (attempt["token"],),
+    ).fetchone()
+    if basis is None or basis["approved_fraction"] != line["approved_fraction"]:
+        return None
+    scope = strict_json(basis["account_scope"])
+    amount = quantity_decimal(attempt["quantity"])
+    price = decimal(basis["reference_price"])
+    lot = basis["lot"]
+    if (
+        not isinstance(scope, dict) or len(scope) != 1
+        or type(lot) is not int or lot <= 0
+        or amount is None or amount <= 0 or price is None or price <= 0
+        or amount % lot != 0 or decimal(basis["multiplier"]) != 1
+    ):
+        return None
+    (alias, account), = scope.items()
+    if (
+        not text(alias) or not isinstance(account, dict)
+        or not text(account.get("identity"))
+    ):
+        return None
+    return plan | {"account_scope": scope}, line | {
+        "account": alias, "account_identity": account["identity"],
+        "lot": lot, "multiplier": basis["multiplier"],
+        "quantity": quantity_value(amount),
+        "reference_price": basis["reference_price"],
+    }
+
+
+def approval_round(store, plan_id, item):
+    return store.execute(
+        """SELECT COUNT(*) FROM replies WHERE plan=?
+           AND json_extract(body, '$.approval_item')=?""", (plan_id, item),
+    ).fetchone()[0]
 
 
 def has_danger_authorizations(store):

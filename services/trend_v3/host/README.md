@@ -101,6 +101,13 @@ its bounded 24-hour lifetime while saved orders are outstanding before their
 original market close. The approval service can continue reconciling existing
 orders after the companion stops.
 
+Ray approves stock and ETF openings through the item buttons on Feishu cards.
+Text approvals apply to crypto, exits, and profit-taking. Opening cards show
+the allocation percentage. The service reads account and quote details when
+Ray approves. Ray closes stock shorts and ordinary ETFs manually. See #774.
+The local securities calendars cover through 2027. Planning securities
+openings for later dates requires extending that coverage.
+
 `status` and historical `rehearse` remain read-only. Local fake-state integration
 covers the host verifier, version publication, same-path refresh, foreign-file rejection,
 source/display binding and previous-day continuation. Actual installation,
@@ -256,12 +263,17 @@ frozen day and refuses to overwrite an existing file.
 Replay starts at archived collection submissions. C1, C5 and C6 use offline
 Feishu cards and callbacks to exercise A-share openings through Futu simulation.
 C5 also checks that a rejected opening produces no order or holding. C6 starts
-with real submissions that omit stock codes. C7 exercises a US stock opening
-and checks that an ordinary US ETF appears in the report without an approval
-button or an order. The crypto held fixture uses offline Feishu and Binance
-Demo. Live screen reading, board
+with real submissions that omit stock codes. Constructed case C7 checks that
+both a US stock and an ordinary US ETF with recovered codes get cards and
+orders. E1–E4 are constructed cases available only with `--fixtures`. They
+cover disconnected planning with prior fills, long and short openings sized
+at click time, replacement buttons after repeated failures, and ETF
+eligibility. The crypto held fixture uses offline Feishu and Binance Demo.
+Live screen reading, board
 probes, intraday release changes, the Web UI and live broker requests are outside
-replay coverage. Offline plan candidates omit broker-side checks.
+replay coverage. Candidates are taken from eligible plan lines. A skipped
+instrument stays skipped when a broker connection or a required market fact
+is unavailable.
 
 For C1–C7, replay checks the class completion watermark immediately after each
 submission. A `complete` receipt without a completed class fails replay and

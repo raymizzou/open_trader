@@ -63,6 +63,24 @@ MARKET_ORDER_UNSUPPORTED = re.compile(
     r"|(?:does not support|doesn't support|unsupported)\s+market orders?",
     re.IGNORECASE,
 )
+FUTU_REASON_PATTERNS = {
+    "futu_cannot_short": (
+        r"不能做空|不可卖空|不支持卖空|cannot short|short.{0,16}not allowed"
+    ),
+    "futu_insufficient_funds": (
+        r"资金不足|余额不足|insufficient (?:funds|cash|buying power)"
+    ),
+    "futu_halted": r"停牌|trading halt|suspended",
+    "futu_outside_session": r"不在交易时间|非交易时段|outside.{0,16}trading hours",
+}
+
+
+def futu_reason(message):
+    if isinstance(message, str):
+        for reason, pattern in FUTU_REASON_PATTERNS.items():
+            if re.search(pattern, message, re.IGNORECASE):
+                return reason
+    return "futu_reason_unavailable"
 
 
 class BrokerUnavailable(RuntimeError):
@@ -126,6 +144,7 @@ class FutuPaperBroker:
         self.contexts = {}
         self.quote = None
         self.connect_timed_out = False
+        self.snapshot_accounts = {}
 
     def receipt_reader(self):
         """Use separate SDK contexts and expose no placement interface."""
@@ -413,8 +432,14 @@ class FutuPaperBroker:
         if actual != expected:
             raise BrokerUnavailable("persisted simulation account scope changed")
 
-    def route(self, line):
-        ctx, account, markets, products, record = self.verified_account(line["account"])
+    def route(self, line, *, use_approval_snapshot=False):
+        if use_approval_snapshot:
+            verified = self.snapshot_accounts.pop(line["account"], None)
+            if verified is None:
+                raise BrokerUnavailable("simulation approval account is unverified")
+        else:
+            verified = self.verified_account(line["account"])
+        ctx, account, markets, products, record = verified
         if (
             line["market"] not in markets
             or line["product"] not in products
@@ -487,8 +512,11 @@ class FutuPaperBroker:
 
     def snapshot(self):
         result = {}
+        self.snapshot_accounts.clear()
+        verified_accounts = {}
         for name in self.settings:
-            ctx, account, markets, products, _ = self.verified_account(name)
+            verified = self.verified_account(name)
+            ctx, account, markets, products, _ = verified
             parameters = self.parameters(account)
             currency = account["currency"]
             sdk_currency = (
@@ -530,6 +558,8 @@ class FutuPaperBroker:
                     if row.get("order_status") not in TERMINAL
                 ],
             }
+            verified_accounts[name] = verified
+        self.snapshot_accounts = verified_accounts
         return result
 
     @classmethod
@@ -538,6 +568,9 @@ class FutuPaperBroker:
             raise BrokerUnavailable("position account mismatch")
         notional = decimal(row.get("market_val"))
         amount = decimal(row.get("qty"))
+        if amount is not None and account["category"] == "securities":
+            if row.get("position_side") == "SHORT":
+                amount = -abs(amount)
         if account["category"] == "futures" and amount:
             # A futures account's market_val may describe margin rather than
             # economic notional. Use independently configured contract metadata.
@@ -671,7 +704,8 @@ class FutuPaperBroker:
         return available, None
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
-        ctx, account, _ = self.route(line)
+        proportional = "approved_fraction" in line
+        ctx, account, _ = self.route(line, use_approval_snapshot=proportional)
         buying = line["direction"] == "long" and line.get("action") != "exit-long"
         order = self.parameters(account) | {
             "price": 0.0, "qty": float(quantity), "code": line["code"],
@@ -718,15 +752,19 @@ class FutuPaperBroker:
                 )
             except MissedOpening:
                 raise FutuFallbackExpired from None
+        if status != 0 and proportional:
+            return {"state": "unknown", "reason": futu_reason(result)}
         rows = self.records(status, result)
         if len(rows) != 1:
             return None
         (row,) = rows
         if row.get("trd_env", SIMULATE) != SIMULATE or (
-            line.get("action") == "exit-long" and "acc_id" in row
+            (line.get("action") == "exit-long" or proportional) and "acc_id" in row
             and integer(row["acc_id"]) != account["id"]
         ):
             return None
+        if proportional and set(row) == {"order_id"}:
+            return {"state": "unknown", "id": order_id(row["order_id"])}
         return self.normalize(row, line, token, quantity=quantity)
 
     def find_order(self, line, token, known_id, quantity):
@@ -764,8 +802,10 @@ class FutuPaperBroker:
         )
         matches = []
         for row in current + history:
-            if line.get("action") == "exit-long" and "acc_id" in row and (
-                integer(row["acc_id"]) != account["id"]
+            strict = line.get("action") == "exit-long" or "approved_fraction" in line
+            if strict and (
+                ("acc_id" in row and integer(row["acc_id"]) != account["id"])
+                or row.get("trd_env", SIMULATE) != SIMULATE
             ):
                 continue
             result = self.normalize(
@@ -799,6 +839,15 @@ class FutuPaperBroker:
         status = row.get("order_status")
         state = "active" if status in ACTIVE else TERMINAL.get(status)
         filled = integer(row.get("dealt_qty"))
+        proportional = "approved_fraction" in line
+        if proportional and status in {"FAILED", "SUBMIT_FAILED"}:
+            if filled != 0:
+                return None
+            state = "rejected"
+            return {
+                "id": found, "state": state, "filled": 0,
+                "reason": futu_reason(row.get("last_err_msg")),
+            }
         if state is None or filled is None:
             return None
         price = decimal(row.get("dealt_avg_price"))

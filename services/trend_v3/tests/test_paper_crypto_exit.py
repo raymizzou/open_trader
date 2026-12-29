@@ -25,11 +25,15 @@ from test_paper_crypto_exec import (
 )
 from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
 from test_paper_entry import (
+    DAY,
     NATIVE_LAUNCH,
     NATIVE_SESSION,
+    OPEN,
     RELEASE,
     PlanningOpenD,
+    approve_fixture_security,
     exercise_paper_fixture,
+    fixture_card_service,
     private_input,
     run_daily_plan,
     show_plan,
@@ -166,6 +170,10 @@ def open_crypto(
     if sdk is not None:
         advance_to_us_open(monkeypatch, clock)
     assert tab_command("cycle", plan["id"]) == 0
+    if sdk is not None:
+        clock.at = OPEN + timedelta(seconds=1)
+        approve_fixture_security(fixture_card_service(home, lambda: clock.at), DAY,
+                                 "US.ABC", 100)
     if partial is not None:
         assert tab_command("reconcile", plan["id"]) == 0
     capsys.readouterr()

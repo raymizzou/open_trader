@@ -190,7 +190,9 @@ def demo_execution_http(*, eth=False):
     return http
 
 
-def configure_tab(home, fixture, http, monkeypatch, capsys, *, sdk=None, now=NOW):
+def configure_tab(
+    home, fixture, http, monkeypatch, capsys, *, sdk=None, now=NOW, legacy_stock=False,
+):
     root, live, *_ = fixture
     private_input(
         home / ".config/trend-v3/paper-entry",
@@ -198,7 +200,9 @@ def configure_tab(home, fixture, http, monkeypatch, capsys, *, sdk=None, now=NOW
         paper_settings() | {"binance": demo_settings(home)},
     )
     offline_demo_transport(monkeypatch, http)
-    assert run_daily_plan(home, sdk or PlanningOpenD(), now, live, monkeypatch) == 0
+    assert run_daily_plan(
+        home, sdk or PlanningOpenD(), now, live, monkeypatch, legacy_stock=legacy_stock,
+    ) == 0
     plan = json.loads(capsys.readouterr().out)
     show_plan(home, plan, now + timedelta(seconds=1))
     clock = SimpleNamespace(at=now + timedelta(seconds=2))
@@ -960,6 +964,7 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
             capsys,
             sdk=sdk,
             now=started,
+            legacy_stock=True,
         )
         assert {line["code"] for line in plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
         submit = http.responses["POST", "/fapi/v1/order"]
@@ -1107,6 +1112,7 @@ def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
         capsys,
         sdk=sdk,
         now=start,
+        legacy_stock=True,
     )
     request = http.request
     placement_thread = get_ident()
@@ -1238,6 +1244,7 @@ def test_cycle_dispatches_stock_that_becomes_due_while_reading_late_reply(
         capsys,
         sdk=sdk,
         now=started,
+        legacy_stock=True,
     )
     service = open_scheduled_entry(
         tmp_path,
@@ -1305,6 +1312,7 @@ def test_standalone_approve_yields_to_stock_open_and_keeps_crypto_authorization(
         capsys,
         sdk=sdk,
         now=started,
+        legacy_stock=True,
     )
     item_numbers = {
         line["code"]: number for number, line in enumerate(plan["lines"], start=1)
@@ -1363,6 +1371,7 @@ def scheduled_mixed_tab(
         capsys,
         sdk=sdk,
         now=started,
+        legacy_stock=True,
     )
     numbers = {
         line["code"]: number for number, line in enumerate(plan["lines"], start=1)
@@ -1566,7 +1575,8 @@ def test_cycle_records_late_withdrawal_during_stock_execution(
 
     sdk = FilledOpenD(withdraw_during_stock_order)
     plan, _, clock = configure_tab(
-        tmp_path, fixture, http, monkeypatch, capsys, sdk=sdk, now=started
+        tmp_path, fixture, http, monkeypatch, capsys, sdk=sdk, now=started,
+        legacy_stock=True,
     )
     plan_id = plan["id"]
     btc = next(line["item"] for line in plan["lines"] if line["code"] == "CC.BTCUSDT")
@@ -1715,6 +1725,11 @@ def test_crypto_holdings_projection_report_html_rounding_and_restart_readback(
     advance_to_us_open(monkeypatch, clock)
     tab_record(tmp_path, "user", "确认全部", clock.at)
     assert tab_command("cycle", plan["id"]) == 0
+    from test_paper_entry import OPEN, approve_fixture_security, fixture_card_service
+
+    clock.at = OPEN + timedelta(seconds=1)
+    approve_fixture_security(fixture_card_service(tmp_path, lambda: clock.at), DAY,
+                             "US.ABC", 100)
     positions = position_bodies(database)
     rounded = btc_entry == "90000.15454545"
     btc = positions["CC.BTCUSDT"]

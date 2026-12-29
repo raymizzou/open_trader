@@ -22,6 +22,7 @@ from .paper_entry import fingerprint
 from .paper_evidence import BRIDGE_REPORT_SCHEMA, quantity_decimal, text
 from .paper_exit import _opening_fill_chain
 from .paper_futu import FutuPaperBroker
+from .paper_hk_inverse import order_product
 
 RECEIPT_SCHEMA = "trend-v3-kelly-receipts-v1"
 DOCUMENT_SCHEMA = "trend-v3-kelly-document-v1"
@@ -306,6 +307,11 @@ def _receipt_opening_chain(attempt, attempts, plans):
 def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_root):
     root = orders[anchor]
     attempt, line, _ = _bind_order(root, snapshot)
+    if "approved_fraction" in line and (
+        line["direction"] == "short"
+        or (line["product"] == "etf" and order_product(line) is None)
+    ):
+        raise ValueError("proportional opening requires manual settlement")
     earlier = {
         row["number"]: row
         for row in snapshot.attempts

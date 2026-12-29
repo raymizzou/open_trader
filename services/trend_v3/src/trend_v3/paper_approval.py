@@ -11,17 +11,18 @@ import os
 import re
 import stat
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from sqlite3 import Row
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from . import paper_cli
 from .class_versions import same_class_version, same_scan_version
@@ -70,7 +71,9 @@ from .paper_exit import (
     retained_exits,
 )
 from .paper_facts import (
+    FactsMissing,
     produce,
+    quotes,
     retained_bridge,
     retained_opening_strengths_verified,
 )
@@ -79,7 +82,13 @@ from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_hk_inverse import window_end as hk_inverse_window_end
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
-from .paper_store import day_owner_lock, readonly_store, transaction
+from .paper_store import (
+    approval_round,
+    day_owner_lock,
+    execution_line,
+    readonly_store,
+    transaction,
+)
 from .paper_visual_revision import (
     confirmed_children,
     required_children,
@@ -105,6 +114,7 @@ DECISION_FIELDS = {
     "expires_at",
 }
 CLASS_WAITING = "当前大类下钻尚未完成，暂不生成委托"
+APPROVAL_READ_SECONDS = 15
 
 
 class ApprovalAuthError(ValueError):
@@ -363,14 +373,14 @@ class ActionSigner:
         action,
         issued_at,
         expires_at,
+        round_number=None,
     ):
         if action not in {"approve", "deny", "withdraw"}:
             raise ValueError("invalid interactive action")
-        return self._sign(
-            self._decision(report_date, revision, plan_id, item_id, action),
-            issued_at,
-            expires_at,
-        )
+        payload = self._decision(report_date, revision, plan_id, item_id, action)
+        if round_number is not None:
+            payload["round"] = round_number
+        return self._sign(payload, issued_at, expires_at)
 
     def verify_decision(
         self, token, *, report_date, revision, plan_id, item_id, action, now
@@ -541,10 +551,13 @@ class ApprovalService:
 
     @contextmanager
     def _locked(self, report_date):
-        with (
-            self.locks[report_date],
-            day_owner_lock(self.config.data_root, report_date),
-        ):
+        deadline = monotonic() + 30
+        with ExitStack() as held:
+            lock = self.locks[report_date]
+            if not lock.acquire(timeout=30):
+                raise TimeoutError("interactive decision lock is busy")
+            held.callback(lock.release)
+            held.enter_context(day_owner_lock(self.config.data_root, report_date))
             path = self.database.with_name(f"interactive-decide-{report_date}.lock")
             flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
@@ -563,7 +576,6 @@ class ApprovalService:
                     raise PermissionError(
                         "interactive decision lock must be owned and private"
                     )
-                deadline = monotonic() + 30
                 while True:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -937,7 +949,7 @@ class ApprovalService:
             expires_at=expires_at,
             now=now,
         )
-        return self._decide_current(
+        result = self._decide_current(
             report_date,
             revision,
             plan_id,
@@ -947,7 +959,11 @@ class ApprovalService:
             expiry=instant(signed["expires_at"]),
             now=now,
             execution_now=execution_now,
+            round_number=signed.get("round"),
         )
+        if "round" in signed and not result["idempotent"]:
+            self._try_refresh_report(report_date, now)
+        return result
 
     def validate_decision(
         self,
@@ -1230,6 +1246,11 @@ class ApprovalService:
                 if line["product"] == "future"
                 else "股"
             )
+        if "approved_fraction" in line:
+            result["approved_fraction"] = line["approved_fraction"]
+            result["manual_close"] = inverse is None and (
+                not long or line["product"] == "etf"
+            )
         return result
 
     def _line_item(self, entry, store, plan, line, approvals, now):
@@ -1252,6 +1273,9 @@ class ApprovalService:
                 "reason": "ray_denied",
             }
         attempt = entry.attempt(store, line)
+        proportion = "approved_fraction" in line
+        if proportion:
+            result["approval_round"] = approval_round(store, plan["id"], item_id)
         approved_at = instant(approved["at"]) if approved is not None else None
         if approved_at is not None:
             result["approved_at"] = approved["at"]
@@ -1263,7 +1287,16 @@ class ApprovalService:
                 "SELECT submitted_at FROM attempt_dispatches WHERE token = ?",
                 (attempt["token"],),
             ).fetchone()
-            return result | self._receipt(attempt, line) | {
+            execution = execution_line(store, plan, line, attempt)
+            if execution is None:
+                return result | {
+                    "state": "unknown", "state_text": "结果待核",
+                    "reason": "approval_evidence_unavailable",
+                    "reason_text": PAPER_REASONS["approval_evidence_unavailable"],
+                }
+            _, terms = execution
+            return result | self._receipt(attempt, terms) | {
+                "quantity": terms.get("quantity"),
                 "submitted_at": stamp[0] if stamp else None,
             }
         scheduled_opening = (
@@ -1311,28 +1344,38 @@ class ApprovalService:
                 "state": "night_planning_only",
                 "state_text": f"T−1 晚间预检 · 待 {plan['date']} 00:00 解锁审批",
             }
+        if proportion and decision is not None:
+            reason = decision["reason"]
+            result.update(
+                reason=reason,
+                reason_text=PAPER_REASONS.get(reason, "当前交易条件无法核实"),
+            )
         if now < opens or (
             late_trade_date(line, now) and now < instant(line["closes_at"])
         ):
-            return result | self._actionable(plan, line, now)
-        return result | {
-            "state": "blocked",
-            "state_text": "暂不可下单",
-            "reason": "missed_open",
-            "reason_text": PAPER_REASONS["missed_open"],
-        }
+            actionable = self._actionable(plan, line, now, result.get("approval_round"))
+            if "reason" in result:
+                actionable["state_text"] = "没发出 · 可再次同意"
+            return result | actionable
+        if "reason" not in result:
+            result.update(
+                reason="missed_open", reason_text=PAPER_REASONS["missed_open"],
+            )
+        return result | {"state": "blocked", "state_text": "暂不可下单"}
 
-    def _actionable(self, plan, line, now):
+    def _actionable(self, plan, line, now, round_number=None):
         opens = instant(line["opens_at"])
         phase_end = opens if now < opens else instant(line["closes_at"])
         expiry = min(now + timedelta(seconds=self.config.action_ttl_seconds), phase_end)
         return {
             "state": "actionable",
             "state_text": "待确认模拟盘计划",
-            **self._action_tokens(plan, line, now, expiry, ("approve", "deny")),
+            **self._action_tokens(
+                plan, line, now, expiry, ("approve", "deny"), round_number,
+            ),
         }
 
-    def _action_tokens(self, plan, line, now, expiry, actions):
+    def _action_tokens(self, plan, line, now, expiry, actions, round_number=None):
         return {
             "issued_at": now.isoformat(),
             "expires_at": expiry.isoformat(),
@@ -1345,6 +1388,7 @@ class ApprovalService:
                     action=action,
                     issued_at=now,
                     expires_at=expiry,
+                    round_number=round_number,
                 )
                 for action in actions
             },
@@ -1353,6 +1397,7 @@ class ApprovalService:
     @staticmethod
     def _receipt(attempt, line):
         state = attempt["state"]
+        proportional = "approved_fraction" in line
         label = {
             "filled": "全部成交",
             "active": "已提交",
@@ -1363,7 +1408,14 @@ class ApprovalService:
         }.get(state, "回执待核")
         filled = decimal(attempt["filled"])
         notional = decimal(attempt["filled_notional"])
+        reason = attempt["reason"]
         multiplier = decimal(line.get("multiplier"))
+        if proportional and state in {"unknown", "rejected"}:
+            label = "结果待核" if state == "unknown" else "富途拒单"
+            if reason in {
+                "awaiting_broker_receipt", "broker_receipt_unverified", "rejected",
+            }:
+                reason = "futu_reason_unavailable"
         if state == "active" and filled:
             label = "部分成交"
         return {
@@ -1375,9 +1427,9 @@ class ApprovalService:
             "avg_fill_price": format_quantity(notional / filled / multiplier)
             if notional is not None and filled and multiplier
             else None,
-            "reason": attempt["reason"],
-            "reason_text": PAPER_REASONS.get(attempt["reason"], "委托状态待核")
-            if attempt["reason"]
+            "reason": reason,
+            "reason_text": PAPER_REASONS.get(reason, "委托状态待核")
+            if reason
             else None,
         }
 
@@ -1393,6 +1445,7 @@ class ApprovalService:
         expiry,
         now,
         execution_now=None,
+        round_number=None,
     ):
         decision_at = now
         with self._locked(report_date):
@@ -1425,6 +1478,10 @@ class ApprovalService:
                 approval = projected.approvals(store, plan_id).get(item_id)
                 attempt = projected.attempt(store, line)
                 decision = projected.decision(store, plan_id, line)
+                stale_round = (
+                    "approved_fraction" in line
+                    and round_number != approval_round(store, plan_id, item_id)
+                )
             opens = instant(line["opens_at"])
             if action == "withdraw" and not projected.preopen_withdrawable(
                 approval, opens, now, attempt, decision,
@@ -1447,6 +1504,10 @@ class ApprovalService:
                     idempotent=True,
                 )
                 return result
+            if stale_round:
+                return self._decision_result(
+                    artifacts, plan, item_id, now, status="ok", idempotent=True,
+                )
             if (
                 action == "approve" and line.get("action") not in EXIT_ACTIONS
                 and not self.check_opening_lines(plan, (line,), report_date)
@@ -1470,6 +1531,19 @@ class ApprovalService:
                 raise ApprovalWindowError("本项目报单时段已结束")
             if action == "approve" and now >= approval_deadline(line, decision_at):
                 raise ApprovalWindowError("同意已过期，或者本项目报单时段已结束")
+            if "approved_fraction" in line:
+                if created > delivered or action == "withdraw":
+                    raise ApprovalStaleError("计划时间或批准轮次已失效")
+                self._decide_proportional(
+                    scope, plan, line, action, round_number, decision_at,
+                    delivered, now, expiry, clock,
+                )
+                self._invalidate_plan_display(report_date)
+                if action == "approve":
+                    self.maintenance_wake.set()
+                return self._decision_result(
+                    artifacts, plan, item_id, max(now, clock()),
+                )
             reply = {
                 "event_id": "interactive-" + uuid4().hex,
                 "plan": plan_id,
@@ -1547,6 +1621,136 @@ class ApprovalService:
             "item": item,
             "report": {key: value for key, value in report.items() if key != "items"},
         }
+
+    @contextmanager
+    def _read_proportional(self, scope, plan, line, now, read_by):
+        """Confine SDK reads and cleanup to a worker that cannot write orders."""
+        ready, release = Event(), Event()
+        result = []
+
+        def read():
+            try:
+                with self._live(scope, plan["date"]) as entry:
+                    broker = entry.broker
+                    market = line["code"].split(".", 1)[0]
+                    alias = broker.planning_account(
+                        market, line["product"], line["currency"], line["code"], "1",
+                    )
+                    account_scope = broker.account_scope().get(alias)
+                    if not account_scope:
+                        raise FactsMissing("simulate_account_unavailable")
+                    snapshot = getattr(broker, "snapshot_for", None)
+                    accounts = snapshot({alias}) if snapshot else broker.snapshot()
+                    identity = account_scope["identity"]
+                    if accounts.get(alias, {}).get("identity") != identity:
+                        raise FactsMissing("account_or_size_unverified")
+                    price, lot, _ = quotes(
+                        broker, line["code"], market, line["product"],
+                        line["direction"], day(line["signal_date"]),
+                        ZoneInfo(line["timezone"]), now,
+                        live=True, verify_shortability=False,
+                    )
+                    sized = line | {
+                        "account": alias, "account_identity": identity,
+                        "reference_price": str(price), "lot": lot, "multiplier": "1",
+                    }
+                    result.append((entry, (sized, {alias: account_scope}, accounts)))
+                    ready.set()
+                    release.wait()
+            except FactsMissing as error:
+                if not ready.is_set():
+                    result.append(str(error))
+            except Exception:
+                if not ready.is_set():
+                    result.append("paper_account_unavailable")
+            finally:
+                ready.set()
+
+        Thread(target=read, name="trend-v3-stock-approval-read", daemon=True).start()
+        try:
+            if not ready.wait(max(0, read_by - monotonic())) or monotonic() >= read_by:
+                yield "approval_read_timeout"
+            else:
+                yield result[0] if result else "paper_account_unavailable"
+        finally:
+            release.set()
+
+    def _decide_proportional(
+        self, scope, plan, line, action, round_number, decision_at, delivered, now,
+        expiry, clock,
+    ):
+        plan_id = plan["id"]
+        reply = {
+            "event_id": "interactive-" + uuid4().hex, "plan": plan_id,
+            "source": "user_reply", "author": scope["author"],
+            "owner": scope["owner"], "session": scope["id"],
+            "report_version": plan["report_version"], "at": decision_at.isoformat(),
+            "delivered_at": delivered.isoformat(), "expires_at": expiry.isoformat(),
+            "decision": action, "approval_item": line["item"], "round": round_number,
+            "items": [{
+                "item": line["item"], "approved_fraction": line["approved_fraction"],
+                "open": line["opens_at"],
+            }],
+            "interactive_immediate": action == "approve",
+        }
+        if action == "deny":
+            with transaction(self.database) as store:
+                PaperEntry.store_proportional_reply(store, plan, line, reply, amount=0)
+            return
+        deadline = approval_deadline(line, decision_at)
+        read_by = monotonic() + APPROVAL_READ_SECONDS
+        reason = "approval_ledger_changed"
+        with readonly_store(self.database, snapshot=False) as observed:
+            for _ in range(3):
+                if monotonic() >= read_by:
+                    reason = "approval_read_timeout"
+                    break
+                (version,) = observed.execute("PRAGMA data_version").fetchone()
+                with self._read_proportional(
+                    scope, plan, line, max(now, clock()), read_by,
+                ) as read:
+                    if isinstance(read, str):
+                        reason = read
+                        break
+                    entry, execution = read
+                    with transaction(self.database) as store:
+                        (latest_version,) = observed.execute(
+                            "PRAGMA data_version"
+                        ).fetchone()
+                        if latest_version != version:
+                            continue
+                        at = max(now, clock())
+                        if monotonic() >= read_by or at >= deadline:
+                            reason = (
+                                "late_dispatch_deadline" if at >= deadline
+                                else "approval_read_timeout"
+                            )
+                            break
+                        current, _ = entry.current(store, plan_id)
+                        if current is None or round_number != approval_round(
+                            store, plan_id, line["item"],
+                        ):
+                            raise ApprovalStaleError("日报或批准轮次已更新")
+                        reserved = entry.approve_proportional(
+                            store, current, line, reply, execution, now=at,
+                        )
+                    if isinstance(reserved, str):
+                        reason = reserved
+                        break
+                    token, sized, amount = reserved
+                    mode = "opening" if at < instant(line["opens_at"]) else "late"
+                    outcome = entry.send(
+                        plan_id, sized, token, amount, deadline, now=at, mode=mode,
+                        late_reply=reply,
+                    )
+                    if outcome["state"] in {"active", "filled"}:
+                        entry.reconcile(
+                            plan_id, now=at, items={line["item"]}, pending_only=True,
+                        )
+                    return
+        with transaction(self.database) as store:
+            PaperEntry.store_proportional_reply(store, plan, line, reply)
+            self._entry(scope, plan["date"]).finalize(store, plan_id, line, reason)
 
     def _try_refresh_report(self, report_date, now):
         try:
@@ -1664,18 +1868,23 @@ class ApprovalService:
             if store is None:
                 return []
             store.row_factory = Row
-            rows = store.execute(
+            rows = []
+            attempts = store.execute(
                 """SELECT a.*, p.body, d.submitted_at FROM attempts a
                    JOIN plans p ON p.id = a.plan
                    LEFT JOIN attempt_dispatches d ON d.token = a.token
                    WHERE p.report_day = ? AND a.plan = COALESCE(?, a.plan)
                      AND a.item = COALESCE(?, a.item) ORDER BY a.rowid""",
                 (report_day, plan_id, item_id),
-            ).fetchall()
+            )
+            for row in attempts:
+                plan = json.loads(row["body"])
+                [line] = [item for item in plan["lines"] if item["item"] == row["item"]]
+                execution = execution_line(store, plan, line, row)
+                if execution is not None:
+                    rows.append((row, plan, execution[1]))
         receipts, names = [], {}
-        for row in rows:
-            plan = json.loads(row["body"])
-            line = {line["item"]: line for line in plan["lines"]}[row["item"]]
+        for row, plan, line in rows:
             code, paths = line["code"], line.get("observation_paths", ())
             if paths and row["plan"] not in names:
                 names[row["plan"]] = {}
@@ -1693,7 +1902,9 @@ class ApprovalService:
             receipts.append(self._order_fields(plan, line, hk_inverse_order(line))
                             | self._receipt(row, line) | {
                 "name": name, "is_exit": line.get("action") in EXIT_ACTIONS,
-                "quantity": row["quantity"], "submitted_at": row["submitted_at"],
+                "quantity": str(line["quantity"]) if "approved_fraction" in line
+                else row["quantity"],
+                "submitted_at": row["submitted_at"],
             })
         return receipts
 

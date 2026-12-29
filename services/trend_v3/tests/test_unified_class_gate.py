@@ -77,8 +77,9 @@ def december_28_replay(tmp_path_factory):
     saved.write_text(json.dumps(raw, ensure_ascii=False))
     output = work / "points.jsonl"
     case = {"id": "E1", "trade": {
-        "at": f"{REPLAY_DAY}T12:04+08:00", "codes": STOCKS,
+        "at": f"{REPLAY_DAY}T12:04+08:00", "codes": [*STOCKS, "0300.HK"],
         "deny": ["600000.SH"], "quantity": 2000,
+        "fraction": "0.02", "observe_only": ["0300.HK"],
         "pending_exit_codes": ["CC.SOLUSDT"],
     }}
     script = SERVICE / "host/replay.py"
@@ -163,7 +164,9 @@ def test_e3_btc_orders_while_futu_is_down_and_stock_joins_after_recovery(
     assert notifier.notify_if_needed(first, now=now.at) == "om_1"
     btc = items(first)["CC.BTCUSDT"]
     assert btc["state"] == "actionable"
-    assert "US.ABC" not in items(first) or items(first)["US.ABC"]["state"] == "blocked"
+    stock = items(first)["US.ABC"]
+    assert stock["state"] == "actionable" and stock["approve_token"]
+    assert outages == []
     fill_orders(http, {"BTCUSDT": (62101, btc["quantity"], "198")})
     decision = service.decide(**request_for(btc, first))
     assert decision["item"]["state"] == "filled"
@@ -172,7 +175,7 @@ def test_e3_btc_orders_while_futu_is_down_and_stock_joins_after_recovery(
     now.at += timedelta(seconds=10)
     waiting = service.inspect_report(DAY)
     assert waiting["plan_id"] == first["plan_id"]
-    assert notifier.notify_if_needed(waiting, now=now.at) is None
+    notifier.notify_if_needed(waiting, now=now.at)
     assert len(feishu.messages) == 1
     assert len(outages) == requests
     now.at += timedelta(seconds=50)
@@ -185,17 +188,28 @@ def test_e3_btc_orders_while_futu_is_down_and_stock_joins_after_recovery(
         assert len(outages) == requests
         return
     unchanged = service.inspect_report(DAY)
-    assert len(outages) > requests
+    assert len(outages) == requests == 0
     assert unchanged["plan_id"] == first["plan_id"]
-    assert notifier.notify_if_needed(unchanged, now=now.at) is None
+    notifier.notify_if_needed(unchanged, now=now.at)
     assert len(feishu.messages) == 1
+    request = request_for(items(unchanged)["US.ABC"], unchanged)
+    failed = service.decide(**request)["item"]
+    assert failed["state"] == "actionable" and failed["reason"] == (
+        "reference_price_unverified"
+    )
+    assert failed["approve_token"] != request["signature"]
+    assert len(outages) == 1 and sdk.writes == []
     monkeypatch.setattr(sdk, "get_market_snapshot", snapshot)
     now.at += timedelta(minutes=1)
     recovered = service.inspect_report(DAY)
     assert items(recovered)["US.ABC"]["state"] == "actionable"
     assert items(recovered)["CC.BTCUSDT"]["order_id"] == "62101"
-    assert notifier.notify_if_needed(recovered, now=now.at)
-    assert len(feishu.messages) == 2
+    notifier.notify_if_needed(recovered, now=now.at)
+    assert len(feishu.messages) == 1 and feishu.patches
+    decision = service.decide(**request_for(items(recovered)["US.ABC"], recovered))
+    assert decision["item"]["state"] in {"active", "filled"}
+    assert [row["code"] for row in sdk.writes] == ["US.ABC"]
+    assert [p for p, _ in binance_writes(http)].count("/fapi/v1/order") == 1
 
 
 def test_e4_first_binance_order_does_not_read_live_mark_price(tmp_path):
@@ -281,10 +295,12 @@ def test_e3_hk_source_accepts_one_prefix_and_missing_hkd(tmp_path, monkeypatch, 
     report_view = service.inspect_report(DAY)
     [item] = report_view["items"]
     assert (item["code"], item["state"]) == ("HK.00005", "actionable")
-    assert service.decide(**request_for(item, report_view))["item"]["state"] == "filled"
+    assert item.get("quantity") is None and item["approved_fraction"] == "0.02"
+    filled = service.decide(**request_for(item, report_view))["item"]
+    assert (filled["state"], filled["quantity"]) == ("filled", 100)
     [order] = sdk.writes
     assert (order["code"], order["qty"], order["order_type"]) == (
-        "HK.00005", item["quantity"], "MARKET",
+        "HK.00005", 100, "MARKET",
     )
     [line] = service._current(DAY)[0]["lines"]
     directory = service.evidence / DAY / "v03"
@@ -320,7 +336,7 @@ def test_e4_only_explicit_market_rejection_uses_other_side_quote(
     broker = FutuPaperBroker(
         {"port": 11111}, sdk=SimpleNamespace(), clock=lambda: clock.at,
     )
-    broker.route = lambda line: (SimpleNamespace(place_order=place), {}, None)
+    broker.route = lambda line, **_: (SimpleNamespace(place_order=place), {}, None)
     broker.parameters = lambda account: {}
     def quote(path, **params):
         quotes.append((path, params))
@@ -378,16 +394,14 @@ def test_e4_preopen_buy_survives_new_service_and_broken_funds(
     monkeypatch.setattr(sdk, "accinfo_query", lambda **_: (-1, "unavailable"))
     monkeypatch.setattr(sdk, "acctradinginfo_query", lambda **_: (-1, "unavailable"))
     monkeypatch.setattr(sdk, "get_market_snapshot", lambda **_: (-1, "unavailable"))
-    approved = service.decide(**request)
-    [order] = sdk.writes
-    assert [order[field] for field in ("code", "trd_side", "order_type")] == [
-        "US.ABC", "BUY", "MARKET",
-    ]
-    assert approved["item"]["state"] == "filled"
+    item = service.decide(**request)["item"]
+    assert item["state"] == "actionable" and item["reason_text"]
+    assert item["approve_token"] != request["signature"]
+    assert not sdk.writes
     assert service.decide(**request)["idempotent"] is True
     now.at = OPEN
     assert service.dispatch_due_openings(DAY) == []
-    assert len(sdk.writes) == 1
+    assert not sdk.writes
 
 
 def test_e4_expiry_after_futu_market_refusal_retains_the_sent_order(
@@ -406,7 +420,8 @@ def test_e4_expiry_after_futu_market_refusal_retains_the_sent_order(
     item = service.decide(**request)["item"]
     [order] = sdk.writes
     assert order["order_type"] == "MARKET"
-    assert item["state"] == "failed" and item["submitted_at"]
+    assert item["state"] == "unknown" and item["submitted_at"]
+    assert "approve_token" not in item
     with pytest.raises(ApprovalAuthError):
         service.decide(**request)
     assert service.dispatch_due_openings(DAY) == [] and len(sdk.writes) == 1
@@ -491,7 +506,8 @@ def test_e4_order_notification_reports_known_unsent_once(
     notifier.notify_orders(service.inspect_report(DAY), now=now.at)
     monkeypatch.setattr(sdk, "get_acc_list", lambda **_: (-1, "unavailable"))
     approved = service.decide(**request)
-    assert approved["item"]["state"] in {"blocked", "failed", "skipped"}
+    assert approved["item"]["state"] == "actionable"
+    assert approved["item"]["approve_token"] != request["signature"]
     assert not sdk.writes
     inspection = service.inspect_report(DAY)
     stock = items(inspection)["US.ABC"]
@@ -500,10 +516,26 @@ def test_e4_order_notification_reports_known_unsent_once(
     [message] = feishu.messages
     assert "没有下单成功" in message["content"]
     assert all(field in message["content"] for field in (
-        stock["name"], "US.ABC", "做多", f"数量 {stock['quantity']}",
+        stock["name"], "US.ABC", "做多",
         stock["reason_text"],
     ))
+    assert "数量" not in message["content"]
     assert "已发送委托" not in message["content"]
+
+    now.at = datetime.fromisoformat(stock["closes_at"])
+    closed_inspection = service.inspect_report(DAY)
+    closed_stock = items(closed_inspection)["US.ABC"]
+    assert closed_stock["state"] == "blocked" and "approve_token" not in closed_stock
+    assert closed_stock["reason"] == stock["reason"]
+    late_feishu = FeishuHTTP()
+    late_notifier = make_notifier(tmp_path, late_feishu)
+    for _ in range(2):
+        late_notifier.notify_orders(closed_inspection, now=now.at)
+    [late_message] = late_feishu.messages
+    assert late_message["uuid"] == message["uuid"]
+    assert "没有下单成功" in late_message["content"]
+    assert stock["reason_text"] in late_message["content"]
+    assert sdk.writes == []
 
 
 def test_e4_order_notification_reports_sent_then_filled_once(tmp_path, preopen_buy):
@@ -565,6 +597,7 @@ def test_order_notices_survive_report_revision(
     sdk.place_order = OpenD.place_order.__get__(sdk)
     original = service.inspect_report(DAY)
     stock = items(original)["US.ABC"]
+    assert stock.get("quantity") is None
     feishu = CardHTTP()
     notifier = make_notifier(
         tmp_path, feishu, request_json=feishu.request,
@@ -617,7 +650,7 @@ def test_order_notices_survive_report_revision(
     assert stock["name"] != stock["code"]
     for notice in notices:
         assert all(value in notice for value in (
-            stock["name"], "US.ABC", "做多", f"数量 {stock['quantity']}",
+            stock["name"], "US.ABC", "做多", f"数量 {int(order['qty'])}",
         ))
     assert "成交均价 20" in filled
     assert sdk.writes == [order]
@@ -659,8 +692,9 @@ def test_e4_click_expires_in_feishu_worker_and_sends_failure_notice(
         [note] = feishu.messages[initial:]
         assert all(field in note["content"] for field in (
             "没有下单成功", stock["name"], "US.ABC", "做多",
-            f"数量 {stock['quantity']}", "过期",
+            "过期",
         ))
+        assert "数量" not in note["content"]
     else:
         assert len(sdk.writes) == 1
         assert len(feishu.messages) == initial

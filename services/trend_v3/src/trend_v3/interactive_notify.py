@@ -635,6 +635,14 @@ class FeishuReportNotifier:
                 if item["state"] == "filled":
                     self._notify_order(key, "已成交", item)
         for item in inspection["items"]:
+            if (
+                item.get("approved_fraction") and item.get("approval_round")
+                and item["state"] in {"actionable", "blocked"}
+                and item.get("reason") and not item.get("attempt_token")
+            ):
+                key = (date, item["item_id"], item["plan_id"], item["approval_round"])
+                self._notify_order(key, "没有下单成功", item, item.get("reason_text"))
+                continue
             if (approved := item.get("approved_at")) and (
                 item["state"] in {"blocked", "failed"} and not item.get("attempt_token")
             ):
@@ -1232,7 +1240,9 @@ def _part_state_digest(inspection, keys, stage, index, count):
         ],
     }
     card = _card_for_part(stable, keys, "", stage, index, count)
-    return sha256(encode(card).encode()).hexdigest()
+    rounds = [item["approval_round"] for item in _items_for_part(inspection, keys)
+              if "approval_round" in item]
+    return sha256(encode([card, rounds] if rounds else card).encode()).hexdigest()
 
 
 def _part_rendered_state(inspection, keys, stage, index, count):
@@ -1476,6 +1486,10 @@ def _item_lines(item):
     ]
     if terms:
         yield " · ".join(terms)
+    if fraction := item.get("approved_fraction"):
+        yield f"账户净资产的 {'1' if fraction == '0.01' else '2'}%"
+    if item.get("manual_close"):
+        yield "程序暂不提醒平仓"
     if item.get("opens_at") and item.get("closes_at"):
         yield f"{value('opens_at')} ~ {value('closes_at')} {value('timezone')}"
     yield " · ".join(

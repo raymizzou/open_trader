@@ -663,13 +663,14 @@ def test_threshold_section_scan_reaches_opening_plan(tmp_path, capsys, complete)
         limit_wave_candidates(projection, facts, readiness), facts, now=now,
     )
     assert [line["code"] for line in plan["lines"]] == (
-        ["HK.00000"] if complete else []
+        ["SZ.009901", "SZ.009929", "HK.00000"] if complete else []
     ), plan["skipped"]
     awaiting = [
         row["code"] for row in plan["observations"]
         if row["state"] == "awaiting_approval"
     ]
-    assert awaiting == (["00000"] if complete else [])
+    assert awaiting == (["009901.SZ", "009929.SZ", "00000"] if complete else [])
+    assert sdk.calls == sdk.quote_calls == []
     assert not sdk.writes
 
 

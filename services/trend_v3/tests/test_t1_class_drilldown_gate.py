@@ -658,7 +658,7 @@ def test_ac4_real_hierarchy_no_unqualified_subpool_calls_and_channel_classificat
     ])
     equities = scan("美股", [
         hit("ABC", "US", "stock"),
-        hit("ONE", "US", "ETF", leveraged=False),
+        hit("ONE", "US", "ETF", name="合成美国宽基ETF", leveraged=False),
         hit("UNPROVEN-ETF", "US", "ETF"),
         hit("LEVERAGED", "US", "ETF", leveraged=True),
         hit("INVERSE", "US", "ETF", inverse_proxy=True),
@@ -1359,7 +1359,7 @@ def test_reobserved_etf_revokes_earlier_one_x_channel(visual, tmp_path, change):
     args = open_visual_class(visual, tmp_path, state, parent)
     hit = member(
         "ONE", market="US", data_date=basis, instrument_type="ETF",
-        signals=["温转热"], leveraged=False,
+        name="合成美国宽基ETF", signals=["温转热"], leveraged=False,
     )
     initial = member_read(
         visual, state, args, name, [hit], archive=True, class_version="v2",
@@ -1371,6 +1371,7 @@ def test_reobserved_etf_revokes_earlier_one_x_channel(visual, tmp_path, change):
     open_visual_class(visual, tmp_path, competing, parent, archive=False)
     later = hit.copy()
     del later["leveraged"]
+    del later["name"]
     minute = 33
     if change == "null":
         later["leveraged"] = None
@@ -1752,7 +1753,7 @@ def test_partial_scans_merge_aliases_across_member_buckets(visual, tmp_path):
     args = open_visual_class(visual, tmp_path, state, parent)
     etf = member(
         "ONE", market="US", instrument_type="ETF", data_date=basis,
-        leveraged=False, signals=["温转热"],
+        name="合成美国宽基ETF", leveraged=False, signals=["温转热"],
     )
     stock = member(
         "ABC", market="US", instrument_type="stock", data_date=basis,
@@ -2418,7 +2419,7 @@ def test_alias_conflict_revokes_prior_hit_and_keeps_pool_readable(
     etf = member(
         "ONE", market="US", instrument_type="ETF", data_date=basis,
         leveraged=False, signals=["温转热"],
-    ) | {"code": "ONE"}
+    ) | {"code": "ONE", "name": "SPDR S&P 500 ETF Trust"}
     stock = member(
         "ABC", market="US", instrument_type="stock", data_date=basis,
         signals=["温转热"],
