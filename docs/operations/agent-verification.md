@@ -361,11 +361,11 @@ control-file reviews use the exact diff against the backed-up source files as
 the Section 1 candidate.
 
 The following files are verbatim copies from Agent Harness commit
-`ca139bd1095738408da852c363f2fb4109282409`:
+`9292be397271d559deaa3d6eac562a5350ea1806`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
-| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `5ef1adfdf310c67559722db37927a916c2f96ecde02c53c3ecb928b2f511c471` |
+| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `1f6e3e33c0f264d870d24749ab1c514a4ec9fb1ef2d89b19acba03ad7c97933b` |
 | `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `59df0196ab415564828baca8863a682c02fd7341c90e8f05c2b64473182a6666` |
 | `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `3f7ad01d7fbe61d770479b4fe3793b9e64772397ea20a96ec13fed5bd995a5b6` |
 | `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `ab85efbbb1c04b4a4bfb9aec40f877b4617d14d284fb094d6f1afb7e2ddd5244` |
