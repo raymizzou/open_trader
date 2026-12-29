@@ -63,11 +63,11 @@ from trend_v3.collection_recovery import (  # noqa: E402
 from trend_v3.daily_class_store import (  # noqa: E402
     DailyJsonCorruptError,
     committed_operation_binding,
+    inspect_daily_json,
     inspect_unsealed_commit,
     load_interrupted_writer_pool,
     load_rebuild_pool,
     load_sealed_pool_baseline,
-    read_daily_json,
     record_held_observations,
     safe_identity,
     sync_classes,
@@ -7428,8 +7428,8 @@ def main():
         if (args.action == "members" and status == "complete"
                 and args.state.parent.name == "_evidence"):
             evidence = args.state.parent
-            document = read_daily_json(evidence.parent, evidence, args.day)
-            snapshot = document["classes"].get(payload["group"], {})
+            document = inspect_daily_json(evidence.parent, evidence, args.day)
+            snapshot = document.get("classes", {}).get(payload["group"], {})
             if snapshot.get("status") != "complete":
                 result = result | {
                     "status": "class_pending", "gaps": snapshot.get("gaps", []),
