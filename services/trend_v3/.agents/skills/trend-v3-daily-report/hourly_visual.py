@@ -63,6 +63,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
 from trend_v3.daily_class_store import (  # noqa: E402
     DailyJsonCorruptError,
     committed_operation_binding,
+    inspect_daily_json,
     inspect_unsealed_commit,
     load_interrupted_writer_pool,
     load_rebuild_pool,
@@ -451,6 +452,11 @@ def with_crypto_member_codes(payload):
     members = payload.get("members")
     if not isinstance(members, list):
         return payload
+    equity_codes = {
+        "CN": r"[0-9]{6}\.(?:SH|SZ)",
+        "HK": r"[0-9]{4,5}\.HK",
+        "US": r"[A-Z]{1,5}",
+    }
 
     def with_code(row):
         if isinstance(row, dict):
@@ -470,6 +476,13 @@ def with_crypto_member_codes(payload):
                 and board_text(instrument_id)
             ):
                 return row | {"code": instrument_id}
+            if row.get("code") in (None, "") and board_text(market):
+                exchange = BRIDGE_MARKETS.get(market, market)
+                pattern = equity_codes.get(exchange)
+                if (pattern and observation_product(kind, exchange) in {"stock", "etf"}
+                        and isinstance(instrument_id, str)
+                        and re.fullmatch(pattern, instrument_id)):
+                    return row | {"code": instrument_id}
             if (
                 market == "CN" and kind == "stock" and isinstance(instrument_id, str)
                 and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", instrument_id)
@@ -7412,6 +7425,15 @@ def main():
             )
         if args.action != "recover":
             persist_hourly_state(args, state, before)
+        if (args.action == "members" and status == "complete"
+                and args.state.parent.name == "_evidence"):
+            evidence = args.state.parent
+            document = inspect_daily_json(evidence.parent, evidence, args.day)
+            snapshot = document.get("classes", {}).get(payload["group"], {})
+            if snapshot.get("status") != "complete":
+                result = result | {
+                    "status": "class_pending", "gaps": snapshot.get("gaps", []),
+                }
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
