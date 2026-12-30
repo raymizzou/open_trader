@@ -12,7 +12,7 @@ from threading import Barrier, Event
 import pytest
 import test_paper_entry
 from test_paper_binance import demo_broker
-from test_paper_crypto_exec import demo_execution_http
+from test_paper_crypto_exec import demo_execution_http, position_bodies
 from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
 from test_paper_entry import (
     DAY,
@@ -390,9 +390,9 @@ def test_proportional_order_result_requires_matching_zero_fill_rejection(
     assert item["reason_text"] == reason_text
     with closing(connect(service.database)) as ledger:
         (receipt,) = ledger.execute("SELECT state, order_id FROM attempts").fetchall()
-    if result in {"TIMEOUT", "timeout-query", "blank-query"}:
+    if result == "blank-query":
         assert receipt == ("unknown", "paper-a")
-    if result == "timeout-wrong-identity":
+    if result == "TIMEOUT" or result.startswith("timeout-"):
         assert receipt == ("unknown", None)
     assert "fixture-private" not in str(item)
     assert b"fixture-private" not in service.database.read_bytes()
@@ -442,7 +442,8 @@ def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
     ]
 
 
-def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path):
+@pytest.mark.parametrize("status", [None, "TIMEOUT", "SUBMITTED"])
+def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path, status):
     class UnknownOpenD(PlanningOpenD):
         def accinfo_query(self, **params):
             status, rows = super().accinfo_query(**params)
@@ -450,17 +451,30 @@ def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path):
 
         def place_order(self, **order):
             self.writes.append(order)
-            return -1, "fixture lost response"
+            if not status:
+                return -1, "lost response"
+            return 0, [self.order_list_query()[1][0] | order]
+
+        def order_list_query(self, **params):
+            return 0, [self.writes[0] | {
+                "order_id": "paper-a", "order_status": status,
+                "dealt_qty": 0, "currency": "USD",
+            }] if status and self.writes else []
 
     sdk = UnknownOpenD()
     service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
-    first = service.decide(**request_for(items["ABC"], inspection))["item"]
-    assert first["state"] == "unknown" and "approve_token" not in first
-    assert sdk.order_list_query(acc_id=42, trd_env="SIMULATE")[1] == []
+    request = request_for(items["ABC"], inspection)
+    first = service.decide(**request)["item"]
+    assert first["state"] == ("active" if status == "SUBMITTED" else "unknown")
+    assert "approve_token" not in first and service.decide(**request)["idempotent"]
     second = service.decide(**request_for(items["XYZ"], inspection))["item"]
-    assert second["reason"] == "approved_size_exceeds_available_funds"
-    assert second["state"] == "actionable"
-    assert [row["code"] for row in sdk.writes] == ["US.ABC"]
+    if status == "SUBMITTED":
+        assert second["quantity"] == 100
+        assert [row["code"] for row in sdk.writes] == ["US.ABC", "US.XYZ"]
+    else:
+        assert second["reason"] == ("portfolio_exposure_unverified" if status
+                                    else "approved_size_exceeds_available_funds")
+        assert second["state"] == "actionable" and len(sdk.writes) == 1
 
 
 @pytest.mark.parametrize("reply_type", ["approve", "retry"])
@@ -1012,9 +1026,10 @@ def test_kelly_checks_proportional_event_and_quantity_in_mixed_plan(tmp_path):
     ("stock", "short"), ("etf", "long"), ("stock", "long"),
 ])
 def test_proportional_manual_exit_positions_stay_attributed_until_flat(
-    tmp_path, kind, direction,
+    tmp_path, monkeypatch, kind, direction,
 ):
     from datetime import timedelta
+    from threading import current_thread
 
     from trend_v3.interactive_web import Supervisor
     from trend_v3.paper_exit import stock_origins
@@ -1048,42 +1063,60 @@ def test_proportional_manual_exit_positions_stay_attributed_until_flat(
         "filled"
     )
     later = NOW + timedelta(seconds=1)
-    with closing(connect(service.database)) as db:
-        [(raw,)] = db.execute("SELECT body FROM positions").fetchall()
-        position = json.loads(raw)
+    position = position_bodies(service.database)["US.ABC"]
     assert position["average_entry"] == "20"
     assert Decimal(position["quantity"]) == (-100 if direction == "short" else 100)
     assert "<td>ABC</td><td>" in reader.read_text()
     assert not service.inspect_report(DAY).get("pending_exit_codes")
 
-    service.clock = lambda: later
+    service.clock = service.live_clock = lambda: later
 
-    def tick():
-        supervisor = Supervisor(service, startup_pin=RELEASE)
+    def tick(supervisor):
+        supervisor._start_position_refresh(later)
+        supervisor.position_worker.join(2)
         supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
         supervisor._maintain()
 
-    tick()
     assert bool(stock_origins(root, later)) == (kind == "stock" and direction == "long")
     watch = root / "held-watch.json"
-    assert json.loads(watch.read_text())["symbols"]
     funds = sdk.accinfo_query
     later += timedelta(seconds=1)
     sdk.accinfo_query = lambda **_: (-1, "fixture disconnected")
-    tick()
+    tick(Supervisor(service, startup_pin=RELEASE))
     assert json.loads(watch.read_text())["symbols"]
-    with closing(connect(service.database)) as db:
-        (raw,) = db.execute("SELECT body FROM positions").fetchone()
-    assert json.loads(raw)["quantity"] == position["quantity"]
+    after_failure = position_bodies(service.database)["US.ABC"]
+    assert after_failure["quantity"] == position["quantity"]
     sdk.accinfo_query = funds
+    supervisor = Supervisor(service, startup_pin=RELEASE)
+    entered, release = Event(), Event()
+    read_positions = sdk.position_list_query
+
+    def delayed(**params):
+        result = read_positions(**params)
+        if current_thread() is supervisor.position_worker:
+            entered.set()
+            assert release.wait(5)
+        return result
+
+    stale = kind == "stock" and direction == "long"
+    if stale:
+        monkeypatch.setattr(sdk, "position_list_query", delayed)
+        supervisor._start_position_refresh(later)
+        assert entered.wait(2)
     sdk.positions = []
     later += timedelta(seconds=1)
-    tick()
+    if stale:
+        plan, _ = service._current(DAY)
+        scope = {"date": DAY, "owner": plan["owner"], "id": plan["session"]}
+        with service._live(scope, DAY) as entry:
+            entry.reconcile(plan["id"], now=later)
+        service._try_refresh_report(DAY, later)
+        release.set()
+    tick(supervisor)
     assert "<td>ABC</td><td>" not in reader.read_text()
     assert json.loads(watch.read_text())["symbols"] == []
-    with closing(connect(service.database)) as db:
-        [(raw,)] = db.execute("SELECT body FROM positions").fetchall()
-    assert Decimal(json.loads(raw)["quantity"]) == 0
+    flat = position_bodies(service.database)["US.ABC"]
+    assert Decimal(flat["quantity"]) == 0 and flat["as_of"] == later.isoformat()
     assert not stock_origins(root, later)
     latest = service.inspect_report(DAY)
     other = next(item for item in latest["items"] if item["report_code"] == "XYZ")

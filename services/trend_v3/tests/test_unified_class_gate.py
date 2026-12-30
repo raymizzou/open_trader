@@ -471,8 +471,19 @@ def test_e4_preopen_exit_checks_inventory_and_sends_once(
     publish_fixture(tmp_path, prepare_exits(root, clock.at, "v03", []))
     service = test_held_exit.held_approval_service(tmp_path, root, clock)
     supervisor = Supervisor(service, startup_pin="fixture")
-    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
-    supervisor._maintain()
+    funds = sdk.accinfo_query
+    sdk.accinfo_query = lambda **_: (-1, "fixture disconnected")
+    supervisor._start_position_refresh(clock.at)
+    failed = supervisor.position_worker
+    failed.join(2)
+    clock.at += timedelta(minutes=10) - timedelta(seconds=1)
+    supervisor._start_position_refresh(clock.at)
+    assert supervisor.position_worker is failed
+    sdk.accinfo_query = funds
+    clock.at += timedelta(seconds=1)
+    supervisor._start_position_refresh(clock.at)
+    assert supervisor.position_worker is not failed
+    supervisor.position_worker.join(2)
     with closing(connect(service.database)) as ledger:
         assert ledger.execute("SELECT MAX(as_of) FROM position_history").fetchone() == (
             clock.at.isoformat(),

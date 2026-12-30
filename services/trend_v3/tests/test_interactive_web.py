@@ -52,57 +52,84 @@ def test_readonly_http_two_step_grant_serves_exact_static_html_with_readonly_csp
     assert http.calls == [] and reader.read_bytes() == body
 
 
-
-@pytest.mark.parametrize("mode", ["empty", "proportional", "offline"])
-def test_supervisor_refreshes_positions_once_after_card_and_order_notices(
-    tmp_path, monkeypatch, caplog, mode,
+def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
+    tmp_path, monkeypatch,
 ):
+    from datetime import timedelta
+    from threading import Event, Thread, current_thread
+
     from test_interactive_notify import CardHTTP, make_notifier
-    from test_paper_approval import proportional_stock_case
-    from test_paper_crypto_exit import prepare_exits, publish_fixture
+    from test_paper_approval import (
+        new_hk_wave_edition,
+        proportional_stock_case,
+        request_for,
+    )
     from test_paper_crypto_plan import DAY, NOW
     from test_paper_entry import PlanningOpenD
 
-    from trend_v3.interactive_web import Supervisor
+    from trend_v3 import interactive_web
     from trend_v3.paper_entry import PaperEntry
 
-    service, _, _ = proportional_stock_case(tmp_path, PlanningOpenD())
-
-    def publish_empty(revision):
-        root = service.config.data_root
-        publish_fixture(tmp_path, prepare_exits(root, NOW, revision, []))
-
-    if mode == "empty":
-        publish_empty("v03")
-        assert not service.inspect_report(DAY)["items"]
+    sdk = PlanningOpenD()
+    service, _, _ = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
     http = CardHTTP()
-    notifier = make_notifier(tmp_path, http, request_json=http.request)
-    reads, notices = [], set()
-    monkeypatch.setattr(
-        notifier, "notify_orders", lambda data, **_: notices.add(data.get("plan_id")),
+    supervisor = interactive_web.Supervisor(
+        service, startup_pin="test",
+        notifier=make_notifier(tmp_path, http, request_json=http.request),
     )
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+    monkeypatch.setattr(interactive_web, "read_release_pin", lambda _: "test")
+    entered, release = Event(), Event()
+    reads = []
+    clock = NOW.replace(hour=15, minute=59)
+    service.clock = service.live_clock = lambda: clock
+    freeze = PaperEntry.freeze_positions
 
-    def read(entry, now):
-        plan, _ = service._current(DAY)
-        visible = any("【同意】" in row["content"] for row in http.messages)
-        reads.append((plan["id"], plan["id"] in notices, not plan["lines"] or visible))
-        return mode != "offline"
+    def read(entry, now, **kwargs):
+        if current_thread() is getattr(supervisor, "position_worker", None):
+            reads.append(now)
+            entered.set()
+            if len(reads) == 1:
+                assert release.wait(5)
+        return freeze(entry, now, **kwargs)
 
     monkeypatch.setattr(PaperEntry, "freeze_positions", read)
-    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
-    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
-    for _ in range(2):
+
+    def tick():
         supervisor.stopping.clear()
         supervisor._maintain()
-    original = service._current(DAY)[0]["id"]
-    assert reads == [(original, True, True)]
-    assert caplog.text.count("持仓刷新暂不可用") == (mode == "offline")
-    assert all(row.get("approve_token") for row in service.inspect_report(DAY)["items"])
-    publish_empty("v04")
-    supervisor.stopping.clear()
-    supervisor._maintain()
-    latest = service._current(DAY)[0]["id"]
-    assert latest != original and reads[-1] == (latest, True, True) and len(reads) == 2
+
+    try:
+        tick()
+        assert entered.wait(2)
+        worker = supervisor.position_worker
+        report = service.inspect_report(DAY)
+        stock = next(i for i in report["items"] if i["report_code"] == "ABC")
+        assert service.decide(**request_for(stock, report))["item"]["state"] == "active"
+        sdk.history = [sdk.writes[0] | {
+            "order_id": "paper-a", "order_status": "FILLED_ALL",
+            "dealt_qty": 100, "dealt_avg_price": "20",
+        }]
+        new_hk_wave_edition(tmp_path, service, clock)
+        tick()
+        assert any("HK.00005" in msg["content"] for msg in http.messages)
+        assert not service.pending_receipt_days()
+        assert supervisor.position_worker is worker and reads == [clock]
+        supervisor.stopping.clear()
+        running = Thread(target=supervisor.run)
+        running.start()
+        supervisor.stop()
+        running.join(2)
+        assert not running.is_alive() and worker.is_alive() and worker.daemon
+    finally:
+        release.set()
+    worker.join(2)
+    tick()
+    assert supervisor.position_worker is worker and reads == [clock]
+    clock += timedelta(minutes=1)
+    tick()
+    supervisor.position_worker.join(2)
+    assert reads == [clock - timedelta(minutes=1), clock]
 
 
 def test_supervisor_plans_without_feishu_and_reconciles_cross_day_post_close_unknown_orders(  # noqa: E501

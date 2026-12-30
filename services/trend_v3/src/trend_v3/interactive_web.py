@@ -263,7 +263,8 @@ class Supervisor:
         self.maintenance_wake = service.maintenance_wake
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
-        self.position_refresh_plans = set()
+        self.position_worker = None
+        self.position_refresh = (None, None)
         self.maintenance_errors = set()
         self.kelly_sync = KellySync(
             service.config, service.database, service.clock, self._kelly_report_update,
@@ -398,6 +399,7 @@ class Supervisor:
                     self.maintenance_errors.discard(("订单对账", date))
 
             self.kelly_sync.start(now)
+            self._start_position_refresh(now)
 
             if self.notifier is not None:
                 for date in sorted(active_days):
@@ -463,8 +465,6 @@ class Supervisor:
                         self._log_once("飞书审批卡维护", date)
                     else:
                         self.maintenance_errors.discard(("飞书审批卡维护", date))
-            for date in sorted(active_days & inspections.keys()):
-                self._refresh_plan_positions(date, inspections[date].get("plan_id"))
             try:
                 write_held_watch(
                     self.service.config.data_root, self.service.database,
@@ -482,27 +482,36 @@ class Supervisor:
                 )
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
 
-    def _refresh_plan_positions(self, date, plan_id):
-        if not plan_id or plan_id in self.position_refresh_plans:
+    def _start_position_refresh(self, now):
+        if self.position_worker is not None and self.position_worker.is_alive():
             return
-        self.position_refresh_plans.add(plan_id)
-        operation = "持仓刷新"
-        self.maintenance_errors.discard((operation, date))
+        date = (now.astimezone(TAIPEI) + timedelta(hours=8)).date().isoformat()
+        previous, retry_at = self.position_refresh
+        if previous == date and (retry_at is None or now < retry_at):
+            return
+        self.position_worker = Thread(
+            target=self._refresh_positions, args=(date,),
+            name="trend-v3-positions", daemon=True,
+        )
+        self.position_worker.start()
+
+    def _refresh_positions(self, date):
+        refreshed = None
         try:
-            current = self.service._current(date)
-            if not current or current[0]["id"] != plan_id:
-                return
-            plan = current[0]
-            scope = {"date": date, "owner": plan["owner"], "id": plan["session"]}
-            now = self.service.clock()
-            with self.service._live(scope, date) as entry:
-                refreshed = entry.freeze_positions(now)
-            if refreshed is False:
-                self._log_once(operation, date)
-            if refreshed:
-                self.service._try_refresh_report(date, now)
+            with self.service._live({"date": date}, date) as entry:
+                refreshed = entry.freeze_positions(self.service.clock())
+            failed = refreshed is False
         except Exception:
-            self._log_once(operation, date)
+            failed = True
+        key = ("持仓刷新", "全部线路")
+        if failed:
+            self.position_refresh = date, self.service.clock() + timedelta(minutes=10)
+            self._log_once(*key)
+        else:
+            self.position_refresh = date, None
+            self.maintenance_errors.discard(key)
+        if refreshed is not None:
+            self._kelly_report_update()
 
     def _flush_dispatch_updates(self):
         while True:

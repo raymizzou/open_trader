@@ -1695,6 +1695,8 @@ def test_standalone_approve_reports_expiry_with_sqlite_writer_lock(
 def test_crypto_holdings_projection_report_html_rounding_and_restart_readback(
     tmp_path, monkeypatch, capsys, btc_entry
 ):
+    from trend_v3.interactive_web import Supervisor
+
     started = NOW.replace(hour=8, minute=29, second=58)
     fixture = crypto_bridge(tmp_path, eth=True, stock=True, cutoff=started)
     root, _, revision, *_ = fixture
@@ -1713,13 +1715,14 @@ def test_crypto_holdings_projection_report_html_rounding_and_restart_readback(
             "ETHUSDT": ("-0.066", "3000", "-2.50"),
         },
     )
+    sdk = FilledOpenD()
     plan, database, clock = configure_tab(
         tmp_path,
         fixture,
         http,
         monkeypatch,
         capsys,
-        sdk=FilledOpenD(),
+        sdk=sdk,
         now=started,
     )
     advance_to_us_open(monkeypatch, clock)
@@ -1728,8 +1731,8 @@ def test_crypto_holdings_projection_report_html_rounding_and_restart_readback(
     from test_paper_entry import OPEN, approve_fixture_security, fixture_card_service
 
     clock.at = OPEN + timedelta(seconds=1)
-    approve_fixture_security(fixture_card_service(tmp_path, lambda: clock.at), DAY,
-                             "US.ABC", 100)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    approve_fixture_security(service, DAY, "US.ABC", 100)
     positions = position_bodies(database)
     rounded = btc_entry == "90000.15454545"
     btc = positions["CC.BTCUSDT"]
@@ -1780,3 +1783,19 @@ def test_crypto_holdings_projection_report_html_rounding_and_restart_readback(
         refresh_report(root, DAY, RELEASE, clock.at + timedelta(seconds=1)) == manifest
     )
     assert verified_display(root, info) == reader.read_bytes() == display
+    sdk.positions.clear()
+    http.responses["GET", "/fapi/v2/account"] = TimeoutError()
+    clock.at += timedelta(seconds=2)
+    supervisor = Supervisor(service, startup_pin=RELEASE)
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+    supervisor._maintain()
+    supervisor.position_worker.join(2)
+    supervisor.stopping.clear()
+    supervisor._maintain()
+    updated = position_bodies(database)
+    assert updated["US.ABC"]["quantity"] == "0"
+    assert updated["CC.ETHUSDT"]["quantity"] == "-0.066"
+    assert "ABC</td><td>" not in reader.read_text()
+    watch = json.loads((root / "held-watch.json").read_text())["symbols"]
+    assert {"US.ABC", "CC.ETHUSDT"} & {row["code"] for row in watch} == {"CC.ETHUSDT"}
+    assert supervisor.position_refresh[1] == clock.at + timedelta(minutes=10)

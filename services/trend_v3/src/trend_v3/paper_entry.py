@@ -2293,14 +2293,14 @@ class PaperEntry:
         )
         if state == "unknown" and not explicit_conflict:
             if (
-                "approved_fraction" in line and order_id
+                "approved_fraction" in line and isinstance(response, dict)
+                and response.get("reason") == reason
                 and attempt["state"] in {"active", "unknown"}
-                and attempt["order_id"] in {None, order_id}
             ):
                 store.execute(
-                    """UPDATE attempts SET state='unknown', order_id=?, reason=?
+                    """UPDATE attempts SET state='unknown', order_id=NULL, reason=?
                        WHERE token=?""",
-                    (order_id, reason, attempt["token"]),
+                    (reason, attempt["token"]),
                 )
             return
         conflicting = explicit_conflict or (
