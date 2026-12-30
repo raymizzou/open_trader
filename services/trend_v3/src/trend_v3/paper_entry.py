@@ -2037,9 +2037,7 @@ class PaperEntry:
                         result = ("skipped", None, 0, expired)
                         unsent_before_order = True
                     except OrderPreflightRejected as error:
-                        unsent_before_order = (
-                            not submitting or error.reason == "market_order_unsupported"
-                        )
+                        unsent_before_order = not submitting
                         result = (
                             "skipped" if unsent_before_order else "rejected",
                             None, 0, error.reason,

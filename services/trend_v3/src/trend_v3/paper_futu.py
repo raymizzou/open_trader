@@ -58,12 +58,6 @@ FUTURE_OPEN_STATES = {
     "NIGHT_OPEN",
 }
 CONNECT_TIMEOUT = 20
-MARKET_ORDER_UNSUPPORTED = re.compile(
-    r"(?:不支持|不接受)(?:使用)?市价(?:委托|单)|市价(?:委托|单).{0,16}(?:不支持|不接受)"
-    r"|market orders?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported)"
-    r"|(?:does not support|doesn't support|unsupported)\s+market orders?",
-    re.IGNORECASE,
-)
 FUTU_REASON_PATTERNS = {
     "futu_cannot_short": (
         r"不能做空|不可卖空|不支持卖空|cannot short|short.{0,16}not allowed"
@@ -73,6 +67,12 @@ FUTU_REASON_PATTERNS = {
     ),
     "futu_halted": r"停牌|trading halt|suspended",
     "futu_outside_session": r"不在交易时间|非交易时段|outside.{0,16}trading hours",
+    "market_order_unsupported": (
+        r"(?:不支持|不接受)(?:使用)?市价(?:委托|单)"
+        r"|市价(?:委托|单)\s*[:：]?\s*(?:暂时?)?(?:不支持|不接受)(?=\s*(?:[。；，;,.]|$))"
+        r"|market orders?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported)"
+        r"|(?:does not support|doesn't support|unsupported)\s+market orders?"
+    ),
 }
 
 
@@ -719,11 +719,6 @@ class FutuPaperBroker:
         if on_submit is not None:
             on_submit(now)
         status, result = ctx.place_order(**order)
-        if (
-            status != 0 and isinstance(result, str)
-            and MARKET_ORDER_UNSUPPORTED.search(result)
-        ):
-            raise OrderPreflightRejected(reason="market_order_unsupported")
         if status != 0 and proportional:
             return {"state": "unknown", "reason": futu_reason(result)}
         rows = self.records(status, result)

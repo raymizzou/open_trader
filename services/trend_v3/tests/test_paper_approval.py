@@ -822,27 +822,37 @@ def test_late_stock_quote_cannot_write_after_deadline(tmp_path, monkeypatch):
         assert ledger.execute("SELECT COUNT(*) FROM attempts").fetchone() == (0,)
 
 
-def test_stock_market_order_refusal_ends_round_without_a_second_order(tmp_path):
+@pytest.mark.parametrize(("message", "reason"), [
+    ("不支持市价单", "market_order_unsupported"),
+    ("市价单提交超时，暂不支持查询", "futu_reason_unavailable"),
+    ("市价单：该股票不支持卖空", "futu_cannot_short"),
+])
+def test_stock_market_order_refusal_ends_round_without_a_second_order(
+    tmp_path, message, reason,
+):
     from trend_v3.interactive_notify import _build_feishu_card
 
     class RefusingSDK(PlanningOpenD):
         def place_order(self, **order):
             self.writes.append(order)
-            return -1, "不支持市价单"
+            return -1, message
 
     sdk = RefusingSDK()
     service, inspection, items = proportional_stock_case(tmp_path, sdk)
     request = request_for(items["ABC"], inspection)
     item = service.decide(**request)["item"]
-    assert (item["state"], item["reason"]) == ("actionable", "market_order_unsupported")
-    assert item["approve_token"] != request["signature"]
-    assert not item.get("submitted_at")
+    assert (item["state"], item["reason"]) == ("unknown", reason)
+    assert item["submitted_at"] and not {"approve_token", "deny_token"} & item.keys()
     card = _build_feishu_card(
         service.inspect_report(DAY), report_link="", window_stage="execution",
     )
-    assert "富途不支持市价单" in str(card)
+    assert "结果待核" in str(card) and item["reason_text"] in str(card)
     assert service.decide(**request)["idempotent"]
     assert [order["order_type"] for order in sdk.writes] == ["MARKET"]
+    with closing(connect(service.database)) as ledger:
+        assert ledger.execute("SELECT state, reason FROM attempts").fetchall() == [
+            ("unknown", reason),
+        ]
 
 
 def test_preopen_stock_short_uses_latest_price_and_sell_direction(tmp_path):

@@ -313,7 +313,7 @@ def test_e3_hk_source_accepts_one_prefix_and_missing_hkd(tmp_path, monkeypatch, 
 @pytest.mark.parametrize(("action", "side"), [("entry", "BUY"), ("exit-long", "SELL")])
 @pytest.mark.parametrize("reply", ["explicit-refusal", "timeout", "expired"])
 def test_e4_market_rejection_never_places_a_second_order(action, side, reply):
-    from trend_v3.paper_futu import FutuPaperBroker, OrderPreflightRejected
+    from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
 
     clock = SimpleNamespace(at=OPEN)
     deadline = OPEN + timedelta(minutes=10)
@@ -334,13 +334,18 @@ def test_e4_market_rejection_never_places_a_second_order(action, side, reply):
     broker.parameters = lambda account: {}
     broker.planning_quote = lambda *args, **kwargs: quotes.append((args, kwargs))
     line = {"code": "US.ABC", "direction": "long", "action": action}
+    if action == "entry":
+        line["approved_fraction"] = "0.02"
     if reply == "timeout":
         with pytest.raises(TimeoutError):
             broker.place_market(line, 100, "synthetic-order", deadline=deadline)
+    elif action == "entry":
+        assert broker.place_market(line, 100, "synthetic-order", deadline=deadline) == {
+            "state": "unknown", "reason": "market_order_unsupported",
+        }
     else:
-        with pytest.raises(OrderPreflightRejected) as rejected:
+        with pytest.raises(BrokerUnavailable, match="OpenD request failed"):
             broker.place_market(line, 100, "synthetic-order", deadline=deadline)
-        assert rejected.value.reason == "market_order_unsupported"
     assert quotes == []
     assert [(o["order_type"], o["trd_side"], o["price"]) for o in calls] == [
         ("MARKET", side, 0),
@@ -402,9 +407,8 @@ def test_e4_expiry_after_futu_market_refusal_closes_the_old_card(
     item = service.decide(**request)["item"]
     [order] = sdk.writes
     assert order["order_type"] == "MARKET"
-    assert item["state"] == "actionable" and item["reason_text"] == "富途不支持市价单"
-    assert item["approve_token"] != request["signature"]
-    assert not item.get("submitted_at")
+    assert item["state"] == "unknown" and item["reason_text"] == "富途不支持市价单"
+    assert "approve_token" not in item and item["submitted_at"]
     with pytest.raises(ApprovalAuthError):
         service.decide(**request)
     assert service.dispatch_due_openings(DAY) == [] and len(sdk.writes) == 1
@@ -500,9 +504,9 @@ def test_e4_preopen_exit_checks_inventory_and_sends_once(
     ], result.get("reason")
     assert sdk.writes[-1]["order_type"] == "MARKET"
     if unsupported:
-        assert result["state"] == "blocked"
-        assert result["reason_text"] == "富途不支持市价单"
-        assert not result.get("submitted_at")
+        assert result["state"] == "unknown" and "approve_token" not in result
+        assert result["reason"] == "broker_receipt_unverified"
+        assert result["reason_text"] == "未核实券商回执"
     else:
         assert result["state"] in {"active", "filled"}
     try:
