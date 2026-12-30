@@ -208,7 +208,7 @@
    }
   },
   {
-   "id": "E1-first",
+   "id": "E1",
    "title": "构造用例：富途断线且有已成交历史，两批证券均有开仓卡",
    "issue": 769,
    "fixture_only": true,
@@ -229,27 +229,7 @@
       "600000.SH",
       "0005.HK"
      ]
-    }
-   ],
-   "trade": {
-    "at": "2026-12-31T06:02+08:00",
-    "codes": [
-     "MSFT",
-     "QQQ"
-    ],
-    "quantity": 2000,
-    "fraction": "0.02",
-    "offline": true,
-    "market": "mixed"
-   }
-  },
-  {
-   "id": "E1",
-   "title": "构造用例：富途断线且有已成交历史，两批证券均有开仓卡",
-   "issue": 769,
-   "fixture_only": true,
-   "day": "2026-12-31",
-   "checks": [
+    },
     {
      "at": "2026-12-31T06:04+08:00",
      "openable": {
@@ -272,6 +252,7 @@
     }
    ],
    "trade": {
+    "first_wave": {"at": "2026-12-31T06:02+08:00", "codes": ["MSFT", "QQQ"]},
     "at": "2026-12-31T06:04+08:00",
     "codes": [
      "MSFT",
@@ -430,14 +411,13 @@
        "2800.HK"
       ]
      },
-     "not_openable": [
+     "watch_only": [
       "UPRO",
       "SH",
       "SSO",
       "XLF",
       "AAA",
-      "0700.HK",
-      "HK.00700"
+      "0700.HK"
      ]
     }
    ]

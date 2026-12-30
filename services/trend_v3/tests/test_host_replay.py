@@ -391,7 +391,6 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         "C5",
         "C6",
         "C7",
-        "E1-first",
         "E1",
         "E2-long",
         "E2-short",
@@ -426,6 +425,18 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
     assert replay.check_case(
         watch_only, [checkpoint | {"openable": {"乙类": ["600002.SH"]}}],
     )
+    risk = "600002.SH"
+    only_watch = report_case(watch_only=[risk])
+    assert replay.load_cases({"cases": [only_watch]}) == [only_watch]
+    assert replay.check_case(only_watch, [checkpoint | {
+        "visible": [risk], "approve_buttons": [],
+    }]) == []
+    assert replay.check_case(only_watch, [checkpoint | {
+        "visible": [], "approve_buttons": [],
+    }])
+    assert replay.check_case(only_watch, [checkpoint | {
+        "visible": [risk], "approve_buttons": ["SH.600002"],
+    }])
     for html in (
         position,
         "",
@@ -1101,7 +1112,7 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
         pytest.param(
             ["--fixtures"],
             ["C1", "C2", "C3", "C4", "C5", "C6", "C7",
-             "E1-first", "E1", "E2-long", "E2-short", "E3", "E4"],
+             "E1", "E2-long", "E2-short", "E3", "E4"],
             id="fixtures",
         ),
         pytest.param(["--case", "C5"], [], id="frozen-c5"),

@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from math import isnan
 from threading import Event, Lock, Thread
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -556,6 +557,8 @@ class FutuPaperBroker:
                     self.order(row, account)
                     for row in orders
                     if row.get("order_status") not in TERMINAL
+                    and not (row.get("order_status") == "SUBMIT_FAILED"
+                             and integer(row.get("dealt_qty")) == 0)
                 ],
             }
             verified_accounts[name] = verified
@@ -763,8 +766,11 @@ class FutuPaperBroker:
             and integer(row["acc_id"]) != account["id"]
         ):
             return None
-        if proportional and set(row) == {"order_id"}:
-            return {"state": "unknown", "id": order_id(row["order_id"])}
+        if proportional and (found := order_id(row.get("order_id"))) and all(
+            value is None or isinstance(value, float) and isnan(value)
+            for key, value in row.items() if key not in {"order_id", "trd_env"}
+        ):
+            return {"state": "unknown", "id": found}
         return self.normalize(row, line, token, quantity=quantity)
 
     def find_order(self, line, token, known_id, quantity):
@@ -840,6 +846,11 @@ class FutuPaperBroker:
         state = "active" if status in ACTIVE else TERMINAL.get(status)
         filled = integer(row.get("dealt_qty"))
         proportional = "approved_fraction" in line
+        if proportional and status == "TIMEOUT":
+            return {
+                "id": found, "state": "unknown",
+                "reason": futu_reason(row.get("last_err_msg")),
+            }
         if proportional and status in {"FAILED", "SUBMIT_FAILED"}:
             if filled != 0:
                 return None

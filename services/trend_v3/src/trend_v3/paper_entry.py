@@ -659,14 +659,11 @@ class PaperEntry:
         if exit_only and not lines:
             raise ValueError("report date must match the current scheduled report")
         bound_lines = [line for line in lines if "approved_fraction" not in line]
-        scope = {}
-        if not lines or bound_lines:
-            scope = getattr(self.broker, "account_scope", dict)()
-        content["account_scope"] = (
-            {line["account"]: scope[line["account"]]
-             for line in bound_lines if line["account"] in scope}
-            if lines else scope
-        )
+        scope = getattr(self.broker, "account_scope", dict)() if bound_lines else {}
+        content["account_scope"] = {
+            line["account"]: scope[line["account"]]
+            for line in bound_lines if line["account"] in scope
+        }
         if preserved:
             frozen_scope = previous.get("account_scope", {})
             for alias in {line["account"] for line in preserved if "account" in line}:
@@ -732,9 +729,9 @@ class PaperEntry:
 
     def _freeze_plan_positions(self, plan, now):
         lines = [line for line in plan["lines"] if "approved_fraction" not in line]
-        if plan["lines"] and not lines:
+        if not lines:
             return
-        if lines and attempt_route_reader(self.broker) is not None:
+        if attempt_route_reader(self.broker) is not None:
             active_routes = {
                 self.frozen_route_key(plan, line) for line in lines
             } - {None}
@@ -2295,6 +2292,16 @@ class PaperEntry:
             isinstance(response, dict) and response.get("conflict") is True
         )
         if state == "unknown" and not explicit_conflict:
+            if (
+                "approved_fraction" in line and order_id
+                and attempt["state"] in {"active", "unknown"}
+                and attempt["order_id"] in {None, order_id}
+            ):
+                store.execute(
+                    """UPDATE attempts SET state='unknown', order_id=?, reason=?
+                       WHERE token=?""",
+                    (order_id, reason, attempt["token"]),
+                )
             return
         conflicting = explicit_conflict or (
             (attempt["order_id"] and attempt["order_id"] != order_id)
@@ -2719,7 +2726,7 @@ class PaperEntry:
         }
 
     def freeze_positions(self, now, *, routes=None):
-        """Freeze attributed net positions from existing simulation account reads."""
+        """Freeze attributed positions. Return False for an unreadable route."""
         if not hasattr(self.broker, "snapshot"):
             return
         with transaction(self.database) as store:
@@ -2981,6 +2988,7 @@ class PaperEntry:
                     "INSERT OR REPLACE INTO position_history VALUES (?, ?, ?)",
                     (key, body["as_of"], encode(body)),
                 )
+        return all(accounts_by_route.values()) if updates else None
 
     def record_manual_holdings(self, snapshot, reply, *, now):
         """Only the original tab's explicit structured user report is authority."""

@@ -10240,6 +10240,8 @@ def test_paper_bridge_checks_cutoff_on_separate_route_rows(
         assert route["route"]["value"]["code"] == (
             "HK.02800" if product == "etf" else "US.MES2612"
         )
+        if product == "etf":
+            assert route["route"]["source"] == "Daily report product and local calendar"
     else:
         assert "route" not in route and "session" not in route
         assert route["reason"] == "observation_time_unverified"
@@ -11206,6 +11208,48 @@ def test_evening_publication_preserves_first_edition_and_only_adds_new_class(
     assert repeated["path"] == second["path"]
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     assert boundary.wakes == []
+
+
+
+@pytest.mark.parametrize("gap", ["market_no_session", "verified_no_candidates",
+                                 "etf_exposure_unverified"])
+def test_empty_plan_with_prior_security_fill_never_reads_futu(
+    tmp_path, monkeypatch, capsys, gap,
+):
+    from test_held_exit import open_stock
+
+    root, _, sdk, clock, _ = open_stock(tmp_path, monkeypatch, capsys)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    old, _ = service._current(DAY)
+    next_day = "2026-11-25"
+    scope = session() | {"date": next_day}
+    data = {"date": next_day}
+    routes = {} if gap == "verified_no_candidates" else {
+        "/long/0/direct/0": {
+            "observation": {"code": "XYZ", "market": "US", "state": "qualified",
+                            "missing_fields": []},
+            "reason": gap,
+        },
+    }
+    facts = {"daily_bridge_routes": routes, "report_version": "v01",
+             "report_context": old["report_context"]}
+
+    class TracedFutu(FutuPaperBroker):
+        def account_scope(self):
+            sdk.quote_calls.append("scope")
+            return super().account_scope()
+
+    sdk.calls.clear()
+    sdk.quote_calls.clear()
+    clock.at += timedelta(days=1)
+    with service._live(scope, next_day) as entry:
+        entry.broker = TracedFutu(paper_settings(), sdk=sdk)
+        plan = entry.plan(data, facts, now=clock.at)
+    assert plan["lines"] == [] and plan["account_scope"] == {}
+    assert sdk.calls == sdk.quote_calls == []
+    with paper_entry.transaction(service.database) as ledger:
+        [held] = ledger.execute("SELECT body FROM positions").fetchall()
+        assert json.loads(held["body"])["quantity"] == "100"
 
 
 def test_cross_day_holdings_render_without_same_revision_plan_or_opend(

@@ -52,6 +52,59 @@ def test_readonly_http_two_step_grant_serves_exact_static_html_with_readonly_csp
     assert http.calls == [] and reader.read_bytes() == body
 
 
+
+@pytest.mark.parametrize("mode", ["empty", "proportional", "offline"])
+def test_supervisor_refreshes_positions_once_after_card_and_order_notices(
+    tmp_path, monkeypatch, caplog, mode,
+):
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_approval import proportional_stock_case
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+    from test_paper_crypto_plan import DAY, NOW
+    from test_paper_entry import PlanningOpenD
+
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.paper_entry import PaperEntry
+
+    service, _, _ = proportional_stock_case(tmp_path, PlanningOpenD())
+
+    def publish_empty(revision):
+        root = service.config.data_root
+        publish_fixture(tmp_path, prepare_exits(root, NOW, revision, []))
+
+    if mode == "empty":
+        publish_empty("v03")
+        assert not service.inspect_report(DAY)["items"]
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    reads, notices = [], set()
+    monkeypatch.setattr(
+        notifier, "notify_orders", lambda data, **_: notices.add(data.get("plan_id")),
+    )
+
+    def read(entry, now):
+        plan, _ = service._current(DAY)
+        visible = any("【同意】" in row["content"] for row in http.messages)
+        reads.append((plan["id"], plan["id"] in notices, not plan["lines"] or visible))
+        return mode != "offline"
+
+    monkeypatch.setattr(PaperEntry, "freeze_positions", read)
+    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+    for _ in range(2):
+        supervisor.stopping.clear()
+        supervisor._maintain()
+    original = service._current(DAY)[0]["id"]
+    assert reads == [(original, True, True)]
+    assert caplog.text.count("持仓刷新暂不可用") == (mode == "offline")
+    assert all(row.get("approve_token") for row in service.inspect_report(DAY)["items"])
+    publish_empty("v04")
+    supervisor.stopping.clear()
+    supervisor._maintain()
+    latest = service._current(DAY)[0]["id"]
+    assert latest != original and reads[-1] == (latest, True, True) and len(reads) == 2
+
+
 def test_supervisor_plans_without_feishu_and_reconciles_cross_day_post_close_unknown_orders(  # noqa: E501
     tmp_path, monkeypatch,
 ):

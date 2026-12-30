@@ -1678,7 +1678,7 @@ def test_parent_class_rejects_underscore_strength_before_numeric_conversion(
 
 
 @pytest.mark.parametrize("surface", [
-    "interactive", "scheduled-danger", "dispatch", "dispatch-race",
+    "interactive", "scheduled-danger", "dispatch", "dispatch-race", "stalled-open",
 ])
 def test_stale_opening_is_independent_in_an_existing_mixed_plan(
     tmp_path, monkeypatch, capsys, delivery_host, surface,  # noqa: F811
@@ -1784,7 +1784,64 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         record["class_page_strength"] = 79
         private_input(edition, component.name, document)
 
-    if surface.startswith("dispatch"):
+    if surface == "stalled-open":
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from trend_v3 import paper_approval
+
+        entered, release = Event(), Event()
+        snapshot = sdk.get_market_snapshot
+
+        def stall_open(*, code_list):
+            if code_list == [stale["code"]]:
+                entered.set()
+                assert release.wait(10)
+            return snapshot(code_list=code_list)
+
+        monkeypatch.setattr(sdk, "get_market_snapshot", stall_open)
+        monkeypatch.setattr(paper_approval, "APPROVAL_READ_SECONDS", 5)
+        inspection = service.inspect_report(DAY)
+        [opening] = [
+            item for item in inspection["items"] if item["code"] == stale["code"]
+        ]
+        held = lines["SH.699998"]
+        reply = approval(
+            plan, at=clock.at, selection=[held], event_id="held-reply",
+            late_timing_disclosed=True, interactive_immediate=True,
+            delivered_at=clock.at.isoformat(), owner=plan["owner"],
+            session=plan["session"], author="Ray",
+        )
+        scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(service.decide, **request_for(opening, inspection))
+            try:
+                assert entered.wait(3)
+                with service._live(scope, DAY, reply=reply) as entry:
+                    recorded = entry.record_reply(plan["id"], reply, now=clock.at)
+                    assert recorded["recorded"]
+                    [exit_order] = entry.submit(
+                        plan["id"], item=held["item"], now=clock.at, late_reply=reply,
+                    )
+                    assert exit_order["state"] == "active"
+                    sdk.history.append(sdk.writes[-1] | {
+                        "order_id": "strength-mixed-2", "order_status": "FILLED_ALL",
+                        "dealt_qty": 100, "dealt_avg_price": "20",
+                    })
+                    sdk.positions = []
+                    [closed] = entry.reconcile(
+                        plan["id"], now=clock.at, items={held["item"]},
+                    )
+                    assert closed["state"] == "filled" and closed["reconciled"]
+                assert not pending.done()
+                assert [row["code"] for row in sdk.writes] == ["SH.699998", "SH.699998"]
+            finally:
+                release.set()
+            assert pending.result(5)["item"]["state"] == "active"
+        assert [row["code"] for row in sdk.writes] == [
+            "SH.699998", "SH.699998", "SH.698887",
+        ]
+    elif surface.startswith("dispatch"):
         reply = approval(
             plan, at=clock.at, selection=[stale, healthy], event_id="mixed-approval",
             late_timing_disclosed=True, delivered_at=clock.at.isoformat(),

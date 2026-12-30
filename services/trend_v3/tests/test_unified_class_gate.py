@@ -454,6 +454,12 @@ def test_e4_expiry_before_binance_transport_does_not_report_submission(
 def test_e4_preopen_exit_checks_inventory_and_sends_once(
     tmp_path, monkeypatch, capsys, delivery_host,  # noqa: F811
 ):
+    from contextlib import closing
+    from sqlite3 import connect
+
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
+    from trend_v3.interactive_web import Supervisor
     from trend_v3.paper_approval import ApprovalStaleError
 
     root, live, sdk = test_held_exit.next_day_held_launch(tmp_path, monkeypatch, capsys)
@@ -462,13 +468,22 @@ def test_e4_preopen_exit_checks_inventory_and_sends_once(
     sdk.positions[0]["can_sell_qty"] = 100
     sdk.snapshot_time = f"{test_held_exit.DATA_DAY} 15:00:00"
     test_held_exit.use_calendar_response(sdk, monkeypatch)
+    publish_fixture(tmp_path, prepare_exits(root, clock.at, "v03", []))
+    service = test_held_exit.held_approval_service(tmp_path, root, clock)
+    supervisor = Supervisor(service, startup_pin="fixture")
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+    supervisor._maintain()
+    with closing(connect(service.database)) as ledger:
+        assert ledger.execute("SELECT MAX(as_of) FROM position_history").fetchone() == (
+            clock.at.isoformat(),
+        )
+    clock.at += timedelta(seconds=1)
     test_held_exit.publish_exit_edition(
-        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch, revision="v04",
         formal_calendar_required=True, cn_calendar=test_held_exit.cn_builtin_calendar(),
         code="SH.699998", market="CN",
         instrument_id="exact-CN-699998.SH", temperature="平",
     )
-    service = test_held_exit.held_approval_service(tmp_path, root, clock)
     report = service.inspect_report(day)
     [item] = report["items"]
     assert item["is_exit"] and item["is_preopen"]

@@ -38,7 +38,7 @@ PYTHON = "/opt/homebrew/opt/python@3.12/libexec/bin/python3"
 RELEASES = ("skill-releases", "private-entry-releases")
 LEDGER = Path(".paper-entry/state.sqlite3")
 CHECKS = {"completed", "completed_has", "seats", "openable", "candidates",
-          "text_has", "not_openable"}
+          "text_has", "not_openable", "watch_only"}
 HELD_CHECKPOINTS = (
     ("2026-12-24", "opened"), ("2026-12-25", "clear"),
     *(("2026-12-26", checkpoint) for checkpoint in (
@@ -77,7 +77,7 @@ def schedule(day, observations):
 def reader_view(html, parse):
     document = parse(html).root
     seats = {"short": [], "long": []}
-    openable = {}
+    openable, visible = {}, []
     for panel in document.all("section"):
         direction = panel.attrs.get("id")
         if direction not in seats:
@@ -86,6 +86,8 @@ def reader_view(html, parse):
             name, = group.all(cls="class-name")
             label = name.text().strip()
             seats[direction].append(label)
+            visible.extend(title.text().split()[0]
+                           for title in group.all("h4", "reader-name"))
             for opening in group.all(cls="entry-positive"):
                 cards = openable.setdefault(label, [])
                 for title in opening.all("h4", "reader-name"):
@@ -94,7 +96,7 @@ def reader_view(html, parse):
     html = re.sub(r"(?is)<(style|script)\b.*?</\1>|<!--.*?-->", "", html)
     text = re.sub(r"(日报 \d{4}-\d{2}-\d{2} )v\d+\b", r"\1v*", html)
     text = re.sub(r"(?<!行情)截至 \d{4}-\d{2}-\d{2}T[\d:.+-]+Z?", "截至 *", text)
-    return {"seats": seats, "openable": openable,
+    return {"seats": seats, "openable": openable, "visible": visible,
             "text": [" ".join(markup.unescape(part).split())
                      for part in re.split(r"<[^>]+>", text) if part.strip()]}
 
@@ -270,7 +272,7 @@ def load_cases(value):
                 not required <= trade.keys() <= required | {
                     "deny", "pending_exit_codes", "market", "fraction",
                     "short", "manual_exits", "click_price", "retry_price", "offline",
-                    "observe_only",
+                    "observe_only", "first_wave",
                 }
                 or trade.get("market", "CN") not in ("CN", "US", "HK", "mixed")
                 or ({"retry_price", "offline", "click_price", "short", "manual_exits"}
@@ -283,6 +285,15 @@ def load_cases(value):
                        or code in deny for code in observe_only)
             ):
                 raise ValueError(f"Invalid trade: {trade!r}")
+            if "first_wave" in trade:
+                first = trade["first_wave"]
+                if (not case.get("fixture_only") or not trade.get("offline")
+                        or not isinstance(first, dict) or first.keys() != {"at", "codes"}
+                        or not isinstance(first["codes"], list) or not first["codes"]
+                        or not set(first["codes"]) < set(trade["codes"])
+                        or datetime.fromisoformat(first["at"])
+                        >= datetime.fromisoformat(trade["at"])):
+                    raise ValueError(f"Invalid first trade wave: {first!r}")
         start, end = window(case["day"])
         times = map(datetime.fromisoformat, case_times([case]))
         if any(not start <= at < end for at in times):
@@ -292,7 +303,12 @@ def load_cases(value):
 
 def case_times(cases):
     times = {check["at"] for case in cases for check in case["checks"]}
-    return times | {case["trade"]["at"] for case in cases if "trade" in case}
+    for case in cases:
+        if trade := case.get("trade"):
+            times.add(trade["at"])
+            if first := trade.get("first_wave"):
+                times.add(first["at"])
+    return times
 
 
 def check_case(case, points):
@@ -326,6 +342,13 @@ def check_case(case, points):
                     code for codes in point["openable"].values() for code in codes
                 })
                 matches = not got
+            elif key == "watch_only":
+                visible = set(point.get("visible", ()))
+                positive = {code for codes in point["openable"].values() for code in codes}
+                buttons = set(point.get("approve_buttons", ()))
+                got = sorted(code for code in want if code in visible
+                             and code not in positive and broker_code(code) not in buttons)
+                matches = "approve_buttons" in point and got == sorted(want)
             elif key == "openable":
                 got = {group: (got or {}).get(group) for group in want}
                 matches = all(value is not None and sorted(value) == sorted(want[group])
@@ -426,6 +449,15 @@ def check_trade(trade, observed):
         steps = {key: steps[key] for key in ("plan", "reader", "card", "plan detail")}
         steps["broker calls during planning"] = (0, observed.get("broker_calls"))
         steps["existing fill history"] = (1, observed.get("prior_fills"))
+    if first := trade.get("first_wave"):
+        if bad := check_trade(trade | first | {"first_wave": None},
+                              observed.get("first", {})):
+            step, want, got = bad
+            return f"first wave {step}", want, got
+        steps["first wave still actionable"] = (
+            (True, broker_code(first["codes"][0]), [["ok", False]]),
+            tuple(observed.get("first_wave_click", ())),
+        )
     if trade.get("retry_price"):
         steps["two failed rounds"] = (
             (["reference_price_unverified"] * 2, 3, 0, True),
@@ -705,14 +737,14 @@ def seed_disconnected_history(database, day, at, scope):
     from trend_v3.paper_store import transaction
 
     earlier = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    stamp = (at - timedelta(days=1)).isoformat()
     plan = {"id": "offline-history", "date": earlier, "lines": [{
         "item": "historical", "code": "US.ABCD", "market": "US", "product": "stock",
         "currency": "USD", "direction": "long", "quantity": 100, "reference_price": "10",
         "account": "paper-us", "account_identity": scope["paper-us"]["identity"],
-        "multiplier": "1", "lot": 100,
+        "multiplier": "1", "lot": 100, "closes_at": stamp,
     }], "account_scope": {"paper-us": scope["paper-us"]}}
     plan["content_hash"] = fingerprint({k: v for k, v in plan.items() if k != "id"})
-    stamp = (at - timedelta(days=1)).isoformat()
     with transaction(database) as db:
         db.execute("INSERT INTO plans VALUES (?, ?, ?, ?)",
                    (plan["id"], earlier, encode(plan), stamp))
@@ -724,17 +756,24 @@ def seed_disconnected_history(database, day, at, scope):
         )
 
 
-def trade_day(config, signer, day, at, database, trade, parse):
+def trade_day(config, signer, day, at, database, trade, parse, *, wave=None):
     from trend_v3.feishu_ws import FeishuCardActionHandler
     from trend_v3.interactive_notify import FeishuReportNotifier
     from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_broker import CompositePaperBroker, futu_route
     from trend_v3.paper_futu import FutuPaperBroker
 
-    sdk = OpeningFakeSDK(trade.get("market", "CN"), lambda: at,
-                         offline=trade.get("offline", False))
+    if wave is not None:
+        wave["at"] = at
+
+    def clock():
+        return wave["at"] if wave is not None else at
+
+    sdk = wave["sdk"] if wave and "sdk" in wave else OpeningFakeSDK(
+        trade.get("market", "CN"), clock, offline=trade.get("offline", False),
+    )
     futu_config = sdk.settings()
-    decisions = []
+    decisions = [] if not wave else wave.setdefault("decisions", [])
 
     class RecordedApprovalService(ApprovalService):
         def decide(self, **request):
@@ -744,23 +783,53 @@ def trade_day(config, signer, day, at, database, trade, parse):
 
     def service():
         def factory():
-            adapter = FutuPaperBroker(futu_config, sdk=sdk, clock=lambda: at)
+            adapter = FutuPaperBroker(futu_config, sdk=sdk, clock=clock)
             return CompositePaperBroker([futu_route(adapter)])
         return RecordedApprovalService(config, signer, broker_factory=factory,
-                                       clock=lambda: at)
+                                       clock=clock)
 
     actual, step = {}, "plan"
     try:
-        if "pending_exit_codes" in trade:
-            clear_current_plans(database, day)
+        continuing = wave is not None and "broker" in wave
+        if continuing:
+            broker = wave["broker"]
         else:
-            for path in database.parent.glob("state.sqlite3*"):
-                path.unlink()
-        if trade.get("offline"):
-            evidence = FutuPaperBroker(futu_config, sdk=sdk).account_scope()
-            seed_disconnected_history(database, day, at, evidence)
-        broker = service()
+            if "pending_exit_codes" in trade:
+                clear_current_plans(database, day)
+            else:
+                for path in database.parent.glob("state.sqlite3*"):
+                    path.unlink()
+            if trade.get("offline"):
+                evidence = FutuPaperBroker(futu_config, sdk=sdk).account_scope()
+                seed_disconnected_history(database, day, at, evidence)
+            broker = service()
         try:
+            if continuing:
+                from unittest.mock import patch
+
+                from trend_v3 import paper_approval
+
+                readiness = paper_approval.wave_readiness
+
+                def first_classes(*args):
+                    ready = readiness(*args)
+                    return ready | {
+                        "ready_classes": sorted(set(ready["ready_classes"]) & wave["classes"]),
+                        "pending_drill_classes": sorted(
+                            set(ready["pending_drill_classes"])
+                            | (set(ready["ready_classes"]) - wave["classes"])
+                        ),
+                    }
+
+                # The final publication is frozen. Exercise its two readiness
+                # stages without issuing another report revision between them.
+                with patch.object(paper_approval, "wave_readiness", first_classes):
+                    partial = broker.inspect_report(day)
+                    wave["notifier"].notify_if_needed(partial, now=at)
+                before = sorted(item["report_code"] for item in partial["items"]
+                                if item.get("approve_token"))
+                if before != sorted(trade["first_wave"]["codes"]):
+                    raise ValueError(f"first wave on {partial['revision']}: {before!r}")
             report = broker.inspect_report(day)
         except Exception as error:
             return {"incomplete": f"initial trade inspection failed: {error}"}
@@ -799,15 +868,15 @@ def trade_day(config, signer, day, at, database, trade, parse):
         from replay_held import FeishuHTTP, click_feishu_button, configure_feishu
 
         configure_feishu(config)
-        feishu = FeishuHTTP()
+        feishu = wave["feishu"] if continuing else FeishuHTTP()
 
         def notifier(service):
             return FeishuReportNotifier(
                 config, signer, request_json=feishu.request,
-                inspect_report=service.inspect_report, clock=lambda: at,
+                inspect_report=service.inspect_report, clock=clock,
             )
 
-        notifications = notifier(broker)
+        notifications = wave["notifier"] if continuing else notifier(broker)
         notifications.notify_if_needed(report, now=at)
         actual["before_clicks"] = len(sdk.orders)
         actual["card"] = []
@@ -815,7 +884,8 @@ def trade_day(config, signer, day, at, database, trade, parse):
         requests = []
         deny = set(trade.get("deny", []))
         observed_only = set(trade.get("observe_only", []))
-        for message, card in feishu.sent:
+        cards = feishu.messages.items() if wave is not None else feishu.sent
+        for message, card in cards:
             elements = card["elements"]
             for index, element in enumerate(elements):
                 for button in element.get("actions", []):
@@ -843,6 +913,31 @@ def trade_day(config, signer, day, at, database, trade, parse):
                 actual["prior_fills"] = db.execute(
                     "SELECT count(*) FROM attempts WHERE state='filled'",
                 ).fetchone()[0]
+            if wave is not None:
+                if continuing:
+                    old = wave["first"]
+                    actual["first"] = old
+                    code = trade["first_wave"]["codes"][0]
+                    [(message, callback)] = [
+                        (msg, val) for msg, val in requests
+                        if identity[val["item_id"]] == code
+                    ]
+                    sdk.offline = False
+                    decisions.clear()
+                    with FeishuCardActionHandler(broker, notifications) as handler:
+                        click_feishu_button(handler, message, callback)
+                    [order] = sdk.orders
+                    actual["first_wave_click"] = [
+                        partial["revision"] == report["revision"]
+                        and partial["plan_id"] != report["plan_id"],
+                        order["code"], decisions.copy(),
+                    ]
+                else:
+                    wave.update(broker=broker, notifier=notifications, sdk=sdk,
+                                feishu=feishu, first=actual, classes={
+                                    row["group_name"] for row in report["items"]
+                                    if row.get("approve_token")
+                                })
             return actual
 
         if trade.get("click_price"):
@@ -854,7 +949,6 @@ def trade_day(config, signer, day, at, database, trade, parse):
             latest = first
             signatures = {first["signature"]}
             reasons = []
-            stale_ignored = True
             sdk.price = None
             for _ in range(2):
                 at += timedelta(seconds=1)
@@ -873,16 +967,15 @@ def trade_day(config, signer, day, at, database, trade, parse):
                 signatures.add(latest["signature"])
                 broker = service()
                 notifications = notifier(broker)
-                decisions.clear()
-                with FeishuCardActionHandler(broker, notifications) as handler:
-                    click_feishu_button(handler, message, first)
-                stale_ignored &= not decisions or decisions == [["ok", True]]
+            sdk.price = str(trade["retry_price"])
+            decisions.clear()
+            with FeishuCardActionHandler(broker, notifications) as handler:
+                click_feishu_button(handler, message, first)
             actual["failed_rounds"] = [
-                reasons, len(signatures), len(sdk.orders), stale_ignored,
+                reasons, len(signatures), len(sdk.orders), decisions == [["ok", True]],
             ]
             requests = [(msg, value) for msg, value in requests if value["action"] == "deny"]
             requests.append((message, latest))
-            sdk.price = str(trade["retry_price"])
 
         with closing(sqlite3.connect(database)) as db:
             prior_tokens = {token for (token,) in db.execute("SELECT token FROM attempts")}
@@ -1166,6 +1259,7 @@ def replay_worker(saved, pin, day, cases, output):
                 raise ValueError(f"collection command {action} exited {code}")
         return json.loads(response.getvalue())
 
+    waves = {}
     with output.open("x") as stream:
         pending = iter(records)
         record = next(pending, None)
@@ -1217,20 +1311,33 @@ def replay_worker(saved, pin, day, cases, output):
             point["completed"] = completed()
             for index, case in enumerate(cases):
                 trade = case.get("trade")
-                if not trade or datetime.fromisoformat(trade["at"]) != at:
+                if not trade:
+                    continue
+                first = trade.get("first_wave")
+                first_stage = first and datetime.fromisoformat(first["at"]) == at
+                if not first_stage and datetime.fromisoformat(trade["at"]) != at:
                     continue
                 copy = home.parent / f"trade-{index}"
-                clone(home, copy)
-                launch_receipt(copy, day, dict(launch))
-                point.setdefault("trades", {})[case["id"]] = trade_day(
+                if first and not first_stage and copy.is_dir():
+                    copied_reports = copy / DATA / "reports"
+                    shutil.copytree(evidence / day, copied_reports / "_evidence" / day,
+                                    dirs_exist_ok=True)
+                    shutil.copy2(reader, copied_reports / reader.name)
+                else:
+                    clone(home, copy)
+                    launch_receipt(copy, day, dict(launch))
+                outcome = trade_day(
                     ApprovalConfig(home=copy, release_pin=pin,
                                    external_base_url="https://reports.example.invalid",
                                    allowed_feishu_open_ids=(OPERATOR,)),
                     signer, day, plan_at, copy / DATA / "reports/_evidence" / LEDGER,
-                    trade, parse,
+                    trade | first if first_stage else trade, parse,
+                    wave=waves.setdefault(case["id"], {}) if first else None,
                 )
-                cleanup(copy)
-            point["plan"], plan = {}, {}
+                if not first_stage:
+                    point.setdefault("trades", {})[case["id"]] = outcome
+                    cleanup(copy)
+            point["plan"], plan, inspection = {}, {}, None
             if reader.is_file():
                 try:
                     inspection = offline.inspect_report(day)
@@ -1243,6 +1350,22 @@ def replay_worker(saved, pin, day, cases, output):
             point["candidates"], point["blocked"] = plan_candidates(plan)
             html = reader.read_text() if reader.is_file() else ""
             point.update(reader_view(html, parse))
+            if inspection is not None and any(
+                "watch_only" in check and check["at"] == point["at"]
+                for case in cases for check in case.get("checks", ())
+            ):
+                from trend_v3.interactive_notify import _build_feishu_card
+
+                card = _build_feishu_card(
+                    inspection, report_link="", window_stage="execution",
+                )
+                symbols = {item.get("item_id"): item["code"]
+                           for item in inspection["items"]}
+                point["approve_buttons"] = [
+                    symbols[value["item_id"]]
+                    for element in card["elements"] for button in element.get("actions", ())
+                    if (value := button.get("value", {})).get("action") == "approve"
+                ]
             print(json.dumps(point, ensure_ascii=False), file=stream, flush=True)
         print(json.dumps({"complete": True}), file=stream, flush=True)
 

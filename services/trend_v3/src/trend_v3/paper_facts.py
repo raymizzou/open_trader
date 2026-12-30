@@ -79,6 +79,7 @@ ASSETS = {
 CRYPTO_ROUTE_SOURCE = (
     "Binance Demo USDS-M route, quote, precision rules and simulation account readback"
 )
+SECURITIES_ROUTE_SOURCE = "Daily report product and local calendar"
 OPEND_ROUTE_SOURCE = "OpenD route, product, quote, lot and simulation account readback"
 LOCATION = re.compile(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*")
 PATH_PARTS = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]+)\]")
@@ -2468,7 +2469,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 when,
                 row.get("version") or selection["revision"],
                 route,
-                CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
+                SECURITIES_ROUTE_SOURCE if "approved_fraction" in route else (
+                    CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE
+                ),
             )
             item["session"] = session
         if product == "stock":
@@ -2623,7 +2626,8 @@ def record_facts(
             when,
             signal["version"],
             route,
-            OPEND_ROUTE_SOURCE,
+            (SECURITIES_ROUTE_SOURCE if "approved_fraction" in route
+             else OPEND_ROUTE_SOURCE),
         ),
         "session": session,
     }

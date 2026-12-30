@@ -329,9 +329,12 @@ def test_proportional_click_reissues_only_known_unsent_and_sizes_when_clicked(tm
     [
         ("FAILED", "富途拒单", "富途提示资金不足"),
         ("SUBMIT_FAILED", "富途拒单", "富途提示资金不足"),
-        ("TIMEOUT", "结果待核", "富途未说明可识别的原因"),
+        ("TIMEOUT", "结果待核", "富途提示资金不足"),
+        ("timeout-wrong-identity", "结果待核", "富途未说明可识别的原因"),
+        ("timeout-query", "结果待核", "富途提示资金不足"),
         ("error-only", "结果待核", "富途提示不能做空"),
         ("id-only", "结果待核", "富途未说明可识别的原因"),
+        ("blank-query", "结果待核", "富途未说明可识别的原因"),
         ("wrong-identity", "结果待核", "富途未说明可识别的原因"),
         ("failed-with-fill", "结果待核", "富途未说明可识别的原因"),
     ],
@@ -347,17 +350,23 @@ def test_proportional_order_result_requires_matching_zero_fill_rejection(
             self.writes.append(order)
             if result == "error-only":
                 return -1, "不能做空\naccount fixture-private"
+            if result == "timeout-query":
+                return -1, "fixture lost response"
             if result == "id-only":
                 return 0, [{"order_id": "paper-a"}]
+            fields = {key: val for key, val in order.items() if key != "acc_id"}
+            if result == "blank-query":
+                blank = dict.fromkeys(fields | {"order_status": None}, float("nan"))
+                return 0, [blank | {"order_id": "paper-a", "trd_env": "SIMULATE"}]
             return 0, [
-                order
+                fields
+                | ({"acc_id": 43} if result.endswith("wrong-identity") else {})
                 | {
                     "order_id": "paper-a",
                     "order_status": "FAILED"
                     if result in {"wrong-identity", "failed-with-fill"}
-                    else result,
+                    else "TIMEOUT" if result == "timeout-wrong-identity" else result,
                     "dealt_qty": 1 if result == "failed-with-fill" else 0,
-                    "acc_id": 43 if result == "wrong-identity" else order["acc_id"],
                     "last_err_msg": "资金不足\naccount fixture-private",
                 }
             ]
@@ -368,8 +377,23 @@ def test_proportional_order_result_requires_matching_zero_fill_rejection(
     stock = next(item for item in inspection["items"] if item["report_code"] == "ABC")
     request = request_for(stock, inspection)
     item = service.decide(**request, now=NOW)["item"]
+    if result == "timeout-query":
+        fields = {key: val for key, val in sdk.writes[0].items() if key != "acc_id"}
+        sdk.history = [fields | {
+            "order_id": "paper-a", "order_status": "TIMEOUT", "dealt_qty": 0,
+            "last_err_msg": "资金不足\naccount fixture-private",
+        }]
+        assert service.reconcile_active_orders(DAY, now=NOW)
+        item = next(row for row in service.inspect_report(DAY, now=NOW)["items"]
+                    if row["report_code"] == "ABC")
     assert item["state_text"] == state_text
     assert item["reason_text"] == reason_text
+    with closing(connect(service.database)) as ledger:
+        (receipt,) = ledger.execute("SELECT state, order_id FROM attempts").fetchall()
+    if result in {"TIMEOUT", "timeout-query", "blank-query"}:
+        assert receipt == ("unknown", "paper-a")
+    if result == "timeout-wrong-identity":
+        assert receipt == ("unknown", None)
     assert "fixture-private" not in str(item)
     assert b"fixture-private" not in service.database.read_bytes()
     assert "approve_token" not in item
@@ -388,6 +412,55 @@ def proportional_stock_case(tmp_path, sdk, codes=("ABC",), *, direction="long"):
     inspection = service.inspect_report(DAY)
     items = {item["report_code"]: item for item in inspection["items"]}
     return service, inspection, items
+
+
+def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
+    class RejectedOpenD(PlanningOpenD):
+        def place_order(self, **order):
+            if self.writes:
+                return super().place_order(**order)
+            self.writes.append(order)
+            self.rejected = order | {
+                "order_id": "rejected-a", "order_status": "SUBMIT_FAILED",
+                "dealt_qty": 0, "last_err_msg": "资金不足",
+            }
+            return 0, [self.rejected]
+
+        def order_list_query(self, **params):
+            status, rows = super().order_list_query(**params)
+            return status, rows + ([self.rejected] if self.writes else [])
+
+    sdk = RejectedOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    first = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert first["state_text"] == "富途拒单"
+    assert sdk.rejected["price"] == 0
+    second = service.decide(**request_for(items["XYZ"], inspection))["item"]
+    assert second["state"] == "active"
+    assert [(row["code"], row["qty"]) for row in sdk.writes] == [
+        ("US.ABC", 100), ("US.XYZ", 100),
+    ]
+
+
+def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path):
+    class UnknownOpenD(PlanningOpenD):
+        def accinfo_query(self, **params):
+            status, rows = super().accinfo_query(**params)
+            return status, [row | {"available_funds": "2000"} for row in rows]
+
+        def place_order(self, **order):
+            self.writes.append(order)
+            return -1, "fixture lost response"
+
+    sdk = UnknownOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    first = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert first["state"] == "unknown" and "approve_token" not in first
+    assert sdk.order_list_query(acc_id=42, trd_env="SIMULATE")[1] == []
+    second = service.decide(**request_for(items["XYZ"], inspection))["item"]
+    assert second["reason"] == "approved_size_exceeds_available_funds"
+    assert second["state"] == "actionable"
+    assert [row["code"] for row in sdk.writes] == ["US.ABC"]
 
 
 @pytest.mark.parametrize("reply_type", ["approve", "retry"])
@@ -935,12 +1008,15 @@ def test_kelly_checks_proportional_event_and_quantity_in_mixed_plan(tmp_path):
     assert unverified.get("quantity") is None and "approve_token" not in unverified
 
 
-@pytest.mark.parametrize(("kind", "direction"), [("stock", "short"), ("etf", "long")])
+@pytest.mark.parametrize(("kind", "direction"), [
+    ("stock", "short"), ("etf", "long"), ("stock", "long"),
+])
 def test_proportional_manual_exit_positions_stay_attributed_until_flat(
     tmp_path, kind, direction,
 ):
     from datetime import timedelta
 
+    from trend_v3.interactive_web import Supervisor
     from trend_v3.paper_exit import stock_origins
 
     side = direction.upper()
@@ -965,26 +1041,46 @@ def test_proportional_manual_exit_positions_stay_attributed_until_flat(
         instrument_names={"ABC": "ordinary index ETF" if kind == "etf" else "ABC"},
     )
     sdk = PositionSDK()
-    service, _, _ = approval_case(tmp_path, sdk=sdk, root=root)
+    service, reader, _ = approval_case(tmp_path, sdk=sdk, root=root)
     inspection = service.inspect_report(DAY)
     items = {item["report_code"]: item for item in inspection["items"]}
     assert service.decide(**request_for(items["ABC"], inspection))["item"]["state"] == (
         "filled"
     )
-    plan, _ = service._current(DAY)
-    scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
     later = NOW + timedelta(seconds=1)
     with closing(connect(service.database)) as db:
         [(raw,)] = db.execute("SELECT body FROM positions").fetchall()
         position = json.loads(raw)
     assert position["average_entry"] == "20"
     assert Decimal(position["quantity"]) == (-100 if direction == "short" else 100)
-    assert not stock_origins(root, later)
+    assert "<td>ABC</td><td>" in reader.read_text()
     assert not service.inspect_report(DAY).get("pending_exit_codes")
 
+    service.clock = lambda: later
+
+    def tick():
+        supervisor = Supervisor(service, startup_pin=RELEASE)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+        supervisor._maintain()
+
+    tick()
+    assert bool(stock_origins(root, later)) == (kind == "stock" and direction == "long")
+    watch = root / "held-watch.json"
+    assert json.loads(watch.read_text())["symbols"]
+    funds = sdk.accinfo_query
+    later += timedelta(seconds=1)
+    sdk.accinfo_query = lambda **_: (-1, "fixture disconnected")
+    tick()
+    assert json.loads(watch.read_text())["symbols"]
+    with closing(connect(service.database)) as db:
+        (raw,) = db.execute("SELECT body FROM positions").fetchone()
+    assert json.loads(raw)["quantity"] == position["quantity"]
+    sdk.accinfo_query = funds
     sdk.positions = []
-    with service._live(scope, DAY) as entry:
-        entry.freeze_positions(later)
+    later += timedelta(seconds=1)
+    tick()
+    assert "<td>ABC</td><td>" not in reader.read_text()
+    assert json.loads(watch.read_text())["symbols"] == []
     with closing(connect(service.database)) as db:
         [(raw,)] = db.execute("SELECT body FROM positions").fetchall()
     assert Decimal(json.loads(raw)["quantity"]) == 0

@@ -263,6 +263,7 @@ class Supervisor:
         self.maintenance_wake = service.maintenance_wake
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
+        self.position_refresh_plans = set()
         self.maintenance_errors = set()
         self.kelly_sync = KellySync(
             service.config, service.database, service.clock, self._kelly_report_update,
@@ -396,15 +397,6 @@ class Supervisor:
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
 
-            try:
-                write_held_watch(
-                    self.service.config.data_root, self.service.database,
-                    self.service.clock(),
-                )
-            except Exception:
-                self._log_once("持仓观察名单", today.isoformat())
-            else:
-                self.maintenance_errors.discard(("持仓观察名单", today.isoformat()))
             self.kelly_sync.start(now)
 
             if self.notifier is not None:
@@ -471,6 +463,17 @@ class Supervisor:
                         self._log_once("飞书审批卡维护", date)
                     else:
                         self.maintenance_errors.discard(("飞书审批卡维护", date))
+            for date in sorted(active_days & inspections.keys()):
+                self._refresh_plan_positions(date, inspections[date].get("plan_id"))
+            try:
+                write_held_watch(
+                    self.service.config.data_root, self.service.database,
+                    self.service.clock(),
+                )
+            except Exception:
+                self._log_once("持仓观察名单", today.isoformat())
+            else:
+                self.maintenance_errors.discard(("持仓观察名单", today.isoformat()))
             at = self.service.clock().astimezone(TAIPEI)
             boundary = datetime.combine(at.date(), time(16), TAIPEI)
             if at >= boundary:
@@ -478,6 +481,28 @@ class Supervisor:
                     at.date() + timedelta(days=1), time(0), TAIPEI
                 )
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
+
+    def _refresh_plan_positions(self, date, plan_id):
+        if not plan_id or plan_id in self.position_refresh_plans:
+            return
+        self.position_refresh_plans.add(plan_id)
+        operation = "持仓刷新"
+        self.maintenance_errors.discard((operation, date))
+        try:
+            current = self.service._current(date)
+            if not current or current[0]["id"] != plan_id:
+                return
+            plan = current[0]
+            scope = {"date": date, "owner": plan["owner"], "id": plan["session"]}
+            now = self.service.clock()
+            with self.service._live(scope, date) as entry:
+                refreshed = entry.freeze_positions(now)
+            if refreshed is False:
+                self._log_once(operation, date)
+            if refreshed:
+                self.service._try_refresh_report(date, now)
+        except Exception:
+            self._log_once(operation, date)
 
     def _flush_dispatch_updates(self):
         while True:
