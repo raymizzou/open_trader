@@ -463,6 +463,8 @@ def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
 ])
 def test_pending_stock_cash_reservations(tmp_path, status, cash):
     class UnknownOpenD(PlanningOpenD):
+        working = None
+
         def accinfo_query(self, **params):
             status, rows = super().accinfo_query(**params)
             return status, [row | {"available_funds": cash} for row in rows]
@@ -479,10 +481,13 @@ def test_pending_stock_cash_reservations(tmp_path, status, cash):
             if not status or not self.writes:
                 return 0, []
             first = self.writes[0]
+            order_status, dealt = self.working or (
+                status if status == "SUBMITTED" else "TIMEOUT", 0,
+            )
             return 0, [first | {
-                "order_status": status if status == "SUBMITTED" else "TIMEOUT",
+                "order_status": order_status,
                 "remark": "foreign" if status == "unmatched" else first["remark"],
-                "order_id": "paper-a", "dealt_qty": 0, "currency": "USD",
+                "order_id": "paper-a", "dealt_qty": dealt, "currency": "USD",
             }]
 
     sdk = UnknownOpenD()
@@ -514,13 +519,24 @@ def test_pending_stock_cash_reservations(tmp_path, status, cash):
             after = entry.portfolio(db, close)
             account = sized["account"]
             assert before.cash[account] == 0 and before.quantity(sized)[0] == 0
-            assert after.gross[account] == 0 and after.quantity(sized)[0] == 100
-            assert after.quantity(sized | {"code": "US.XYZ"})[0] == 100
-            next_day = (close + timedelta(days=1)).date().isoformat()
-            assert entry.attempt(db, sized | {"session_date": next_day}) is None
-            sdk.positions = [{"code": "US.ABC", "qty": 100, "market_val": "2000",
-                              "currency": "USD", "acc_id": 42}]
-            assert entry.portfolio(db, close).quantity(sized)[0] == 0
+            assert (after.cash[account], after.gross[account]) == (2000, 0)
+            assert after.quantity(sized | {"code": "US.XYZ"}) == (100, None)
+            pending = (0, "instrument_order_reconciliation_pending")
+            tomorrow = close + timedelta(days=1)
+            fresh = sized | {"session_date": tomorrow.date().isoformat()}
+            assert entry.attempt(db, fresh) is None
+            for broker_status, filled, gross in [
+                ("SUBMITTED", 0, 2000), ("FILLED_PART", 40, 1200),
+            ]:
+                sdk.working = broker_status, filled
+                working = entry.portfolio(db, tomorrow)
+                assert working.gross[account] == gross and working.cash[account] == 2000
+                assert working.quantity(fresh) == (0, "instrument_working_order")
+            assert after.quantity(sized) == pending
+            sdk.order_list_query = lambda **_: (0, [])
+            assert entry.portfolio(db, tomorrow).quantity(fresh) == pending
+            assert entry.attempt(db, line)["state"] == "unknown"
+            assert len(sdk.writes) == 1
 
 
 @pytest.mark.parametrize("reply_type", ["approve", "retry"])
@@ -806,36 +822,27 @@ def test_late_stock_quote_cannot_write_after_deadline(tmp_path, monkeypatch):
         assert ledger.execute("SELECT COUNT(*) FROM attempts").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("fallback", ["success", "error", "quote-unavailable"])
-def test_stock_market_order_fallback_is_at_most_one_limit_order(tmp_path, fallback):
-    class FallbackSDK(PlanningOpenD):
-        def get_market_snapshot(self, **params):
-            status, rows = super().get_market_snapshot(**params)
-            ask = None if fallback == "quote-unavailable" else "21"
-            return status, [row | {"ask_price": ask} for row in rows]
+def test_stock_market_order_refusal_ends_round_without_a_second_order(tmp_path):
+    from trend_v3.interactive_notify import _build_feishu_card
 
+    class RefusingSDK(PlanningOpenD):
         def place_order(self, **order):
-            if order["order_type"] == "MARKET":
-                self.writes.append(order)
-                return -1, "不支持市价单"
-            if fallback == "error":
-                self.writes.append(order)
-                return -1, "资金不足 fixture-private"
-            return super().place_order(**order)
+            self.writes.append(order)
+            return -1, "不支持市价单"
 
-    sdk = FallbackSDK()
+    sdk = RefusingSDK()
     service, inspection, items = proportional_stock_case(tmp_path, sdk)
     request = request_for(items["ABC"], inspection)
     item = service.decide(**request)["item"]
-    expected = ["MARKET"] if fallback == "quote-unavailable" else ["MARKET", "NORMAL"]
-    assert [order["order_type"] for order in sdk.writes] == expected
-    if len(expected) == 2:
-        first, last = sdk.writes
-        assert last["price"] == 21 and first["remark"] == last["remark"]
-    assert item["state"] == ("active" if fallback == "success" else "unknown")
-    assert "approve_token" not in item
+    assert (item["state"], item["reason"]) == ("actionable", "market_order_unsupported")
+    assert item["approve_token"] != request["signature"]
+    assert not item.get("submitted_at")
+    card = _build_feishu_card(
+        service.inspect_report(DAY), report_link="", window_stage="execution",
+    )
+    assert "富途不支持市价单" in str(card)
     assert service.decide(**request)["idempotent"]
-    assert len(sdk.writes) == len(expected)
+    assert [order["order_type"] for order in sdk.writes] == ["MARKET"]
 
 
 def test_preopen_stock_short_uses_latest_price_and_sell_direction(tmp_path):

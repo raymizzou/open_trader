@@ -89,7 +89,7 @@ class BrokerUnavailable(RuntimeError):
 
 
 class OrderPreflightRejected(BrokerUnavailable):
-    """Deterministic local preflight rejection before any broker order write."""
+    """A preflight failure or explicit broker refusal proves the order was unsent."""
 
     def __init__(self, message="", *, reason="approved_size_unavailable"):
         super().__init__(message)
@@ -98,10 +98,6 @@ class OrderPreflightRejected(BrokerUnavailable):
 
 class MissedOpening(RuntimeError):
     """The admission deadline expired before any broker write."""
-
-
-class FutuFallbackExpired(MissedOpening):
-    """Futu rejected the market order and the limit order has expired."""
 
 
 def integer(value):
@@ -717,44 +713,17 @@ class FutuPaperBroker:
             "session": "RTH",
         }
 
-        def dispatch_time():
-            now = self.clock() if self.clock is not None else datetime.now(UTC)
-            if deadline is not None and now >= deadline:
-                raise MissedOpening
-            return now
-
-        def place(parameters):
-            now = dispatch_time()
-            if on_submit is not None:
-                on_submit(now)
-            return ctx.place_order(**parameters)
-
-        status, result = place(order)
+        now = self.clock() if self.clock is not None else datetime.now(UTC)
+        if deadline is not None and now >= deadline:
+            raise MissedOpening
+        if on_submit is not None:
+            on_submit(now)
+        status, result = ctx.place_order(**order)
         if (
             status != 0 and isinstance(result, str)
             and MARKET_ORDER_UNSUPPORTED.search(result)
         ):
-            # This response proves that no market order exists.
-            try:
-                dispatch_time()
-                (quote,) = self.planning_quote(
-                    "get_market_snapshot", code_list=[line["code"]],
-                )
-                price = decimal(quote.get("ask_price" if buying else "bid_price"))
-                if quote.get("code") != line["code"] or price is None or price <= 0:
-                    raise ValueError("unverified opposite quote")
-            except MissedOpening:
-                raise FutuFallbackExpired from None
-            except (BrokerUnavailable, OSError, ValueError):
-                raise OrderPreflightRejected(
-                    reason="execution_conditions_unverified",
-                ) from None
-            try:
-                status, result = place(
-                    order | {"order_type": "NORMAL", "price": float(price)},
-                )
-            except MissedOpening:
-                raise FutuFallbackExpired from None
+            raise OrderPreflightRejected(reason="market_order_unsupported")
         if status != 0 and proportional:
             return {"state": "unknown", "reason": futu_reason(result)}
         rows = self.records(status, result)

@@ -47,7 +47,6 @@ from .paper_exit import (
 from .paper_futu import (
     FUTU_REASON_PATTERNS,
     BrokerUnavailable,
-    FutuFallbackExpired,
     MissedOpening,
     OrderPreflightRejected,
 )
@@ -2034,23 +2033,19 @@ class PaperEntry:
                             None, 0, "exit_policy_unverified",
                         )
                         unsent_before_order = not submitting
-                    except FutuFallbackExpired:
-                        result = (
-                            ("unknown", None, None, expired)
-                            if "approved_fraction" in line else
-                            ("rejected", None, 0, expired)
-                        )
                     except MissedOpening:
                         result = ("skipped", None, 0, expired)
                         unsent_before_order = True
                     except OrderPreflightRejected as error:
+                        unsent_before_order = (
+                            not submitting or error.reason == "market_order_unsupported"
+                        )
                         result = (
-                            "rejected" if submitting else "skipped",
+                            "skipped" if unsent_before_order else "rejected",
                             None, 0, error.reason,
                         )
-                        if submitting and "approved_fraction" in line:
+                        if not unsent_before_order and "approved_fraction" in line:
                             result = ("unknown", None, None, error.reason)
-                        unsent_before_order = not submitting
                     except TimeoutError:
                         result = ("unknown", None, None, "broker_timeout")
                     except ConnectionError:

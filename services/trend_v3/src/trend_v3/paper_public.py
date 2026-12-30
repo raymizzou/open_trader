@@ -58,7 +58,7 @@ PAPER_REASONS = {
     "execution_conditions_unverified": "当前交易条件无法核实",
     "market_not_open": "当前市场未核实可接收市价单",
     "market_halted": "标的已停牌",
-    "market_order_unsupported": "仅限价或市价不可用",
+    "market_order_unsupported": "富途不支持市价单",
     "broker_timeout": "券商回执超时",
     "broker_disconnected": "券商连接中断",
     "broker_receipt_unverified": "未核实券商回执",

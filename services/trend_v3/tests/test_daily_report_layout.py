@@ -3021,7 +3021,7 @@ def test_verified_paper_status_is_current_and_redacted(tmp_path):
     simulation = html.split('id="simulation"', 1)[1].split("</section>", 1)[0]
     assert "US.ABC · 部分成交 · 已成交 4 · 剩余 6 · 有活动委托" in simulation
     assert "US.DEF · 回执待核 · 未核实券商回执 · 活动委托待核" in simulation
-    assert "BTCUSD · 已跳过 · 仅限价或市价不可用" in simulation
+    assert "BTCUSD · 已跳过 · 富途不支持市价单" in simulation
     assert "600001.SH · 已跳过 · 已有持仓" in simulation
     assert "600002.SH · 已跳过 · 已有挂单" in simulation
     assert "600003.SH · 已跳过 · 委托状态待核，需对账" in simulation

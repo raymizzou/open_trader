@@ -310,14 +310,10 @@ def test_e3_hk_source_accepts_one_prefix_and_missing_hkd(tmp_path, monkeypatch, 
     assert _opening_label(report, line, service.evidence)[2] == "0005.HK"
 
 
-@pytest.mark.parametrize(("action", "side", "price"), [
-    ("entry", "BUY", 20.1), ("exit-long", "SELL", 19.9),
-])
+@pytest.mark.parametrize(("action", "side"), [("entry", "BUY"), ("exit-long", "SELL")])
 @pytest.mark.parametrize("reply", ["explicit-refusal", "timeout", "expired"])
-def test_e4_only_explicit_market_rejection_uses_other_side_quote(
-    action, side, price, reply,
-):
-    from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker, MissedOpening
+def test_e4_market_rejection_never_places_a_second_order(action, side, reply):
+    from trend_v3.paper_futu import FutuPaperBroker, OrderPreflightRejected
 
     clock = SimpleNamespace(at=OPEN)
     deadline = OPEN + timedelta(minutes=10)
@@ -325,8 +321,6 @@ def test_e4_only_explicit_market_rejection_uses_other_side_quote(
 
     def place(**params):
         calls.append(params)
-        if params["order_type"] == "NORMAL":
-            return 0, []
         if reply == "timeout":
             raise TimeoutError
         if reply == "expired":
@@ -338,31 +332,19 @@ def test_e4_only_explicit_market_rejection_uses_other_side_quote(
     )
     broker.route = lambda line, **_: (SimpleNamespace(place_order=place), {}, None)
     broker.parameters = lambda account: {}
-    def quote(path, **params):
-        quotes.append((path, params))
-        return [{"code": "US.ABC", "ask_price": 20.1, "bid_price": 19.9}]
-
-    broker.planning_quote = quote
+    broker.planning_quote = lambda *args, **kwargs: quotes.append((args, kwargs))
     line = {"code": "US.ABC", "direction": "long", "action": action}
     if reply == "timeout":
         with pytest.raises(TimeoutError):
             broker.place_market(line, 100, "synthetic-order", deadline=deadline)
-    elif reply == "expired":
-        with pytest.raises(MissedOpening):
-            broker.place_market(line, 100, "synthetic-order", deadline=deadline)
     else:
-        try:
+        with pytest.raises(OrderPreflightRejected) as rejected:
             broker.place_market(line, 100, "synthetic-order", deadline=deadline)
-        except BrokerUnavailable:
-            assert len(calls) == 2, "market-order refusal did not send the limit order"
-            raise
-    expected = [("MARKET", side, 0)]
-    if reply == "explicit-refusal":
-        expected.append(("NORMAL", side, price))
-        assert quotes == [("get_market_snapshot", {"code_list": ["US.ABC"]})]
-    else:
-        assert quotes == []
-    assert [(o["order_type"], o["trd_side"], o["price"]) for o in calls] == expected
+        assert rejected.value.reason == "market_order_unsupported"
+    assert quotes == []
+    assert [(o["order_type"], o["trd_side"], o["price"]) for o in calls] == [
+        ("MARKET", side, 0),
+    ]
 
 
 @pytest.fixture
@@ -404,7 +386,7 @@ def test_e4_preopen_buy_survives_new_service_and_broken_funds(
     assert not sdk.writes
 
 
-def test_e4_expiry_after_futu_market_refusal_retains_the_sent_order(
+def test_e4_expiry_after_futu_market_refusal_closes_the_old_card(
     preopen_buy, monkeypatch,
 ):
     from trend_v3.paper_approval import ApprovalAuthError
@@ -420,8 +402,9 @@ def test_e4_expiry_after_futu_market_refusal_retains_the_sent_order(
     item = service.decide(**request)["item"]
     [order] = sdk.writes
     assert order["order_type"] == "MARKET"
-    assert item["state"] == "unknown" and item["submitted_at"]
-    assert "approve_token" not in item
+    assert item["state"] == "actionable" and item["reason_text"] == "富途不支持市价单"
+    assert item["approve_token"] != request["signature"]
+    assert not item.get("submitted_at")
     with pytest.raises(ApprovalAuthError):
         service.decide(**request)
     assert service.dispatch_due_openings(DAY) == [] and len(sdk.writes) == 1
@@ -451,8 +434,9 @@ def test_e4_expiry_before_binance_transport_does_not_report_submission(
     assert all(path != "/fapi/v1/order" for path, _ in binance_writes(http))
 
 
+@pytest.mark.parametrize("unsupported", [False, True])
 def test_e4_preopen_exit_checks_inventory_and_sends_once(
-    tmp_path, monkeypatch, capsys, delivery_host,  # noqa: F811
+    tmp_path, monkeypatch, capsys, unsupported, delivery_host,  # noqa: F811
 ):
     from contextlib import closing
     from sqlite3 import connect
@@ -503,12 +487,24 @@ def test_e4_preopen_exit_checks_inventory_and_sends_once(
         lambda **_: (0, [{"code": "SH.699998", "market_state": "WAITING_OPEN"}]),
     )
     monkeypatch.setattr(sdk, "get_market_snapshot", lambda **_: (-1, "unavailable"))
+    if unsupported:
+        def refuse(**order):
+            sdk.writes.append(order)
+            return -1, "不支持市价单"
+
+        monkeypatch.setattr(sdk, "place_order", refuse)
     request = request_for(item, report)
     result = service.decide(**request)["item"]
     assert [(o["trd_side"], o["qty"]) for o in sdk.writes] == [
         ("BUY", 100), ("SELL", 100),
     ], result.get("reason")
-    assert result["state"] in {"active", "filled"}
+    assert sdk.writes[-1]["order_type"] == "MARKET"
+    if unsupported:
+        assert result["state"] == "blocked"
+        assert result["reason_text"] == "富途不支持市价单"
+        assert not result.get("submitted_at")
+    else:
+        assert result["state"] in {"active", "filled"}
     try:
         duplicate = service.decide(**request)
     except ApprovalStaleError:
