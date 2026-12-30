@@ -7,6 +7,7 @@ from .paper_evidence import (
     day,
     effective_direction,
     identity,
+    ordinary_etf,
     strength_meets_direction,
     strength_score,
     text,
@@ -76,7 +77,7 @@ def evaluate_candidate_channel(
     inverse = PRODUCTS.get(code) if market == "HK" and instrument_id == code else None
     factor = member.get("inverse_factor")
     restricted_etf = product == "etf" and (
-        member.get("leveraged") is not False or member.get("inverse_proxy") is True
+        not ordinary_etf(member, market, group, subpool)
         or known_inverse or proxy_mode != "direct"
     )
     channel = "read_only"

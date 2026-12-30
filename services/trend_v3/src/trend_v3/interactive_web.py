@@ -263,6 +263,8 @@ class Supervisor:
         self.maintenance_wake = service.maintenance_wake
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
+        self.position_workers = {}
+        self.position_refresh = {}
         self.maintenance_errors = set()
         self.kelly_sync = KellySync(
             service.config, service.database, service.clock, self._kelly_report_update,
@@ -396,16 +398,8 @@ class Supervisor:
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
 
-            try:
-                write_held_watch(
-                    self.service.config.data_root, self.service.database,
-                    self.service.clock(),
-                )
-            except Exception:
-                self._log_once("持仓观察名单", today.isoformat())
-            else:
-                self.maintenance_errors.discard(("持仓观察名单", today.isoformat()))
             self.kelly_sync.start(now)
+            self._start_position_refresh(self.service.clock())
 
             if self.notifier is not None:
                 for date in sorted(active_days):
@@ -471,6 +465,15 @@ class Supervisor:
                         self._log_once("飞书审批卡维护", date)
                     else:
                         self.maintenance_errors.discard(("飞书审批卡维护", date))
+            try:
+                write_held_watch(
+                    self.service.config.data_root, self.service.database,
+                    self.service.clock(),
+                )
+            except Exception:
+                self._log_once("持仓观察名单", today.isoformat())
+            else:
+                self.maintenance_errors.discard(("持仓观察名单", today.isoformat()))
             at = self.service.clock().astimezone(TAIPEI)
             boundary = datetime.combine(at.date(), time(16), TAIPEI)
             if at >= boundary:
@@ -478,6 +481,39 @@ class Supervisor:
                     at.date() + timedelta(days=1), time(0), TAIPEI
                 )
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
+
+    def _start_position_refresh(self, now):
+        date = (now.astimezone(TAIPEI) + timedelta(hours=8)).date().isoformat()
+        for side in ("futu", "binance"):
+            worker = self.position_workers.get(side)
+            if worker is not None and worker.is_alive():
+                continue
+            previous, retry_at = self.position_refresh.get(side, (None, None))
+            if previous == date and (retry_at is None or now < retry_at):
+                continue
+            self.position_workers[side] = Thread(
+                target=self._refresh_positions, args=(side, date, now),
+                name=f"trend-v3-positions-{side}", daemon=True,
+            )
+            self.position_workers[side].start()
+
+    def _refresh_positions(self, side, date, now):
+        refreshed = None
+        try:
+            with self.service._live({"date": date}, date) as entry:
+                refreshed = entry.freeze_positions(now, side=side)
+            failed = refreshed is False
+        except Exception:
+            failed = True
+        key = ("持仓刷新", side)
+        retry_at = self.service.clock() + timedelta(minutes=10) if failed else None
+        self.position_refresh[side] = date, retry_at
+        if failed:
+            self._log_once(*key)
+        else:
+            self.maintenance_errors.discard(key)
+        if refreshed is not None:
+            self._kelly_report_update()
 
     def _flush_dispatch_updates(self):
         while True:

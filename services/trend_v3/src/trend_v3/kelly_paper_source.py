@@ -9,8 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import latest_report, read_json, require_private_dir, strict_json
+from .paper_broker import valid_frozen_account
 from .paper_entry import (
     PaperEntry,
+    approval_deadline,
     carried_attempt_plan_ids,
     fingerprint,
     late_deadline,
@@ -35,11 +37,18 @@ from .paper_evidence import (
 from .paper_exit import EXIT_ACTIONS
 from .paper_facts import crypto_query_code, verify_membership
 from .paper_risk import decimal_difference
-from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
+from .paper_store import (
+    ATTEMPT_BASIS,
+    DANGER_AUTHORIZATIONS,
+    EXIT_RECEIPTS,
+    SCHEMA,
+    execution_line,
+)
 
+_BASIS_TABLE = " ".join(ATTEMPT_BASIS.replace(" IF NOT EXISTS", "").split())
 _DISPATCH_SCHEMA = frozenset(
     " ".join(statement.replace(" IF NOT EXISTS", "").split()) for statement in SCHEMA
-)
+) - {_BASIS_TABLE}
 _CURRENT_SCHEMA = _DISPATCH_SCHEMA | {
     " ".join(EXIT_RECEIPTS.replace(" IF NOT EXISTS", "").split())
 }
@@ -132,6 +141,7 @@ class ExecutionSnapshot:
     orders: dict
     dispatches: dict
     exits: dict | None = None
+    execution_terms: dict | None = None
 
 
 @contextmanager
@@ -152,6 +162,13 @@ def read_execution(path: Path):
             " ".join(row[0].split())
             for row in db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
         }
+        if _BASIS_TABLE in schemas:
+            schemas.remove(_BASIS_TABLE)
+            if (
+                schemas - {_DANGER_TABLE} not in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA)
+                and db.execute("SELECT 1 FROM attempt_basis LIMIT 1").fetchone()
+            ):
+                raise ValueError("proportional execution basis lacks dispatch schema")
         if schemas not in (
             _CURRENT_SCHEMA, _DISPATCH_SCHEMA, _HOLDINGS_SCHEMA, _LEGACY_SCHEMA,
             _CURRENT_SCHEMA | {_DANGER_TABLE}, _DISPATCH_SCHEMA | {_DANGER_TABLE},
@@ -204,21 +221,27 @@ def report_execution(db, schemas, report):
             plans[row["id"]] = body | {"created": row["created"]}
     attempts = []
     orders = {}
-    order_plans = {}
+    order_plans = plans.copy()
+    execution_terms = {}
     for row in db.execute("SELECT * FROM attempts"):
         if row["plan"] in plans:
             attempts.append(_execution_attempt(row))
-        if row["order_id"]:
+        if row["order_id"] or row["plan"] in plans:
             if row["plan"] not in order_plans:
                 (body,) = db.execute(
                     "SELECT body FROM plans WHERE id=?", (row["plan"],)
                 ).fetchone()
-                order_plans[row["plan"]] = {
-                    line["item"]: line["account_identity"]
-                    for line in strict_json(body)["lines"]
-                }
-            key = (order_plans[row["plan"]][row["item"]], row["order_id"])
-            orders.setdefault(key, []).append(row["token"])
+                order_plans[row["plan"]] = strict_json(body)
+            plan = order_plans[row["plan"]]
+            [line] = [item for item in plan["lines"] if item["item"] == row["item"]]
+            terms = execution_line(db, plan, line, row)
+            if terms is None:
+                continue
+            if "approved_fraction" in line and row["plan"] in plans:
+                execution_terms[row["token"]] = terms
+            if row["order_id"]:
+                key = (terms[1]["account_identity"], row["order_id"])
+                orders.setdefault(key, []).append(row["token"])
     approvals = {
         (row["plan"], row["item"]): dict(row) | {
             "quantity": quantity_value(row["quantity"]),
@@ -244,7 +267,8 @@ def report_execution(db, schemas, report):
         else {}
     )
     return ExecutionSnapshot(
-        plans, attempts, approvals, retries, replies, orders, dispatches
+        plans, attempts, approvals, retries, replies, orders, dispatches,
+        execution_terms=execution_terms,
     )
 
 
@@ -488,6 +512,8 @@ def authorized_attempt(token, snapshot):
         or attempt["state"] not in {"active", "filled", "cancelled"}
     ):
         raise ValueError("official attempt is unverified or declined")
+    if "approved_fraction" in line:
+        return proportional_authorization(snapshot, plan, line, attempt)
     opens, closes = instant(line["opens_at"]), instant(line["closes_at"])
     approval = snapshot.approvals[(plan["id"], line["item"])]
     dispatch = snapshot.dispatches.get(token)
@@ -602,6 +628,66 @@ def authorized_attempt(token, snapshot):
     ):
         raise ValueError("official account is unverified")
     return attempt, line, scope, earliest
+
+
+def proportional_authorization(snapshot, plan, line, attempt):
+    token = attempt["token"]
+    terms = (snapshot.execution_terms or {}).get(token)
+    if terms is None or attempt["number"] != 1:
+        raise ValueError("proportional execution basis is unverified")
+    execution_plan, sized = terms
+    plan_id, item = plan["id"], line["item"]
+    dispatch = snapshot.dispatches.get(token)
+    approval = snapshot.approvals.get((plan_id, item))
+    if dispatch is None or approval is None:
+        raise ValueError("proportional dispatch or approval is missing")
+    at, sent = instant(approval["at"]), instant(dispatch["submitted_at"])
+    opens = instant(line["opens_at"])
+    mode = dispatch["mode"]
+    amount = quantity_decimal(approval["quantity"])
+    if (
+        amount is None or amount <= 0
+        or amount != quantity_decimal(sized["quantity"])
+        or amount != quantity_decimal(attempt["quantity"])
+        or line["approved_fraction"] != sized["approved_fraction"]
+        or at is None or sent is None or not at <= sent < approval_deadline(line, at)
+        or opens is None or mode not in {"opening", "late"}
+        or (mode == "opening" and at >= opens)
+        or (mode == "late" and sent < opens)
+    ):
+        raise ValueError("proportional quantity or submission time is unverified")
+    [reply] = [
+        body for key, event_id, body in snapshot.replies
+        if key == plan_id and event_id == dispatch["event_id"]
+    ]
+    [selected] = reply["items"]
+    delivered = instant(reply.get("delivered_at"))
+    expires = instant(reply.get("expires_at"))
+    if (
+        reply.get("event_id") != dispatch["event_id"] or reply.get("plan") != plan_id
+        or reply.get("approval_item") != item or reply.get("decision") != "approve"
+        or reply.get("owner") != plan["owner"]
+        or reply.get("session") != plan["session"]
+        or reply.get("report_version") != plan["report_version"]
+        or reply.get("source") != "user_reply" or not text(reply.get("author"))
+        or reply.get("interactive_immediate") is not True
+        or type(reply.get("round")) is not int or reply["round"] < 0
+        or instant(reply.get("at")) != at
+        or delivered is None or expires is None
+        or not instant(plan["created"]) <= delivered <= at < expires
+        or selected.get("item") != item or selected.get("open") != line["opens_at"]
+        or selected.get("approved_fraction") != line["approved_fraction"]
+        or line_quantity(sized, selected.get("quantity")) != amount
+    ):
+        raise ValueError("proportional approval event is unverified")
+    scope = execution_plan["account_scope"][sized["account"]]
+    if (
+        not valid_frozen_account(execution_plan, sized)
+        or scope["category"] != "securities" or not attempt["order_id"]
+        or snapshot.orders.get((scope["identity"], attempt["order_id"])) != [token]
+    ):
+        raise ValueError("proportional account is unverified")
+    return attempt, sized, scope, sent
 
 
 def report_catalog(report):

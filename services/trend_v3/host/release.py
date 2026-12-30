@@ -1806,6 +1806,21 @@ def paper_report_refs(db, tables):
                 if state != "filled":
                     yield day, plan["report_version"], "pending paper attempt"
             if filled_qty > 0 and unresolved:
+                if "approved_fraction" in line:
+                    basis = db.execute(
+                        "SELECT account_scope, approved_fraction, multiplier "
+                        "FROM attempt_basis WHERE token = ?", (token,),
+                    ).fetchone() if "attempt_basis" in tables else None
+                    if basis is None or basis[1] != line["approved_fraction"]:
+                        raise ReleaseError("paper attempt execution basis is missing")
+                    scope, multiplier = json.loads(basis[0]), basis[2]
+                    if not isinstance(scope, dict) or len(scope) != 1:
+                        raise ReleaseError("paper attempt execution basis is invalid")
+                    (account,) = scope.values()
+                    identity = account.get("identity") if isinstance(account, dict) else None
+                    if not isinstance(identity, str) or not identity or multiplier != "1":
+                        raise ReleaseError("paper attempt execution basis is invalid")
+                    line = line | {"account_identity": identity, "multiplier": multiplier}
                 identity = sha256(json.dumps([
                     line[field] for field in (
                         "account_identity", "code", "market", "product", "currency",

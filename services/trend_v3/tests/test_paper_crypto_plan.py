@@ -643,7 +643,7 @@ def test_retained_visual_bridge_respects_resolved_membership(tmp_path, case, all
 def test_retained_bridge_checks_supplementary_visual_member_facts(
     tmp_path, field, bucket, gap, allowed,
 ):
-    code = "SOXL" if field == "eligibility" else "NVDA"
+    code = "IVV" if field == "eligibility" else "NVDA"
     root, _, _, revision, selection = frozen_bridge(
         tmp_path, [(code, "US", "qualified")], cutoff_at=NOW,
     )
@@ -656,6 +656,8 @@ def test_retained_bridge_checks_supplementary_visual_member_facts(
         product = "option"
     row.update(direction="short", projection_path="/short/0/direct/0")
     asset["instrument_type"] = row["instrument_type"] = product
+    if product == "etf":
+        asset["name"] = row["name"] = "合成美国宽基ETF"
     del asset["trend"]
     start, first, later, last = (
         (NOW - timedelta(minutes=minutes)).isoformat() for minutes in (4, 3, 2, 1)
@@ -708,6 +710,8 @@ def test_retained_bridge_checks_supplementary_visual_member_facts(
         "leveraged", False,
     )
     supplement = member | {native_field: value}
+    if product == "etf":
+        supplement["name"] = asset["name"]
     partial = base | {
         "complete": False, "observed_at": later, "page_timestamp": later,
         "members": [supplement],
@@ -902,11 +906,14 @@ def test_mixed_futu_and_binance_plan_and_per_route_fault_isolation(tmp_path, cas
         bridge_plan(fixture, composite(sdk, http), tmp_path / "paper.sqlite", now=now)
     )
     assert {
-        row["code"]: (row["currency"], row["quantity"]) for row in plan["lines"]
+        row["code"]: (
+            row["currency"], row.get("approved_fraction", row.get("quantity")),
+        )
+        for row in plan["lines"]
     } == {
-        "mixed": {"US.ABC": ("USD", 100), "CC.BTCUSDT": ("USDT", "0.0022")},
-        "binance-outage": {"US.ABC": ("USD", 100)},
-        "stock-only": {"US.ABC": ("USD", 100)},
+        "mixed": {"US.ABC": ("USD", "0.02"), "CC.BTCUSDT": ("USDT", "0.0022")},
+        "binance-outage": {"US.ABC": ("USD", "0.02")},
+        "stock-only": {"US.ABC": ("USD", "0.02")},
         "opend-outage": {"CC.BTCUSDT": ("USDT", "0.0022")},
     }[case], plan["skipped"]
     assert plan["skipped"] == (
@@ -918,14 +925,12 @@ def test_mixed_futu_and_binance_plan_and_per_route_fault_isolation(tmp_path, cas
         stock = next(row for row in plan["lines"] if row["code"] == "US.ABC")
         number = plan["lines"].index(stock) + 1
         assert (
-            f"第{number}项 | {stock['item']} | US.ABC | 温转热 做多 | 数量 100 | "
-            f"参考价 20 | 估算 2000 USD | 市价 {DAY}T09:30:00-05:00 America/New_York"
+            f"第{number}项 | {stock['item']} | US.ABC | 温转热 做多 | "
+            "账户净资产的 2%"
         ) in plan["display"]
-        assert (
-            "开盘前确认，等开盘提交。开盘后在同一市场交易日内确认，通过即时复核后提交。"
-        ) in plan["display"]
+        assert "按比例的证券开仓请在飞书卡片上点同意。" in plan["display"]
         assert "U本位1x永续合约" in plan["display"]
-        assert FOOTER in plan["display"]
+        assert "只确认可用文字批准的项目" in plan["display"]
     elif case == "stock-only":
         assert http.calls == []
     elif case == "opend-outage":
@@ -1067,6 +1072,9 @@ def test_crypto_execution_requires_approval_across_submit_and_cycle(
         )
         report, facts = produced_bridge(fixture, broker, now=now)
         plan = service.plan(report, facts, now=now)
+        from test_paper_entry import freeze_legacy_security_terms
+
+        plan = freeze_legacy_security_terms(service, plan, now)
         by_code = {line["code"]: line for line in plan["lines"]}
         crypto, stock = by_code["CC.BTCUSDT"], by_code["US.ABC"]
         reply_at = now + timedelta(seconds=2)
@@ -1179,6 +1187,9 @@ def test_futu_submit_reconcile_and_freeze_positions_isolate_binance_outage_and_d
     service = PaperEntry(database, broker, session(), verify_reply=offline_reply)
     data, facts = produced_bridge(fixture, broker, now=now)
     plan = service.plan(data, facts, now=now)
+    from test_paper_entry import freeze_legacy_security_terms
+
+    plan = freeze_legacy_security_terms(service, plan, now)
     if case == "stock-plan":
         assert {line["code"] for line in plan["lines"]} == {"US.ABC"}
         assert set(plan["account_scope"]) == {"paper-us"}
@@ -1782,10 +1793,22 @@ def test_explicit_legacy_futu_crypto_only_accounts_never_autodiscover_stocks_whe
     try:
         assert set(broker.account_scope()) == {"paper-binance-usdm"}
         plan = bridge_plan(fixture, broker, tmp_path / "paper.sqlite", now=now)
-        expected = {"CC.BTCUSDT"} if configured else {"CC.BTCUSDT", "US.ABC"}
-        assert {row["code"] for row in plan["lines"]} == expected
+        assert {row["code"] for row in plan["lines"]} == {"CC.BTCUSDT", "US.ABC"}
         if configured:
-            assert {row["code"] for row in plan["skipped"]} == {"ABC"}
+            assert sdk.calls == sdk.quote_calls == []
+            from test_paper_approval import approval_case, request_for
+
+            service, _, _ = approval_case(
+                tmp_path, root=fixture[0], cutoff=now, sdk=sdk,
+            )
+            service.broker_factory = lambda: paper_cli.build_broker(tmp_path, config)
+            inspection = service.inspect_report(DAY)
+            [stock] = [item for item in inspection["items"] if item["code"] == "US.ABC"]
+            failed = service.decide(**request_for(stock, inspection))["item"]
+            assert failed["reason"] in {
+                "simulate_account_unavailable", "paper_account_unavailable",
+            }
+            assert failed["reason_text"] and "approve_token" in failed
             assert sdk.calls == sdk.quote_calls == []
         assert sdk.writes == []
         assert all(method == "GET" for method, *_ in http.calls)
@@ -1883,6 +1906,9 @@ def test_staggered_item_or_opening_submit_restores_full_same_broker_plan_scope(
     database = tmp_path / "paper.sqlite"
     service = PaperEntry(database, broker, session(), verify_reply=offline_reply)
     plan = service.plan(projection, facts, now=now)
+    from test_paper_entry import freeze_legacy_security_terms
+
+    plan = freeze_legacy_security_terms(service, plan, now)
     by_code = {line["code"]: line for line in plan["lines"]}
     assert set(by_code) == (
         {"US.ABC", "US.MES2612", "CC.BTCUSDT"} if wrapped else {"US.ABC", "US.MES2612"}

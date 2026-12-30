@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from math import isnan
 from threading import Event, Lock, Thread
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -57,12 +58,30 @@ FUTURE_OPEN_STATES = {
     "NIGHT_OPEN",
 }
 CONNECT_TIMEOUT = 20
-MARKET_ORDER_UNSUPPORTED = re.compile(
-    r"(?:不支持|不接受)(?:使用)?市价(?:委托|单)|市价(?:委托|单).{0,16}(?:不支持|不接受)"
-    r"|market orders?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported)"
-    r"|(?:does not support|doesn't support|unsupported)\s+market orders?",
-    re.IGNORECASE,
-)
+FUTU_REASON_PATTERNS = {
+    "futu_cannot_short": (
+        r"不能做空|不可卖空|不支持卖空|cannot short|short.{0,16}not allowed"
+    ),
+    "futu_insufficient_funds": (
+        r"资金不足|余额不足|insufficient (?:funds|cash|buying power)"
+    ),
+    "futu_halted": r"停牌|trading halt|suspended",
+    "futu_outside_session": r"不在交易时间|非交易时段|outside.{0,16}trading hours",
+    "market_order_unsupported": (
+        r"(?:不支持|不接受)(?:使用)?市价(?:委托|单)"
+        r"|市价(?:委托|单)\s*[:：]?\s*(?:暂时?)?(?:不支持|不接受)(?=\s*(?:[。；，;,.]|$))"
+        r"|market orders?\s+(?:(?:is|are)\s+)?(?:not supported|unsupported)"
+        r"|(?:does not support|doesn't support|unsupported)\s+market orders?"
+    ),
+}
+
+
+def futu_reason(message):
+    if isinstance(message, str):
+        for reason, pattern in FUTU_REASON_PATTERNS.items():
+            if re.search(pattern, message, re.IGNORECASE):
+                return reason
+    return "futu_reason_unavailable"
 
 
 class BrokerUnavailable(RuntimeError):
@@ -70,7 +89,7 @@ class BrokerUnavailable(RuntimeError):
 
 
 class OrderPreflightRejected(BrokerUnavailable):
-    """Deterministic local preflight rejection before any broker order write."""
+    """A preflight failure or explicit broker refusal proves the order was unsent."""
 
     def __init__(self, message="", *, reason="approved_size_unavailable"):
         super().__init__(message)
@@ -79,10 +98,6 @@ class OrderPreflightRejected(BrokerUnavailable):
 
 class MissedOpening(RuntimeError):
     """The admission deadline expired before any broker write."""
-
-
-class FutuFallbackExpired(MissedOpening):
-    """Futu rejected the market order and the limit order has expired."""
 
 
 def integer(value):
@@ -126,6 +141,7 @@ class FutuPaperBroker:
         self.contexts = {}
         self.quote = None
         self.connect_timed_out = False
+        self.snapshot_accounts = {}
 
     def receipt_reader(self):
         """Use separate SDK contexts and expose no placement interface."""
@@ -413,8 +429,14 @@ class FutuPaperBroker:
         if actual != expected:
             raise BrokerUnavailable("persisted simulation account scope changed")
 
-    def route(self, line):
-        ctx, account, markets, products, record = self.verified_account(line["account"])
+    def route(self, line, *, use_approval_snapshot=False):
+        if use_approval_snapshot:
+            verified = self.snapshot_accounts.pop(line["account"], None)
+            if verified is None:
+                raise BrokerUnavailable("simulation approval account is unverified")
+        else:
+            verified = self.verified_account(line["account"])
+        ctx, account, markets, products, record = verified
         if (
             line["market"] not in markets
             or line["product"] not in products
@@ -487,8 +509,11 @@ class FutuPaperBroker:
 
     def snapshot(self):
         result = {}
+        self.snapshot_accounts.clear()
+        verified_accounts = {}
         for name in self.settings:
-            ctx, account, markets, products, _ = self.verified_account(name)
+            verified = self.verified_account(name)
+            ctx, account, markets, products, _ = verified
             parameters = self.parameters(account)
             currency = account["currency"]
             sdk_currency = (
@@ -528,8 +553,12 @@ class FutuPaperBroker:
                     self.order(row, account)
                     for row in orders
                     if row.get("order_status") not in TERMINAL
+                    and not (row.get("order_status") == "SUBMIT_FAILED"
+                             and integer(row.get("dealt_qty")) == 0)
                 ],
             }
+            verified_accounts[name] = verified
+        self.snapshot_accounts = verified_accounts
         return result
 
     @classmethod
@@ -538,6 +567,9 @@ class FutuPaperBroker:
             raise BrokerUnavailable("position account mismatch")
         notional = decimal(row.get("market_val"))
         amount = decimal(row.get("qty"))
+        if amount is not None and account["category"] == "securities":
+            if row.get("position_side") == "SHORT":
+                amount = -abs(amount)
         if account["category"] == "futures" and amount:
             # A futures account's market_val may describe margin rather than
             # economic notional. Use independently configured contract metadata.
@@ -671,7 +703,8 @@ class FutuPaperBroker:
         return available, None
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
-        ctx, account, _ = self.route(line)
+        proportional = "approved_fraction" in line
+        ctx, account, _ = self.route(line, use_approval_snapshot=proportional)
         buying = line["direction"] == "long" and line.get("action") != "exit-long"
         order = self.parameters(account) | {
             "price": 0.0, "qty": float(quantity), "code": line["code"],
@@ -680,53 +713,28 @@ class FutuPaperBroker:
             "session": "RTH",
         }
 
-        def dispatch_time():
-            now = self.clock() if self.clock is not None else datetime.now(UTC)
-            if deadline is not None and now >= deadline:
-                raise MissedOpening
-            return now
-
-        def place(parameters):
-            now = dispatch_time()
-            if on_submit is not None:
-                on_submit(now)
-            return ctx.place_order(**parameters)
-
-        status, result = place(order)
-        if (
-            status != 0 and isinstance(result, str)
-            and MARKET_ORDER_UNSUPPORTED.search(result)
-        ):
-            # This response proves that no market order exists.
-            try:
-                dispatch_time()
-                (quote,) = self.planning_quote(
-                    "get_market_snapshot", code_list=[line["code"]],
-                )
-                price = decimal(quote.get("ask_price" if buying else "bid_price"))
-                if quote.get("code") != line["code"] or price is None or price <= 0:
-                    raise ValueError("unverified opposite quote")
-            except MissedOpening:
-                raise FutuFallbackExpired from None
-            except (BrokerUnavailable, OSError, ValueError):
-                raise OrderPreflightRejected(
-                    reason="execution_conditions_unverified",
-                ) from None
-            try:
-                status, result = place(
-                    order | {"order_type": "NORMAL", "price": float(price)},
-                )
-            except MissedOpening:
-                raise FutuFallbackExpired from None
+        now = self.clock() if self.clock is not None else datetime.now(UTC)
+        if deadline is not None and now >= deadline:
+            raise MissedOpening
+        if on_submit is not None:
+            on_submit(now)
+        status, result = ctx.place_order(**order)
+        if status != 0 and proportional:
+            return {"state": "unknown", "reason": futu_reason(result)}
         rows = self.records(status, result)
         if len(rows) != 1:
             return None
         (row,) = rows
         if row.get("trd_env", SIMULATE) != SIMULATE or (
-            line.get("action") == "exit-long" and "acc_id" in row
+            (line.get("action") == "exit-long" or proportional) and "acc_id" in row
             and integer(row["acc_id"]) != account["id"]
         ):
             return None
+        if proportional and (found := order_id(row.get("order_id"))) and all(
+            value is None or isinstance(value, float) and isnan(value)
+            for key, value in row.items() if key not in {"order_id", "trd_env"}
+        ):
+            return {"state": "unknown", "id": found}
         return self.normalize(row, line, token, quantity=quantity)
 
     def find_order(self, line, token, known_id, quantity):
@@ -764,8 +772,10 @@ class FutuPaperBroker:
         )
         matches = []
         for row in current + history:
-            if line.get("action") == "exit-long" and "acc_id" in row and (
-                integer(row["acc_id"]) != account["id"]
+            strict = line.get("action") == "exit-long" or "approved_fraction" in line
+            if strict and (
+                ("acc_id" in row and integer(row["acc_id"]) != account["id"])
+                or row.get("trd_env", SIMULATE) != SIMULATE
             ):
                 continue
             result = self.normalize(
@@ -799,6 +809,20 @@ class FutuPaperBroker:
         status = row.get("order_status")
         state = "active" if status in ACTIVE else TERMINAL.get(status)
         filled = integer(row.get("dealt_qty"))
+        proportional = "approved_fraction" in line
+        if proportional and status == "TIMEOUT":
+            return {
+                "id": found, "state": "unknown",
+                "reason": futu_reason(row.get("last_err_msg")),
+            }
+        if proportional and status in {"FAILED", "SUBMIT_FAILED"}:
+            if filled != 0:
+                return None
+            state = "rejected"
+            return {
+                "id": found, "state": state, "filled": 0,
+                "reason": futu_reason(row.get("last_err_msg")),
+            }
         if state is None or filled is None:
             return None
         price = decimal(row.get("dealt_avg_price"))

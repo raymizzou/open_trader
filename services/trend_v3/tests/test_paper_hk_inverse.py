@@ -489,23 +489,22 @@ def test_verified_hk_proxy_plan(tmp_path):
             line["signal_date"],
             line["group"],
             line["inverse_factor"],
-            line["quantity"],
+            line["approved_fraction"],
         )
         for line in plan["lines"]
     } == {
-        ("HK.07376", "etf", "long", "MARKET", "温转热", "2026-12-11", PARENT, -1, 200),
-        ("HK.07399", "etf", "long", "MARKET", "温转热", "2026-12-11", PARENT, -2, 20),
+        ("HK.07376", "etf", "long", "MARKET", "温转热", "2026-12-11",
+         PARENT, -1, "0.02"),
+        ("HK.07399", "etf", "long", "MARKET", "温转热", "2026-12-11",
+         PARENT, -2, "0.01"),
     }
     assert [row["direction"] for row in selection["daily_bridge"]["observations"]] == [
         "short",
         "short",
     ]
-    assert {
-        (request["stock_type"], tuple(request["code_list"]))
-        for label, request in sdk.quote_calls
-        if label == "basic"
-    } == {("ETF", ("HK.07376",)), ("ETF", ("HK.07399",))}
-    assert sdk.writes == []
+    for line in plan["lines"]:
+        assert {"quantity", "reference_price"}.isdisjoint(line)
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
 @pytest.mark.parametrize(
@@ -630,19 +629,34 @@ def test_hk_proxy_previous_close_uses_canonical_code(tmp_path, updated_at, eligi
 
     sdk = ExactCalendarHKOpenD(now)
     plan = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
-    historical_queries = [
-        options["code"]
-        for endpoint, options in sdk.quote_calls
-        if endpoint == "calendar" and options["start"] == previous_day
-    ]
-    if updated_at is not None:
-        assert historical_queries == ["HK.07376", "HK.07399"]
-    else:
-        assert historical_queries == []
+    assert sdk.quote_calls == sdk.calls == []
     assert [line["code"] for line in plan["lines"]] == (
         ["HK.07376", "HK.07399"] if eligible else []
     )
     assert sdk.writes == []
+
+
+@pytest.mark.parametrize(
+    ("report_day", "data_day", "close"),
+    [("2026-12-24", "2026-12-23", "12:00"), ("2026-12-25", "2026-12-24", None)],
+)
+def test_hk_calendar_half_day_and_holiday_do_not_query_broker(
+    tmp_path, report_day, data_day, close,
+):
+    fixture = archive(tmp_path, report_day=report_day, data_day=data_day, clock="09:20")
+    selection, info = freeze(tmp_path, fixture)
+    now = at("09:25", report_day)
+    sdk = HKOpenD(now)
+    plan = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    if close:
+        assert {line["code"] for line in plan["lines"]} == {"HK.07376", "HK.07399"}
+        assert {line["closes_at"] for line in plan["lines"]} == {
+            at(close, report_day).isoformat(),
+        }
+    else:
+        assert plan["lines"] == []
+        assert {line["reason"] for line in plan["skipped"]} == {"market_no_session"}
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
 @pytest.mark.parametrize(
@@ -876,6 +890,7 @@ def test_hk_inverse_card_discloses_execution_cutoff_and_market_close(tmp_path):
     )
     assert f"报单窗口截止 {at('10:00', report_day).isoformat()}" in content
     assert f"收市 {at('16:00', report_day).isoformat()}" in content
+    assert "程序暂不提醒平仓" not in content
 
 
 def test_existing_hk_holding_never_reopens(tmp_path):
@@ -894,9 +909,13 @@ def test_existing_hk_holding_never_reopens(tmp_path):
     ]
     service = approval_service(tmp_path, sdk, lambda: now)
     inspection = service.inspect_report(REPORT_DAY, now=now)
-    assert [
-        item["code"] for item in inspection["items"] if "approve_token" in item
-    ] == ["HK.07399"]
+    items = {
+        item["code"]: item for item in inspection["items"] if "approve_token" in item
+    }
+    assert set(items) == {"HK.07376", "HK.07399"}
+    held = service.decide(**request_for(items["HK.07376"], inspection), now=now)["item"]
+    assert held["reason"] == "instrument_position" and held["reason_text"] == "已有持仓"
+    assert held["approve_token"] != items["HK.07376"]["approve_token"]
     assert sdk.writes == []
 
 
@@ -997,7 +1016,8 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap, monkeypatch):
     service = approval_service(tmp_path, sdk, lambda: now)
     inspection = service.inspect_report(REPORT_DAY, now=now)
     item = next(item for item in inspection["items"] if item["code"] == "HK.07399")
-    assert item["quantity"] == 20 and sdk.writes == []
+    assert item["quantity"] is None and item["approved_fraction"] == "0.01"
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
     now = at("09:30")
     sdk.snapshot_time = now.isoformat()
@@ -1047,17 +1067,29 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap, monkeypatch):
     click = next(item for item in current["items"] if item["code"] == "HK.07399")
     first_quote = len(sdk.quote_calls)
     result = service.decide(**request_for(click, current), now=now)
-    assert sdk.quote_calls[first_quote:] == []
-    if gap == "account":
+    reasons = {
+        "account": "paper_account_unavailable", "lot": "approval_below_round_lot",
+        "working_order": "instrument_working_order",
+        "quote": "reference_price_unverified",
+    }
+    if gap in reasons:
         assert sdk.writes == []
-        assert result["item"]["state"] == "blocked"
+        assert result["item"]["state"] == "actionable"
+        assert result["item"]["reason"] == reasons[gap]
+        assert result["item"]["approve_token"] != click["approve_token"]
     else:
         [order] = sdk.writes
+        # HKD 1,000 approval, one 10-share lot after either repricing or gross cap.
+        size = 20 if gap == "capacity" else 10
         assert (order["code"], order["qty"], order["order_type"]) == (
             "HK.07399",
-            20,
+            size,
             "MARKET",
         )
+        assert ("ETF", ("HK.07399",)) in {
+            (request["stock_type"], tuple(request["code_list"]))
+            for label, request in sdk.quote_calls[first_quote:] if label == "basic"
+        }
         assert result["item"]["state"] == "active"
 
 
@@ -1072,12 +1104,15 @@ def test_hk_proxy_budget_rechecked(tmp_path, gap, monkeypatch):
         (REPORT_DAY, "13:00", "WHOLE", True),
         (REPORT_DAY, "16:00", "WHOLE", False),
         (REPORT_DAY, "next_day", "WHOLE", False),
-        (REPORT_DAY, "11:00", "MORNING", True),
-        (REPORT_DAY, "13:00", "MORNING", False),
+        ("2026-12-24", "09:45", "MORNING", True),
+        ("2026-12-24", "13:00", "MORNING", False),
     ],
 )
 def test_hk_proxy_session_limits(tmp_path, report_day, clock, day_type, allowed):
-    data_day = "2026-12-11" if report_day == REPORT_DAY else "2026-12-14"
+    data_day = {
+        REPORT_DAY: "2026-12-11", "2026-12-15": "2026-12-14",
+        "2026-12-24": "2026-12-23",
+    }[report_day]
     fixture = archive(tmp_path, report_day=report_day, data_day=data_day, clock="09:20")
     _, info = freeze(tmp_path, fixture)
     verify_reader(tmp_path, fixture, info)

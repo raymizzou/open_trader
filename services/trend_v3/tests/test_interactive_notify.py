@@ -252,6 +252,7 @@ def test_evening_preview_never_posts(tmp_path):
 def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_phase_expiry(  # noqa: E501
     tmp_path, monkeypatch, dispatch_delay,
 ):
+    from contextlib import contextmanager
     from dataclasses import replace
     from datetime import timedelta
     from types import SimpleNamespace
@@ -261,7 +262,6 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
-    from trend_v3.paper_entry import PaperEntry
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
     clock = SimpleNamespace(now=opens - timedelta(seconds=1))
@@ -306,21 +306,23 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     equity = text_above_buttons(http.patches[-1][1], stock)
     assert "立即发送" in equity and "10 分钟" in equity
 
-    record_reply = PaperEntry.record_reply
+    read_proportional = service._read_proportional
 
-    def record_after_wake(entry, plan_id, reply, *, now):
+    @contextmanager
+    def read_after_wake(scope, plan, line, now, read_by):
         assert now == opens + timedelta(milliseconds=500)
-        result = record_reply(entry, plan_id, reply, now=now)
-        clock.now = opens + timedelta(seconds=dispatch_delay)
-        return result
+        with read_proportional(scope, plan, line, now, read_by) as result:
+            clock.now = opens + timedelta(seconds=dispatch_delay)
+            yield result
 
-    monkeypatch.setattr(PaperEntry, "record_reply", record_after_wake)
+    monkeypatch.setattr(service, "_read_proportional", read_after_wake)
     result = service.decide(
         **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
     )
     if dispatch_delay == 600:
-        assert result["item"]["state"] == "blocked"
+        assert result["item"]["state"] == "actionable"
         assert result["item"]["reason"] == "late_dispatch_deadline"
+        assert result["item"]["approve_token"] != stock["approve_token"]
         assert sdk.writes == []
         return
     assert result["item"]["state"] == "filled"

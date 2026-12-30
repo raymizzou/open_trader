@@ -47,6 +47,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_facts import crypto_query_code, retained_bridge
+from .paper_store import execution_line
 
 HELD_EXIT_KELLY = "trend-v3-held-exit-kelly/v1"
 _DISCIPLINE_VERSION = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
@@ -717,6 +718,10 @@ def _position_attempts(db, positions, as_of, *, include_unreconciled_crypto=Fals
             continue
         plan = strict_json(row["body"])
         (line,) = [line for line in plan["lines"] if line["item"] == row["item"]]
+        execution = execution_line(db, plan, line, row)
+        if execution is None:
+            continue
+        _, line = execution
         if not filled and unreconciled_terminal and line["product"] != "crypto":
             continue
         key = fingerprint([line["account_identity"]] + [

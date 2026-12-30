@@ -499,12 +499,14 @@ class BridgeReplay(Replay):
         )
         inspection = service.inspect_report(DAY)
         self.plan = service._current(DAY)[0]
-        assert self.plan["lines"][0]["quantity"] == 300
+        assert self.plan["lines"][0]["approved_fraction"] == "0.02"
         [stock] = inspection["items"]
         request = request_for(stock, inspection)
-        assert service.decide(**request)["item"]["state"] == "active"
+        given = service.decide(**request)["item"]
+        assert (given["state"], given["quantity"]) == ("active", 300)
         assert service.decide(**request)["idempotent"]
         (submitted,) = sdk.writes
+        assert submitted["qty"] == 300
         assert clock.at.date() < OPEN.date()
         clock.at = OPEN + timedelta(seconds=1)
         sdk.snapshot_time = f"{DAY} 09:30:00"

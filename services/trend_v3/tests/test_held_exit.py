@@ -400,18 +400,26 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
     sdk = cn_sdk if cn else PlanningOpenD()
     clock, call = tab_cli(home, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
-    assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
-        (code, shares),
-    ]
-    clock.at += timedelta(seconds=1)
-    tab_record(home, "assistant", plan["display"], clock.at, phase="final_answer")
+    service = test_paper_entry.fixture_card_service(home, lambda: clock.at)
+    if retry_opening:
+        legacy, _ = test_paper_entry.seed_legacy_security_plan(service, DAY)
+        plan = paper_cli.public_plan(legacy)
+        assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
+            (code, shares),
+        ]
+        clock.at += timedelta(seconds=1)
+        tab_record(home, "assistant", plan["display"], clock.at, phase="final_answer")
     market_open = now.replace(hour=9, minute=30) if cn else OPEN
     clock.at = market_open + timedelta(seconds=1)
     sdk.snapshot_time = f"{DAY} 09:30:00"
-    tab_record(home, "user", "只确认第1项", clock.at)
-    assert call("approve", plan["id"]) == 0
-    capsys.readouterr()
+    if retry_opening:
+        tab_record(home, "user", "只确认第1项", clock.at)
+        assert call("approve", plan["id"]) == 0
+        capsys.readouterr()
+    else:
+        test_paper_entry.approve_fixture_security(service, DAY, code, shares)
     (opening,) = sdk.writes
+    assert (opening["code"], opening["qty"]) == (code, shares)
     sdk.history = [
         {
             **opening,

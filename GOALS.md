@@ -14,11 +14,11 @@
 
 ### 点了同意，委托就发出去
 
-- 指标：同意的开仓中，委托成功发出的比例。
-- 现状：10 次同意发出 8 笔，8 笔全部成交。没发出的 2 笔都在 12-15，一笔超出预算，一笔过了时限。12-28 和 12-29 是 7 次同意发出 7 笔。
+- 指标：同意的开仓中，委托成功发出的比例，以及第一次点同意就发出的比例。
+- 现状：10 次同意发出 8 笔，8 笔全部成交，第一次点同意就发出的也是 10 次里的 8 笔。没发出的 2 笔都在 12-15，一笔超出预算，一笔过了时限。12-28 和 12-29 是 7 次同意发出 7 笔。
 - 目标：100%。
 - 不能变差：没有授权的委托和重复的委托都是 0。
-- 测量方法：文末命令的 `approve` 行。
+- 测量方法：`approve` 按逐项同意回复计数，没发出且已清除批准的回复也进分母。`first_approve` 按日报日和开仓项目统计第一轮。旧记录没有轮次时使用该项第一条同意回复。两行都按对应回复的发出记录计数。
 
 ### 不下没同意过的单，也不重复下单
 
@@ -59,11 +59,19 @@ WITH item AS (
     max(planned AND (plan,item) IN (SELECT plan, item FROM sent)) carded
   FROM named GROUP BY day, market, code
 ), agreed AS (
-  SELECT p.report_day day, a.item, max(EXISTS (SELECT 1 FROM attempts t JOIN attempt_dispatches d USING (token)
-    WHERE t.plan=a.plan AND t.item=a.item AND d.submitted_at IS NOT NULL)) sent
-  FROM approvals a JOIN plans p ON p.id=a.plan
-  JOIN item i ON i.plan=a.plan AND i.item=a.item
-  WHERE a.quantity<>'0' AND p.report_day BETWEEN '2026-12-14' AND '2026-12-29' GROUP BY 1, 2
+  SELECT i.day, i.item,
+    row_number() OVER (
+      PARTITION BY i.day, i.item
+      ORDER BY julianday(r.body->>'at'), r.rowid
+    ) reply_number,
+    r.body->>'round' round,
+    EXISTS (SELECT 1 FROM attempts t JOIN attempt_dispatches d USING (token)
+      WHERE t.item=i.item AND d.event_id=r.event_id AND d.submitted_at IS NOT NULL) sent
+  FROM replies r JOIN json_each(r.body,'$.items') j
+  JOIN item i ON i.plan=r.plan AND i.item=j.value->>'item'
+  WHERE r.body->>'decision'='approve'
+    AND (j.value->>'approved_fraction' IS NOT NULL OR CAST(j.value->>'quantity' AS REAL)>0)
+    AND i.day BETWEEN '2026-12-14' AND '2026-12-29'
 ), orders AS (
   SELECT EXISTS (SELECT 1 FROM approvals a WHERE a.plan=t.plan AND a.item=t.item AND a.quantity<>'0') approved,
     EXISTS (SELECT 1 FROM danger_authorizations g WHERE g.token=t.token) standing,
@@ -76,6 +84,8 @@ SELECT 'card', sum(ok AND carded), sum(ok), NULL FROM daily
 UNION ALL SELECT 'unknown', sum(unknown AND NOT ok AND NOT held AND NOT settled), NULL, NULL FROM daily
 UNION ALL SELECT 'held', sum(held AND NOT ok), NULL, NULL FROM daily
 UNION ALL SELECT 'approve', sum(sent), count(*), NULL FROM agreed
+UNION ALL SELECT 'first_approve', sum(sent), count(*), NULL FROM agreed
+  WHERE reply_number=1 AND (round IS NULL OR round=0)
 UNION ALL SELECT 'orders', sum(approved), sum(standing AND NOT approved), sum(NOT approved AND NOT standing) FROM orders
 UNION ALL SELECT 'duplicate', sum(extra), NULL, NULL FROM orders;
 SQL

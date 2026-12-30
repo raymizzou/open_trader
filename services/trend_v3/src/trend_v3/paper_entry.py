@@ -45,14 +45,14 @@ from .paper_exit import (
     verified_crypto_flat_at,
 )
 from .paper_futu import (
+    FUTU_REASON_PATTERNS,
     BrokerUnavailable,
-    FutuFallbackExpired,
     MissedOpening,
     OrderPreflightRejected,
 )
 from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_hk_inverse import window_end as hk_inverse_window_end
-from .paper_public import WAVE_REASON
+from .paper_public import PAPER_REASONS, WAVE_REASON
 from .paper_risk import (
     Portfolio,
     PortfolioUnknown,
@@ -67,6 +67,7 @@ from .paper_risk import (
 from .paper_store import (
     DANGER_AUTHORIZATIONS,
     day_replacement_blocker,
+    execution_line,
     exit_receipt,
     has_danger_authorizations,
     prior_owner_matches,
@@ -180,8 +181,8 @@ def same_opening_approval_line(plan, line, source):
             for key in ("date", "owner", "session", "revision",
                         "report_version", "report_hash")
         )
-        and plan.get("account_scope", {}).get(line["account"])
-        == source.get("account_scope", {}).get(line["account"])
+        and plan.get("account_scope", {}).get(line.get("account"))
+        == source.get("account_scope", {}).get(line.get("account"))
         and any(
             {key: value for key, value in prior.items() if key != "observation_paths"}
             == {key: value for key, value in line.items() if key != "observation_paths"}
@@ -656,15 +657,15 @@ class PaperEntry:
         lines.extend(saved_exit_lines)
         if exit_only and not lines:
             raise ValueError("report date must match the current scheduled report")
-        scope = getattr(self.broker, "account_scope", dict)()
-        content["account_scope"] = (
-            {line["account"]: scope[line["account"]]
-             for line in lines if line["account"] in scope}
-            if lines else scope
-        )
+        bound_lines = [line for line in lines if "approved_fraction" not in line]
+        scope = getattr(self.broker, "account_scope", dict)() if bound_lines else {}
+        content["account_scope"] = {
+            line["account"]: scope[line["account"]]
+            for line in bound_lines if line["account"] in scope
+        }
         if preserved:
             frozen_scope = previous.get("account_scope", {})
-            for alias in {line["account"] for line in preserved}:
+            for alias in {line["account"] for line in preserved if "account" in line}:
                 if (
                     alias in content["account_scope"]
                     and content["account_scope"][alias] != frozen_scope.get(alias)
@@ -726,8 +727,10 @@ class PaperEntry:
         )
 
     def _freeze_plan_positions(self, plan, now):
-        lines = plan["lines"]
-        if lines and attempt_route_reader(self.broker) is not None:
+        lines = [line for line in plan["lines"] if "approved_fraction" not in line]
+        if not lines:
+            return
+        if attempt_route_reader(self.broker) is not None:
             active_routes = {
                 self.frozen_route_key(plan, line) for line in lines
             } - {None}
@@ -845,6 +848,8 @@ class PaperEntry:
     ):
         reservations = []
         for line in lines:
+            if "approved_fraction" in line:
+                continue
             item = line["item"]
             if item in decisions or now >= instant(line["closes_at"]):
                 continue
@@ -973,12 +978,18 @@ class PaperEntry:
         return plan, instant(row["created"])
 
     def size_candidates(self, store, rows, skipped, now, *, reservations=()):
+        proportional = [
+            row | {"item": fingerprint(row)[:24]}
+            for row in rows if "approved_fraction" in row
+        ]
+        rows = [row for row in rows if "approved_fraction" not in row]
         if not rows:
-            return []
+            return proportional
         accounts = {row["account"] for row in rows} | {
             line["account"] for line, _ in reservations
         }
         try:
+            closed = placed_exit_codes(store, self.session["date"])
             if hasattr(self.broker, "snapshot_for"):
                 portfolios, gaps = self.route_portfolios(store, accounts, now)
             else:
@@ -987,7 +998,7 @@ class PaperEntry:
                 gaps = {}
         except PortfolioUnknown as error:
             skipped.extend(candidate_gap(row, str(error)) for row in rows)
-            return []
+            return proportional
 
         for line, quantity in reservations:
             if (portfolio := portfolios.get(line["account"])) is not None:
@@ -996,7 +1007,6 @@ class PaperEntry:
                 except PortfolioUnknown as error:
                     gaps.update(dict.fromkeys(portfolio.accounts, str(error)))
 
-        closed = placed_exit_codes(store, self.session["date"])
         lines = []
         for row in rows:
             if reason := gaps.get(row["account"]):
@@ -1043,7 +1053,7 @@ class PaperEntry:
                 }
             )
             portfolio.reserve(row, quantity)
-        return lines
+        return proportional + lines
 
     def route_portfolios(self, store, required, now):
         try:
@@ -1174,6 +1184,12 @@ class PaperEntry:
             items = {line["item"]: line for line in plan["lines"]}
             decision = reply["decision"]
             selected = [item["item"] for item in reply["items"]]
+            if any("approved_fraction" in items.get(item, {}) for item in selected):
+                reason = "approval_requires_feishu"
+                return {
+                    "recorded": False, "reason": reason,
+                    "reason_text": PAPER_REASONS[reason],
+                }
             if decision in {"approve", "retry"}:
                 lines = [items[item] for item in selected if item in items]
                 openings = [
@@ -1441,7 +1457,8 @@ class PaperEntry:
         lines = [
             line
             for line in plan["lines"]
-            if (item is None or line["item"] == item)
+            if "approved_fraction" not in line
+            and (item is None or line["item"] == item)
             and (opening is None or instant(line["opens_at"]) == opening)
         ]
         return [
@@ -1451,6 +1468,69 @@ class PaperEntry:
             )
             for line in lines
         ]
+
+    def approve_proportional(self, store, plan, line, reply, execution, *, now):
+        """Check live evidence and commit a sizing decision without broker I/O."""
+        if self.check_plan is not None and not self.check_plan(plan):
+            return "report_revised_or_unverified"
+        if self.check_opening_lines is not None and not self.check_opening_lines(
+            plan, (line,),
+        ):
+            return "report_revised_or_unverified"
+        if self.allow_wave is not None and not self.allow_wave(plan, (line,)):
+            return WAVE_REASON
+        if self.attempt(store, line) is not None:
+            return "instrument_order_reconciliation_pending"
+        sized, scope, accounts = execution
+        try:
+            if line["code"] in placed_exit_codes(store, plan["date"]):
+                return "exit_same_session"
+            route = self.frozen_route_key(plan | {"account_scope": scope}, sized)
+            if route is None:
+                return "account_or_size_unverified"
+            portfolio = self.portfolio(store, now, accounts, route=route)
+            amount, reason = portfolio.quantity(sized)
+        except PortfolioUnknown as error:
+            return str(error)
+        if not amount:
+            return reason
+        token = "TV3" + fingerprint([self.economic_key(line), 1])[:25]
+        self.store_proportional_reply(store, plan, line, reply, amount=amount)
+        store.execute(
+            """INSERT INTO attempts
+               (token, economic_key, plan, item, quantity, number, state, reason)
+               VALUES (?, ?, ?, ?, ?, 1, 'unknown', 'awaiting_broker_receipt')""",
+            (token, self.economic_key(line), plan["id"], line["item"], str(amount)),
+        )
+        store.execute(
+            "INSERT INTO attempt_dispatches VALUES (?, ?, ?, NULL, ?)",
+            (token, "opening" if now < instant(line["opens_at"]) else "late",
+             reply["event_id"], sized["reference_price"]),
+        )
+        store.execute(
+            "INSERT INTO attempt_basis VALUES (?, ?, ?, ?, ?)",
+            (token, encode(scope), line["approved_fraction"],
+             sized["lot"], sized["multiplier"]),
+        )
+        return token, sized | {"quantity": amount}, amount
+
+    @staticmethod
+    def store_proportional_reply(store, plan, line, reply, *, amount=None):
+        if amount is not None and amount > 0:
+            (selection,) = reply["items"]
+            reply = reply | {"items": [selection | {"quantity": amount}]}
+        store.execute(
+            "INSERT INTO replies VALUES (?, ?, ?)",
+            (reply["event_id"], plan["id"], encode(reply)),
+        )
+        if amount is not None:
+            store.execute(
+                "INSERT INTO approvals VALUES (?, ?, ?, ?)",
+                (plan["id"], line["item"], str(amount), reply["at"]),
+            )
+        store.execute(
+            "DELETE FROM decisions WHERE plan=? AND item=?", (plan["id"], line["item"]),
+        )
 
     def submit_line(
         self, plan_id, line, now, retry, late_reply, *,
@@ -1953,17 +2033,17 @@ class PaperEntry:
                             None, 0, "exit_policy_unverified",
                         )
                         unsent_before_order = not submitting
-                    except FutuFallbackExpired:
-                        result = ("rejected", None, 0, expired)
                     except MissedOpening:
                         result = ("skipped", None, 0, expired)
                         unsent_before_order = True
                     except OrderPreflightRejected as error:
+                        unsent_before_order = not submitting
                         result = (
-                            "rejected" if submitting else "skipped",
+                            "skipped" if unsent_before_order else "rejected",
                             None, 0, error.reason,
                         )
-                        unsent_before_order = not submitting
+                        if not unsent_before_order and "approved_fraction" in line:
+                            result = ("unknown", None, None, error.reason)
                     except TimeoutError:
                         result = ("unknown", None, None, "broker_timeout")
                     except ConnectionError:
@@ -1979,6 +2059,11 @@ class PaperEntry:
                 # Reservation ended before the broker call. Preserve the reason
                 # as a decision without claiming that an order was attempted.
                 store.execute("DELETE FROM attempts WHERE token=?", (token,))
+                if "approved_fraction" in line:
+                    store.execute(
+                        "DELETE FROM approvals WHERE plan=? AND item=?",
+                        (plan_id, line["item"]),
+                    )
                 if retry or (
                     not immediate and mode == "opening" and result[3] == WAVE_REASON
                 ):
@@ -2090,7 +2175,11 @@ class PaperEntry:
                     store, plan, line
                 ):
                     continue
-                attempted_lines.append(line)
+                execution = execution_line(store, plan, line, attempt)
+                if execution is None:
+                    continue
+                execution_plan, line = execution
+                attempted_lines.append((execution_plan, line))
                 follow = attempt["state"] in {"active", "unknown"} or (
                     attempt["state"] == "filled" and attempt["reconciled"] is None
                 )
@@ -2102,15 +2191,26 @@ class PaperEntry:
                 ):
                     continue
                 dispatch = store.execute(
-                    "SELECT submitted_at FROM attempt_dispatches WHERE token=?",
+                    """SELECT d.submitted_at, r.body FROM attempt_dispatches d
+                       LEFT JOIN replies r USING (event_id) WHERE d.token=?""",
                     (attempt["token"],),
                 ).fetchone()
-                pending.append((line, dict(attempt), dispatch[0] if dispatch else None))
-        scopes = self.frozen_scopes_by_route((plan, line) for line, _, _ in pending)
+                submitted_at = dispatch[0] if dispatch else None
+                if (
+                    dispatch and dispatch[1] and submitted_at is None
+                    and "approved_fraction" in line
+                ):
+                    # A crash can leave the order without a local send timestamp.
+                    # The original approval still bounds the search for its token.
+                    submitted_at = json.loads(dispatch[1]).get("at")
+                pending.append((execution_plan, line, dict(attempt), submitted_at))
+        scopes = self.frozen_scopes_by_route(
+            (terms, line) for terms, line, _, _ in pending
+        )
         restored = {"": True}
         latest_scope = None
-        for line, snapshot, submitted_at in pending:
-            route = self.frozen_route_key(plan, line)
+        for terms, line, snapshot, submitted_at in pending:
+            route = self.frozen_route_key(terms, line)
             if route is None:
                 if _strict_scope:
                     raise BrokerUnavailable(
@@ -2152,11 +2252,12 @@ class PaperEntry:
                     self.reconcile_attempt(store, line, current, now, response)
         if isolate_routes and (plan["lines"] or items is not None):
             route_lines = attempted_lines or [
-                line for line in plan["lines"]
-                if items is None or line["item"] in items
+                (plan, line) for line in plan["lines"]
+                if "approved_fraction" not in line
+                and (items is None or line["item"] in items)
             ]
             active_routes = {
-                self.frozen_route_key(plan, line) for line in route_lines
+                self.frozen_route_key(terms, line) for terms, line in route_lines
             } - {None}
             self.freeze_positions(
                 self.clock() if self.clock else now, routes=active_routes
@@ -2165,11 +2266,13 @@ class PaperEntry:
             self.freeze_positions(self.clock() if self.clock else now)
         with transaction(self.database) as store:
             return [
-                self.attempt_outcome(store, line, attempt)
+                self.attempt_outcome(store, execution[1], attempt)
                 for line in plan["lines"]
                 if (attempt := self.attempt(store, line)) is not None
                 and (items is None or line["item"] in items)
                 and attempt["plan"] in self._attempt_plan_ids(store, plan, line)
+                and (execution := execution_line(store, plan, line, attempt))
+                is not None
             ]
 
     def reconcile_attempt(self, store, line, attempt, now, response):
@@ -2180,12 +2283,23 @@ class PaperEntry:
         previous = quantity_decimal(attempt["filled"])
         explicit_conflict = (
             isinstance(response, dict) and response.get("conflict") is True
+        ) or (
+            order_id is not None and attempt["order_id"] not in {None, order_id}
         )
         if state == "unknown" and not explicit_conflict:
+            if (
+                "approved_fraction" in line and order_id
+                and attempt["state"] in {"active", "unknown"}
+            ):
+                store.execute(
+                    """UPDATE attempts SET state='unknown',
+                       order_id=COALESCE(order_id, ?), reason=?
+                       WHERE token=?""",
+                    (order_id, reason, attempt["token"]),
+                )
             return
         conflicting = explicit_conflict or (
-            (attempt["order_id"] and attempt["order_id"] != order_id)
-            or filled < (previous or 0)
+            filled < (previous or 0)
             or (
                 attempt["reconciled"] is not None
                 and attempt["state"] in RETRYABLE | {"filled"}
@@ -2237,6 +2351,16 @@ class PaperEntry:
         if isinstance(response, dict) and ceiling is not None and ceiling > 0:
             state = response.get("state")
             order_id = response.get("id")
+            reason = response.get("reason")
+            safe_reason = (
+                reason if isinstance(reason, str) and (
+                    reason in FUTU_REASON_PATTERNS
+                    or reason == "futu_reason_unavailable"
+                ) else None
+            )
+            if state == "unknown" and (safe_reason or text(order_id)):
+                unknown_reason = safe_reason or "broker_receipt_unverified"
+                return "unknown", order_id, None, unknown_reason
             filled = response.get("filled")
             if not integer_only:
                 filled = quantity_decimal(filled)
@@ -2246,7 +2370,9 @@ class PaperEntry:
                 if state == "filled" and filled == ceiling:
                     return state, order_id, filled, None
                 if state in {"active", "cancelled", "rejected"} and filled < ceiling:
-                    return state, order_id, filled, state if state != "active" else None
+                    return state, order_id, filled, safe_reason or (
+                        state if state != "active" else None
+                    )
         return "unknown", None, None, "broker_receipt_unverified"
 
     @staticmethod
@@ -2323,17 +2449,19 @@ class PaperEntry:
 
     @staticmethod
     def outcome(line, state, filled=None, reason=None):
-        quantity = quantity_decimal(line["quantity"])
+        quantity = quantity_decimal(line.get("quantity"))
         filled = quantity_decimal(filled)
         return {
             "item": line["item"],
             "code": line["code"],
             "direction": line["direction"],
             **({"action": line["action"]} if "action" in line else {}),
-            "quantity": quantity_value(quantity),
+            "quantity": quantity_value(quantity) if quantity is not None else None,
             "state": state,
             "filled": quantity_value(filled) if filled is not None else None,
-            "remaining": remaining_quantity(quantity, filled),
+            "remaining": (
+                remaining_quantity(quantity, filled) if quantity is not None else None
+            ),
             "active": None if state == "unknown" else state == "active",
             "reason": reason,
         }
@@ -2362,7 +2490,10 @@ class PaperEntry:
             plan, _ = self.current(store, plan_id)
             if plan is None:
                 return []
-        return sorted({instant(line["opens_at"]) for line in plan["lines"]})
+        return sorted({
+            instant(line["opens_at"]) for line in plan["lines"]
+            if "approved_fraction" not in line
+        })
 
     def approved_openings(self, plan_id, *, now=None):
         with transaction(self.database) as store:
@@ -2372,6 +2503,8 @@ class PaperEntry:
             approvals = self.approvals(store, plan_id)
             openings = set()
             for line in plan["lines"]:
+                if "approved_fraction" in line:
+                    continue
                 approval = approvals.get(line["item"])
                 if (
                     approval is None
@@ -2478,8 +2611,17 @@ class PaperEntry:
                 for line in old_plan["lines"]
                 if line["item"] == attempt["item"]
             )
+            execution = execution_line(store, old_plan, line, attempt)
+            if execution is None:
+                results.append(self.public_outcome(self.outcome(
+                    line, "unknown", reason="approval_evidence_unavailable",
+                )))
+                pending_codes.add(line["code"])
+                continue
+            _, line = execution
             # Each row is one actual order, not cumulative fills collapsed by code.
             result = self.outcome(
+                line if "approved_fraction" in line else
                 {**line, "quantity": attempt["quantity"]},
                 attempt["state"], attempt["filled"], attempt["reason"],
             )
@@ -2577,27 +2719,38 @@ class PaperEntry:
             ],
         }
 
-    def freeze_positions(self, now, *, routes=None):
-        """Freeze attributed net positions from existing simulation account reads."""
+    def freeze_positions(self, now, *, routes=None, side=None):
+        """Freeze attributed positions. Return False for an unreadable route."""
         if not hasattr(self.broker, "snapshot"):
             return
         with transaction(self.database) as store:
-            history = list(
-                store.execute(
-                    "SELECT attempts.*, plans.body FROM attempts "
-                    "JOIN plans ON plans.id=attempts.plan"
+            history = []
+            for attempt in store.execute(
+                "SELECT attempts.*, plans.body FROM attempts "
+                "JOIN plans ON plans.id=attempts.plan"
+            ):
+                filled = quantity_decimal(attempt["filled"])
+                if not filled or filled < 0:
+                    continue
+                plan = json.loads(attempt["body"])
+                line = next(
+                    row for row in plan["lines"] if row["item"] == attempt["item"]
                 )
-            )
+                execution = execution_line(store, plan, line, attempt)
+                if execution is not None:
+                    history.append((execution, attempt, filled))
             previous = {
                 row["identity"]: json.loads(row["body"])
                 for row in store.execute("SELECT * FROM positions")
             }
         groups = {}
-        for attempt in history:
-            plan = json.loads(attempt["body"])
-            line = next(row for row in plan["lines"] if row["item"] == attempt["item"])
-            filled = quantity_decimal(attempt["filled"])
-            if not filled or filled < 0:
+        for (plan, line), attempt, filled in history:
+            route = self.frozen_route_key(plan, line)
+            invalid = route is None and not valid_frozen_account(plan, line)
+            if routes is not None and route not in routes and not invalid:
+                continue
+            expected = route or ("binance" if line["product"] == "crypto" else "futu")
+            if side is not None and expected != side:
                 continue
             key = fingerprint(
                 [
@@ -2619,18 +2772,6 @@ class PaperEntry:
                     "exit_kind": line.get("exit_kind"),
                 }
             )
-        if routes is not None:
-            groups = {
-                key: group for key, group in groups.items()
-                if (
-                    (route := self.frozen_route_key(group["plan"], group["line"]))
-                    in routes
-                    or (
-                        route is None
-                        and not valid_frozen_account(group["plan"], group["line"])
-                    )
-                )
-            }
         if not groups:
             return
         scopes = self.frozen_scopes_by_route(
@@ -2642,7 +2783,10 @@ class PaperEntry:
         for key, group in groups.items():
             line, attempts = group["line"], group["attempts"]
             route = self.frozen_route_key(group["plan"], line)
-            if route is not None and route not in accounts_by_route:
+            if route is None:
+                if side is not None and valid_frozen_account(group["plan"], line):
+                    accounts_by_route[None] = {}
+            elif route not in accounts_by_route:
                 try:
                     scope = scopes.get(route)
                     if scope is not None:
@@ -2836,6 +2980,7 @@ class PaperEntry:
                     "INSERT OR REPLACE INTO position_history VALUES (?, ?, ?)",
                     (key, body["as_of"], encode(body)),
                 )
+        return all(accounts_by_route.values()) if updates else None
 
     def record_manual_holdings(self, snapshot, reply, *, now):
         """Only the original tab's explicit structured user report is authority."""

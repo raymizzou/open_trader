@@ -1,18 +1,33 @@
 """Offline contracts for interactive approvals over retained report evidence."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from sqlite3 import connect
+from threading import Barrier, Event
+
 import pytest
 import test_paper_entry
 from test_paper_binance import demo_broker
-from test_paper_crypto_exec import demo_execution_http
+from test_paper_crypto_exec import demo_execution_http, position_bodies
 from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
 from test_paper_entry import (
     DAY,
     RELEASE,
     BridgeOpenD,
     PlanningOpenD,
+    frozen_bridge,
     paper_settings,
     previous_close_bridge,
+    private_input,
+    save_bridge_fixture,
 )
+
+from trend_v3.paper_store import execution_line, transaction
 
 delivery_host = test_paper_entry.delivery_host
 
@@ -129,6 +144,1049 @@ def request_for(item, inspection, action="approve"):
     }
 
 
+def test_disconnected_futu_stock_opening_card_uses_approved_fraction(tmp_path):
+    from trend_v3.interactive_notify import _build_feishu_card
+
+    class OfflineOpenD(PlanningOpenD):
+        called = False
+
+        def OpenQuoteContext(self, **kwargs):
+            self.called = True
+            raise OSError("fixture disconnected")
+
+        def OpenSecTradeContext(self, **kwargs):
+            self.called = True
+            raise OSError("fixture disconnected")
+
+    sdk = OfflineOpenD()
+    service, _, _ = approval_case(tmp_path, stock=True, sdk=sdk)
+    inspection = service.inspect_report(DAY, now=NOW)
+    [stock] = [item for item in inspection["items"] if item["report_code"] == "ABC"]
+    assert stock["state"] == "actionable"
+    assert stock["approve_token"]
+    assert not sdk.called
+    plan, _ = service._current(DAY)
+    [line] = [line for line in plan["lines"] if line["item"] == stock["item_id"]]
+    assert line["approved_fraction"] == "0.02"
+    assert {"quantity", "account", "reference_price"}.isdisjoint(line)
+    card = _build_feishu_card(
+        inspection | {"items": [stock]},
+        report_link="",
+        window_stage="preopen",
+    )
+    body = json.dumps(card, ensure_ascii=False)
+    assert "账户净资产的 2%" in body
+    assert "参考价" not in body
+    assert "数量" not in body
+    assert "程序暂不提醒平仓" not in body
+
+
+def test_collected_us_and_hk_etfs_reach_approval_cards_without_futu(
+    tmp_path, monkeypatch
+):
+    from trend_v3.interactive_notify import _build_feishu_card
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[1] / "report_entry")
+    )
+    from build_input import freeze_observations
+
+    root, _, _, revision, selection = frozen_bridge(
+        tmp_path,
+        [("FBTC", "US", "qualified"), ("2800.HK", "HK", "qualified")],
+        instrument_names={
+            "FBTC": "Fidelity Wise Origin Bitcoin Fund",
+            "2800.HK": "盈富基金",
+        },
+        cutoff_at=NOW,
+        products={"FBTC": "ETF", "2800.HK": "ETF"},
+    )
+    projection = json.loads((revision / "reader-projection.json").read_bytes())
+    [group] = projection["long"]
+    coverage = {"state": "complete", "instrument_ids": []}
+    projection["collection"]["evidence"]["/long/0/coverage"] = {
+        "state": "verified",
+        "value": coverage,
+    }
+    for asset in group["direct"]:
+        asset.update(direct_verified=True, data_date=test_paper_entry.DATA_DAY)
+        coverage["instrument_ids"].append(asset["instrument_id"])
+    native = revision / "bridge-fixture-native.json"
+    selection.setdefault("sources", {})["bridge-fixture-native"] = native.name
+    selection.setdefault("source_sha256", {})["bridge-fixture-native"] = sha256(
+        native.read_bytes()
+    ).hexdigest()
+    save_bridge_fixture(revision, projection, selection)
+    private_input(revision, "selection-draft.json", selection)
+    component = private_input(
+        revision,
+        "commissioned-component-scores.json",
+        {
+            "schema": "private-visual-observations/v1",
+            "board_version": projection["board_version"],
+            "records": [
+                {
+                    "state": "verified",
+                    "source": "fixture collection frame",
+                    "group": group["name"],
+                    "direction": "long",
+                    "report_date": DAY,
+                    "identity": asset["instrument_id"],
+                    "data_date": asset["data_date"],
+                    "code": asset["code"],
+                    "market": asset["market"],
+                    "instrument_type": "ETF",
+                    "class_page_strength": 85,
+                    "class_page_version": "fixture-component-edition",
+                }
+                for asset in group["direct"]
+            ],
+        },
+    )
+    selection["daily_bridge"] = freeze_observations(
+        revision,
+        projection,
+        selection,
+        visual_paths=(component,),
+    )
+    observations = selection["daily_bridge"]["observations"]
+    assert {row["code"]: row["state"] for row in observations} == {
+        "FBTC": "qualified",
+        "2800.HK": "qualified",
+    }, [
+        (row["code"], row["missing_fields"], row["negative_fields"])
+        for row in observations
+    ]
+    save_bridge_fixture(revision, projection, selection)
+
+    sdk = PlanningOpenD()
+    service, _, _ = approval_case(tmp_path, sdk=sdk, root=root)
+    inspection = service.inspect_report(DAY)
+    assert {
+        item["code"] for item in inspection["items"] if item.get("approve_token")
+    } == {
+        "US.FBTC",
+        "HK.02800",
+    }
+    card = _build_feishu_card(inspection, report_link="", window_stage="execution")
+    assert json.dumps(card, ensure_ascii=False).count("程序暂不提醒平仓") == 2
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+
+
+def test_proportional_click_reissues_only_known_unsent_and_sizes_when_clicked(tmp_path):
+    class QuoteChangingOpenD(PlanningOpenD):
+        price = None
+        database = None
+
+        def get_market_snapshot(self, **kwargs):
+            status, rows = super().get_market_snapshot(**kwargs)
+            return status, [row | {"last_price": self.price} for row in rows]
+
+        def place_order(self, **kwargs):
+            with connect(self.database) as ledger:
+                reservation = ledger.execute(
+                    "SELECT state, quantity FROM attempts WHERE token=?",
+                    (kwargs["remark"],),
+                ).fetchone()
+                assert reservation == ("unknown", "50")
+            return super().place_order(**kwargs)
+
+    sdk = QuoteChangingOpenD()
+    service, _, _ = approval_case(tmp_path, stock=True, sdk=sdk)
+    sdk.database = service.database
+    inspection = service.inspect_report(DAY, now=NOW)
+    [stock] = [item for item in inspection["items"] if item["report_code"] == "ABC"]
+    first = request_for(stock, inspection)
+    result = service.decide(**first, now=NOW)
+    assert result["item"]["reason"] == "reference_price_unverified"
+    assert sdk.writes == []
+    second = request_for(result["item"], inspection)
+    assert second["signature"] != first["signature"]
+
+    result = service.decide(**second, now=NOW)
+    assert result["item"]["reason"] == "reference_price_unverified"
+    third = request_for(result["item"], inspection)
+    assert len({first["signature"], second["signature"], third["signature"]}) == 3
+    assert sdk.writes == []
+
+    sdk.price = "40"
+    restarted = type(service)(
+        service.config,
+        service.signer,
+        broker_factory=service.broker_factory,
+        clock=lambda: NOW,
+    )
+    assert restarted.decide(**first, now=NOW)["idempotent"]
+    assert restarted.decide(**second, now=NOW)["idempotent"]
+    assert sdk.writes == []
+    accepted = restarted.decide(**third, now=NOW)["item"]
+    assert accepted["quantity"] == 50
+    assert accepted["state"] == "active"
+    assert restarted.decide(**third, now=NOW)["idempotent"]
+    [order] = sdk.writes
+    assert (order["code"], order["qty"], order["trd_side"]) == ("US.ABC", 50, "BUY")
+
+
+@pytest.mark.parametrize(
+    ("result", "state_text", "reason_text"),
+    [
+        ("FAILED", "富途拒单", "富途提示资金不足"),
+        ("SUBMIT_FAILED", "富途拒单", "富途提示资金不足"),
+        ("TIMEOUT", "结果待核", "富途提示资金不足"),
+        ("timeout-wrong-identity", "结果待核", "富途未说明可识别的原因"),
+        ("timeout-query", "结果待核", "富途提示资金不足"),
+        ("error-only", "结果待核", "富途提示不能做空"),
+        ("id-only", "结果待核", "富途未说明可识别的原因"),
+        ("blank-query", "结果待核", "富途提示资金不足"),
+        ("wrong-identity", "结果待核", "富途未说明可识别的原因"),
+        ("failed-with-fill", "结果待核", "富途未说明可识别的原因"),
+    ],
+)
+def test_proportional_order_result_requires_matching_zero_fill_rejection(
+    tmp_path,
+    result,
+    state_text,
+    reason_text,
+):
+    class RejectedOpenD(PlanningOpenD):
+        def place_order(self, **order):
+            self.writes.append(order)
+            if result == "error-only":
+                return -1, "不能做空\naccount fixture-private"
+            if result == "timeout-query":
+                return -1, "fixture lost response"
+            if result == "id-only":
+                return 0, [{"order_id": "paper-a"}]
+            fields = {key: val for key, val in order.items() if key != "acc_id"}
+            if result == "blank-query":
+                blank = dict.fromkeys(fields | {"order_status": None}, float("nan"))
+                return 0, [blank | {"order_id": "paper-a", "trd_env": "SIMULATE"}]
+            return 0, [
+                fields
+                | ({"acc_id": 43} if result.endswith("wrong-identity") else {})
+                | {
+                    "order_id": "paper-a",
+                    "order_status": "FAILED"
+                    if result in {"wrong-identity", "failed-with-fill"}
+                    else "TIMEOUT" if result == "timeout-wrong-identity" else result,
+                    "dealt_qty": 1 if result == "failed-with-fill" else 0,
+                    "last_err_msg": "资金不足\naccount fixture-private",
+                }
+            ]
+
+    sdk = RejectedOpenD()
+    service, _, _ = approval_case(tmp_path, stock=True, sdk=sdk)
+    inspection = service.inspect_report(DAY, now=NOW)
+    stock = next(item for item in inspection["items"] if item["report_code"] == "ABC")
+    request = request_for(stock, inspection)
+    item = service.decide(**request, now=NOW)["item"]
+    if result in {"timeout-query", "blank-query"}:
+        fields = {key: val for key, val in sdk.writes[0].items() if key != "acc_id"}
+        sdk.history = [fields | {
+            "order_id": "paper-a", "order_status": "TIMEOUT", "dealt_qty": 0,
+            "last_err_msg": "资金不足\naccount fixture-private",
+        }]
+        assert service.reconcile_active_orders(DAY, now=NOW)
+        item = next(row for row in service.inspect_report(DAY, now=NOW)["items"]
+                    if row["report_code"] == "ABC")
+    assert item["state_text"] == state_text
+    assert item["reason_text"] == reason_text
+    receipt_query = "SELECT state, order_id FROM attempts"
+    with closing(connect(service.database)) as ledger:
+        (receipt,) = ledger.execute(receipt_query).fetchall()
+    if result in {"TIMEOUT", "timeout-query", "blank-query"}:
+        assert receipt == ("unknown", "paper-a")
+    if result == "timeout-wrong-identity":
+        assert receipt == ("unknown", None)
+    assert "fixture-private" not in str(item)
+    assert b"fixture-private" not in service.database.read_bytes()
+    assert "approve_token" not in item
+    assert service.decide(**request, now=NOW)["idempotent"]
+    if result == "blank-query":
+        filled = sdk.history[0] | {
+            "order_status": "FILLED_ALL", "dealt_qty": 100, "dealt_avg_price": "20",
+        }
+        for order_id, state in [("paper-b", "unknown"), ("paper-a", "filled")]:
+            sdk.history = [filled | {"order_id": order_id}]
+            close = datetime.fromisoformat(stock["closes_at"])
+            service.reconcile_active_orders(DAY, now=close)
+            with closing(connect(service.database)) as ledger:
+                assert ledger.execute(receipt_query).fetchone() == (state, "paper-a")
+    assert len(sdk.writes) == 1
+
+
+def proportional_stock_case(tmp_path, sdk, codes=("ABC",), *, direction="long"):
+    root, *_ = frozen_bridge(
+        tmp_path,
+        [(code, "US", "qualified") for code in codes],
+        cutoff_at=NOW,
+        direction=direction,
+    )
+    service, _, _ = approval_case(tmp_path, sdk=sdk, root=root)
+    inspection = service.inspect_report(DAY)
+    items = {item["report_code"]: item for item in inspection["items"]}
+    return service, inspection, items
+
+
+def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
+    class RejectedOpenD(PlanningOpenD):
+        def place_order(self, **order):
+            if self.writes:
+                return super().place_order(**order)
+            self.writes.append(order)
+            self.rejected = order | {
+                "order_id": "rejected-a", "order_status": "SUBMIT_FAILED",
+                "dealt_qty": 0, "last_err_msg": "资金不足",
+            }
+            return 0, [self.rejected]
+
+        def order_list_query(self, **params):
+            status, rows = super().order_list_query(**params)
+            return status, rows + ([self.rejected] if self.writes else [])
+
+    sdk = RejectedOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    first = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert first["state_text"] == "富途拒单"
+    assert sdk.rejected["price"] == 0
+    second = service.decide(**request_for(items["XYZ"], inspection))["item"]
+    assert second["state"] == "active"
+    assert [(row["code"], row["qty"]) for row in sdk.writes] == [
+        ("US.ABC", 100), ("US.XYZ", 100),
+    ]
+
+
+@pytest.mark.parametrize(("status", "cash"), [
+    (None, "2000"), ("SUBMITTED", "2000"),
+    ("TIMEOUT", "2000"), ("TIMEOUT", "4000"), ("blank", "2000"), ("blank", "4000"),
+    ("unmatched", "4000"),
+])
+def test_pending_stock_cash_reservations(tmp_path, status, cash):
+    class UnknownOpenD(PlanningOpenD):
+        working = None
+
+        def accinfo_query(self, **params):
+            status, rows = super().accinfo_query(**params)
+            return status, [row | {"available_funds": cash} for row in rows]
+
+        def place_order(self, **order):
+            self.writes.append(order)
+            if not status:
+                return -1, "lost response"
+            if status in {"blank", "unmatched"} and len(self.writes) == 1:
+                return 0, [{"order_id": "paper-a", "order_status": float("nan")}]
+            return 0, [self.order_list_query()[1][0] | order]
+
+        def order_list_query(self, **params):
+            if not status or not self.writes:
+                return 0, []
+            first = self.writes[0]
+            order_status, dealt = self.working or (
+                status if status == "SUBMITTED" else "TIMEOUT", 0,
+            )
+            return 0, [first | {
+                "order_status": order_status,
+                "remark": "foreign" if status == "unmatched" else first["remark"],
+                "order_id": "paper-a", "dealt_qty": dealt, "currency": "USD",
+            }]
+
+    sdk = UnknownOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    request = request_for(items["ABC"], inspection)
+    first = service.decide(**request)["item"]
+    assert first["state"] == ("active" if status == "SUBMITTED" else "unknown")
+    assert "approve_token" not in first and service.decide(**request)["idempotent"]
+    second = service.decide(**request_for(items["XYZ"], inspection))["item"]
+    if status == "unmatched":
+        assert second["reason"] == "portfolio_exposure_unverified"
+        assert len(sdk.writes) == 1
+    elif status == "SUBMITTED" or cash == "4000":
+        assert second["quantity"] == 100
+        assert [row["code"] for row in sdk.writes] == ["US.ABC", "US.XYZ"]
+    else:
+        assert second["reason"] == "approved_size_exceeds_available_funds"
+        assert second["state"] == "actionable" and len(sdk.writes) == 1
+    if (status, cash) == ("blank", "2000"):
+        plan, _ = service._current(DAY)
+        line = plan["lines"][0]
+        with (
+            service._live({"date": DAY}, DAY) as entry,
+            transaction(service.database) as db,
+        ):
+            _, sized = execution_line(db, plan, line, entry.attempt(db, line))
+            close = datetime.fromisoformat(line["closes_at"])
+            before = entry.portfolio(db, close - timedelta(seconds=1))
+            after = entry.portfolio(db, close)
+            account = sized["account"]
+            assert before.cash[account] == 0 and before.quantity(sized)[0] == 0
+            assert (after.cash[account], after.gross[account]) == (2000, 0)
+            assert after.quantity(sized | {"code": "US.XYZ"}) == (100, None)
+            pending = (0, "instrument_order_reconciliation_pending")
+            tomorrow = close + timedelta(days=1)
+            fresh = sized | {"session_date": tomorrow.date().isoformat()}
+            assert entry.attempt(db, fresh) is None
+            for broker_status, filled, gross in [
+                ("SUBMITTED", 0, 2000), ("FILLED_PART", 40, 1200),
+            ]:
+                sdk.working = broker_status, filled
+                working = entry.portfolio(db, tomorrow)
+                assert working.gross[account] == gross and working.cash[account] == 2000
+                assert working.quantity(fresh) == (0, "instrument_working_order")
+            assert after.quantity(sized) == pending
+            sdk.order_list_query = lambda **_: (0, [])
+            assert entry.portfolio(db, tomorrow).quantity(fresh) == pending
+            assert entry.attempt(db, line)["state"] == "unknown"
+            assert len(sdk.writes) == 1
+
+
+@pytest.mark.parametrize("reply_type", ["approve", "retry"])
+def test_text_cannot_authorize_proportional_stock(tmp_path, reply_type):
+    from trend_v3.paper_authority import reply_from_text
+    from trend_v3.paper_entry import PaperEntry
+
+    sdk = PlanningOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    plan, _ = service._current(DAY)
+    scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+    item = items["ABC"]["item_id"]
+    content = f"模拟批准 {plan['id']} {item}"
+    if reply_type == "retry":
+        content = f"模拟重试 {plan['id']} {item} 100 TV3{'1' * 25}"
+    reply = reply_from_text(content, plan, scope, "fixture-text", NOW, NOW)
+    entry = PaperEntry(
+        service.database,
+        service._entry(scope, DAY).broker,
+        scope,
+        verify_reply=lambda candidate: candidate == reply,
+    )
+    result = entry.record_reply(inspection["plan_id"], reply, now=NOW)
+    assert result["recorded"] is False
+    assert result["reason_text"] == "请在飞书卡片上点同意"
+    with closing(connect(service.database)) as ledger:
+        assert ledger.execute("SELECT COUNT(*) FROM approvals").fetchone() == (0,)
+        assert ledger.execute("SELECT COUNT(*) FROM attempts").fetchone() == (0,)
+    assert sdk.writes == []
+
+
+def test_text_confirm_all_in_mixed_plan_only_authorizes_text_items(tmp_path):
+    from trend_v3.paper_authority import reply_from_text
+    from trend_v3.paper_entry import PaperEntry
+    from trend_v3.paper_store import readonly_store
+
+    sdk = PlanningOpenD()
+    service, _, _ = approval_case(tmp_path, stock=True, sdk=sdk)
+    inspection = service.inspect_report(DAY)
+    plan, _ = service._current(DAY)
+    scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+    [crypto] = [line["item"] for line in plan["lines"] if line["product"] == "crypto"]
+    assert any("approved_fraction" in line for line in plan["lines"])
+    reply = reply_from_text(
+        f"模拟批准 {plan['id']} 全部", plan, scope, "fixture-mixed-text", NOW, NOW,
+    )
+    assert [row["item"] for row in reply["items"]] == [crypto]
+    reply["late_timing_disclosed"] = True
+    entry = PaperEntry(
+        service.database, service._entry(scope, DAY).broker, scope,
+        verify_reply=lambda candidate: candidate == reply,
+    )
+    assert entry.record_reply(inspection["plan_id"], reply, now=NOW)["recorded"]
+    with readonly_store(service.database) as db:
+        assert [row[0] for row in db.execute("SELECT item FROM approvals")] == [crypto]
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("blocker", ["long-position", "working-order", "unknown-order"])
+def test_stock_short_does_not_sell_when_same_symbol_is_already_busy(tmp_path, blocker):
+    class BusySDK(PlanningOpenD):
+        def order_list_query(self, **params):
+            if blocker == "working-order":
+                return 0, [
+                    {
+                        "code": "US.ABC",
+                        "currency": "USD",
+                        "qty": 1,
+                        "dealt_qty": 0,
+                        "price": "20",
+                        "order_id": "external",
+                        "order_status": "SUBMITTED",
+                    }
+                ]
+            return super().order_list_query(**params)
+
+        def place_order(self, **order):
+            self.writes.append(order)
+            return -1, "fixture lost response"
+
+    sdk = BusySDK()
+    if blocker == "long-position":
+        sdk.positions = [
+            {
+                "acc_id": 42,
+                "code": "US.ABC",
+                "currency": "USD",
+                "qty": 1,
+                "market_val": "0",
+                "position_side": "LONG",
+            }
+        ]
+    service, inspection, items = proportional_stock_case(
+        tmp_path, sdk, direction="short"
+    )
+    request = request_for(items["ABC"], inspection)
+    if blocker == "unknown-order":
+        # Carry a prior-day unknown order across the next day's plan. That avoids
+        # exercising only the same click's replay check.
+        with closing(connect(service.database)) as ledger:
+            current_id = inspection["plan_id"]
+            body, created = ledger.execute(
+                "SELECT body, created FROM plans WHERE id=?",
+                (current_id,),
+            ).fetchone()
+            prior = json.loads(body)
+            [line] = prior["lines"]
+            line.update(
+                account="paper-us",
+                lot=1,
+                multiplier="1",
+                reference_price="20",
+                quantity=100,
+                session_date="2026-11-23",
+            )
+            line.pop("approved_fraction")
+            from trend_v3.paper_entry import PaperEntry
+            from trend_v3.paper_futu import FutuPaperBroker
+
+            line["account_identity"] = FutuPaperBroker.account_identity(
+                {
+                    "id": 42,
+                    "trade_market": "US",
+                }
+            )
+            ledger.execute(
+                "INSERT INTO plans VALUES (?, ?, ?, ?)",
+                ("prior", "2026-11-23", json.dumps(prior), created),
+            )
+            ledger.execute(
+                """INSERT INTO attempts
+                (token, economic_key, plan, item, quantity, number, state, reason)
+                VALUES (?, ?, 'prior', ?, '100', 1, 'unknown', 'broker_timeout')""",
+                ("prior-token", PaperEntry.economic_key(line), line["item"]),
+            )
+            ledger.commit()
+    item = service.decide(**request)["item"]
+    expected = {
+        "long-position": "instrument_position",
+        "working-order": "instrument_working_order",
+        "unknown-order": "instrument_order_reconciliation_pending",
+    }
+    assert item["reason"] == expected[blocker]
+    assert item["reason_text"]
+    assert item["approve_token"] != request["signature"]
+    assert sdk.writes == []
+
+
+def test_simultaneous_stock_clicks_cannot_both_spend_same_cash(tmp_path):
+    class LimitedCashSDK(PlanningOpenD):
+        def accinfo_query(self, **params):
+            status, rows = super().accinfo_query(**params)
+            return status, [row | {"available_funds": "2000"} for row in rows]
+
+    sdk = LimitedCashSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    start = Barrier(2, timeout=5)
+
+    def click(item):
+        start.wait()
+        return service.decide(**request_for(item, inspection))["item"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(click, item) for item in items.values()]
+        by_state = {item["state"]: item for item in (r.result(5) for r in results)}
+    [order] = sdk.writes
+    assert (by_state["active"]["code"], by_state["active"]["quantity"]) == (
+        order["code"],
+        100,
+    )
+    assert by_state["actionable"]["code"] != order["code"]
+    assert by_state["actionable"]["reason_text"]
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_stock_approval_rereads_if_ledger_changes_during_broker_read(
+    tmp_path, repeated
+):
+    class ChangingSDK(PlanningOpenD):
+        quote_reads = 0
+
+        def get_market_snapshot(self, **params):
+            self.quote_reads += 1
+            if self.quote_reads == 1 or repeated:
+                # A different connection commits while the SDK read is running.
+                with closing(connect(service.database, timeout=1)) as ledger:
+                    ledger.execute(
+                        "INSERT INTO positions VALUES (?, '{}')",
+                        (f"fixture-change-{self.quote_reads}",),
+                    )
+                    ledger.commit()
+            _, rows = super().get_market_snapshot(**params)
+            price = "20" if self.quote_reads == 1 else "50"
+            return 0, [row | {"last_price": price} for row in rows]
+
+    sdk = ChangingSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    item = service.decide(**request_for(items["ABC"], inspection))["item"]
+    if repeated:
+        assert sdk.quote_reads == 3
+        assert item["reason"] == "approval_ledger_changed"
+        assert item["reason_text"] and sdk.writes == []
+    else:
+        assert sdk.quote_reads == 2
+        [order] = sdk.writes
+        assert (item["quantity"], order["qty"]) == (40, 40)
+
+
+@pytest.mark.parametrize("where", ["before-send", "during-send"])
+def test_interrupted_stock_approval_is_unknown_after_restart(
+    tmp_path, monkeypatch, where
+):
+    from trend_v3.paper_entry import PaperEntry
+
+    class Interrupted(BaseException):
+        pass
+
+    class InterruptedSDK(PlanningOpenD):
+        def place_order(self, **order):
+            self.writes.append(order)
+            raise Interrupted
+
+    sdk = InterruptedSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    request = request_for(items["ABC"], inspection)
+
+    def interrupted(*args, **kwargs):
+        raise Interrupted
+
+    with monkeypatch.context() as scoped:
+        if where == "before-send":
+            scoped.setattr(PaperEntry, "send", interrupted)
+        with pytest.raises(Interrupted):
+            service.decide(**request)
+    restarted = type(service)(
+        service.config,
+        service.signer,
+        broker_factory=service.broker_factory,
+        clock=lambda: NOW,
+    )
+    [item] = restarted.inspect_report(DAY)["items"]
+    assert item["state_text"] == "结果待核"
+    assert "approve_token" not in item
+    assert restarted.decide(**request)["idempotent"]
+    assert len(sdk.writes) == (where == "during-send")
+
+
+def test_late_stock_quote_cannot_write_after_deadline(tmp_path, monkeypatch):
+    from trend_v3 import paper_approval
+
+    entered, release, closed = Event(), Event(), Event()
+
+    class StalledSDK(PlanningOpenD):
+        def get_market_snapshot(self, **params):
+            entered.set()
+            assert release.wait(5)
+            return super().get_market_snapshot(**params)
+
+        def close(self):
+            if entered.is_set():
+                closed.set()
+
+    sdk = StalledSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    request = request_for(items["ABC"], inspection)
+    monkeypatch.setattr(paper_approval, "APPROVAL_READ_SECONDS", 0.3)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        clicking = pool.submit(service.decide, **request)
+        try:
+            assert entered.wait(3)
+            with closing(connect(service.database, timeout=0.2)) as ledger:
+                ledger.execute("INSERT INTO positions VALUES ('other-writer', '{}')")
+                ledger.commit()
+            item = clicking.result(3)["item"]
+            assert item["reason"] == "approval_read_timeout"
+            assert item["approve_token"] != request["signature"]
+            assert sdk.writes == []
+        finally:
+            release.set()
+    assert closed.wait(3)
+    assert sdk.writes == []
+    with closing(connect(service.database)) as ledger:
+        assert ledger.execute("SELECT COUNT(*) FROM attempts").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(("message", "reason"), [
+    ("不支持市价单", "market_order_unsupported"),
+    ("市价单提交超时，暂不支持查询", "futu_reason_unavailable"),
+    ("市价单：该股票不支持卖空", "futu_cannot_short"),
+])
+def test_stock_market_order_refusal_ends_round_without_a_second_order(
+    tmp_path, message, reason,
+):
+    from trend_v3.interactive_notify import _build_feishu_card
+
+    class RefusingSDK(PlanningOpenD):
+        def place_order(self, **order):
+            self.writes.append(order)
+            return -1, message
+
+    sdk = RefusingSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    request = request_for(items["ABC"], inspection)
+    item = service.decide(**request)["item"]
+    assert (item["state"], item["reason"]) == ("unknown", reason)
+    assert item["submitted_at"] and not {"approve_token", "deny_token"} & item.keys()
+    card = _build_feishu_card(
+        service.inspect_report(DAY), report_link="", window_stage="execution",
+    )
+    assert "结果待核" in str(card) and item["reason_text"] in str(card)
+    assert service.decide(**request)["idempotent"]
+    assert [order["order_type"] for order in sdk.writes] == ["MARKET"]
+    with closing(connect(service.database)) as ledger:
+        assert ledger.execute("SELECT state, reason FROM attempts").fetchall() == [
+            ("unknown", reason),
+        ]
+
+
+def test_preopen_stock_short_uses_latest_price_and_sell_direction(tmp_path):
+    from trend_v3.interactive_notify import _build_feishu_card
+
+    class PreopenSDK(PlanningOpenD):
+        account_reads = 0
+
+        def get_acc_list(self):
+            self.account_reads += 1
+            return super().get_acc_list()
+
+        def get_market_state(self, *, code_list):
+            return 0, [{"code": code_list[0], "market_state": "CLOSED"}]
+
+        def get_market_snapshot(self, **params):
+            status, rows = super().get_market_snapshot(**params)
+            return status, [row | {"last_price": "40"} for row in rows]
+
+        def place_order(self, **order):
+            self.account_reads_at_order = self.account_reads
+            return super().place_order(**order)
+
+    sdk = PreopenSDK()
+    service, inspection, items = proportional_stock_case(
+        tmp_path, sdk, direction="short"
+    )
+    assert items["ABC"]["state"] == "actionable" and items["ABC"]["is_preopen"]
+    card = _build_feishu_card(inspection, report_link="", window_stage="execution")
+    assert "程序暂不提醒平仓" in json.dumps(card, ensure_ascii=False)
+    assert sdk.writes == []
+    stock = service.decide(**request_for(items["ABC"], inspection))["item"]
+    [order] = sdk.writes
+    assert (order["qty"], order["trd_side"], stock["state"]) == (50, "SELL", "active")
+    assert sdk.account_reads_at_order == 1
+
+
+def test_two_identical_stock_failures_replace_feishu_buttons(tmp_path):
+    from test_interactive_notify import CardHTTP, make_notifier
+
+    class MissingQuote(PlanningOpenD):
+        def get_market_snapshot(self, **params):
+            return 0, []
+
+    def approve_signatures(card):
+        if isinstance(card, list):
+            return [value for entry in card for value in approve_signatures(entry)]
+        if not isinstance(card, dict):
+            return []
+        if card.get("action") == "approve" and "signature" in card:
+            return [card["signature"]]
+        return [value for entry in card.values() for value in approve_signatures(entry)]
+
+    sdk = MissingQuote()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    feishu = CardHTTP()
+    notifier = make_notifier(tmp_path, feishu, request_json=feishu.request)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
+    [first] = approve_signatures(json.loads(feishu.messages[0]["content"]))
+    request = request_for(items["ABC"], inspection)
+    assert request["signature"] == first
+    for count in (1, 2):
+        failed = service.decide(**request)["item"]
+        assert failed["reason"] == "reference_price_unverified"
+        latest = service.inspect_report(DAY)
+        notifier.notify_if_needed(latest, now=NOW)
+        assert len(feishu.patches) == count
+        message, card = feishu.patches[-1]
+        [signature] = approve_signatures(card)
+        assert message == "om_1" and signature == failed["approve_token"]
+        assert signature != request["signature"]
+        request = request_for(failed, latest)
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("ack", ["id-only", "error-only"])
+@pytest.mark.parametrize(
+    "receipt", ["SUBMITTED", "FILLED_PART", "FILLED_ALL", "SUBMIT_FAILED"],
+)
+def test_stock_readback_after_restart_uses_the_committed_execution_basis(
+    tmp_path, ack, receipt,
+):
+    class DelayedReceiptSDK(PlanningOpenD):
+        def place_order(self, **order):
+            self.writes.append(order)
+            if ack == "id-only":
+                return 0, [{"order_id": "stock-attempt"}]
+            return -1, "synthetic lost response"
+
+    sdk = DelayedReceiptSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    request = request_for(items["ABC"], inspection)
+    initial = service.decide(**request)["item"]
+    assert initial["state"] == "unknown" and "approve_token" not in initial
+    restarted = type(service)(
+        service.config, service.signer, broker_factory=service.broker_factory,
+        clock=lambda: NOW,
+    )
+    assert not restarted.reconcile_active_orders(DAY)
+    assert restarted.decide(**request)["idempotent"]
+    assert not restarted.reconcile_active_orders(DAY)
+    [pending] = restarted.inspect_report(DAY)["items"]
+    assert pending["state"] == "unknown" and "approve_token" not in pending
+    [order] = sdk.writes
+    filled = {"FILLED_PART": 40, "FILLED_ALL": 100}.get(receipt, 0)
+    sdk.history = [order | {
+        "order_id": "stock-attempt", "order_status": receipt, "dealt_qty": filled,
+        "dealt_avg_price": "20", "last_err_msg": "资金不足 fixture-private",
+    }]
+    if filled:
+        sdk.positions = [{
+            "acc_id": 42, "code": "US.ABC", "currency": "USD", "qty": filled,
+            "market_val": str(20 * filled), "nominal_price": "20",
+            "cost_price": "20", "cost_price_valid": True, "unrealized_pl": "0",
+        }]
+    assert restarted.reconcile_active_orders(DAY)
+    [result] = restarted.inspect_report(DAY)["items"]
+    expected = {
+        "SUBMITTED": "active", "FILLED_PART": "active", "FILLED_ALL": "filled",
+        "SUBMIT_FAILED": "failed",
+    }
+    assert result["state"] == expected[receipt]
+    assert (result["quantity"], result["filled"], result["order_id"]) == (
+        100, str(filled), "stock-attempt",
+    )
+    assert "approve_token" not in result
+    if receipt == "SUBMIT_FAILED":
+        assert result["state_text"] == "富途拒单"
+        assert result["reason_text"] == "富途提示资金不足"
+    elif filled:
+        assert result["avg_fill_price"] == "20"
+    assert sdk.writes == [order]
+    assert b"fixture-private" not in restarted.database.read_bytes()
+
+
+def test_execution_reader_accepts_existing_schema_without_proportional_basis(tmp_path):
+    from trend_v3.kelly_paper_source import read_execution
+    from trend_v3.paper_store import transaction
+
+    tmp_path.chmod(0o700)
+    database = tmp_path / "state.sqlite3"
+    with transaction(database) as store:
+        store.execute("DROP TABLE attempt_basis")
+        store.execute("INSERT INTO plans VALUES ('fixed', '2026-12-28', '{}', 'date')")
+    with read_execution(database) as (store, _):
+        assert store.execute("SELECT id FROM plans").fetchone()[0] == "fixed"
+        assert not store.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='attempt_basis'"
+        ).fetchone()
+
+
+def test_kelly_checks_proportional_event_and_quantity_in_mixed_plan(tmp_path):
+    from dataclasses import replace
+
+    from trend_v3.kelly_paper_source import (
+        authorized_attempt,
+        execution_snapshot,
+        frozen_report,
+    )
+    from trend_v3.paper_entry import encode, fingerprint
+    from trend_v3.paper_store import transaction
+
+    sdk = PlanningOpenD()
+    service, inspection, items = proportional_stock_case(
+        tmp_path, sdk, codes=("ABC", "XYZ", "MSFT"),
+    )
+    legacy = request_for(items["ABC"], inspection)
+    seed_scheduled_preopen(service, legacy)
+    inspection = service.inspect_report(DAY)
+    item = next(row for row in inspection["items"] if row["report_code"] == "XYZ")
+    assert service.decide(**request_for(item, inspection))["item"]["state"] == "active"
+    plan, _ = service._current(DAY)
+    fixed = next(line for line in plan["lines"] if line["code"] == "US.ABC")
+    fixed = fixed | {"code": "US.OLD", "item": "old-fixed"}
+    old_plan = {
+        "id": "old-fixed-plan", "date": "2026-12-01", "lines": [fixed],
+        "account_scope": plan["account_scope"],
+    }
+    old_plan["content_hash"] = fingerprint({
+        key: value for key, value in old_plan.items() if key != "id"
+    })
+    with transaction(service.database) as db:
+        db.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (
+                old_plan["id"], old_plan["date"], encode(old_plan),
+                "2026-12-01T08:00+08:00",
+            ),
+        )
+        db.execute(
+            """INSERT INTO attempts VALUES (
+                 'old-token', 'old-economic-key', ?, ?, '100', 1, 'filled',
+                 'old-order', '100', '2000', NULL, '2026-12-01T08:01+08:00')""",
+            (old_plan["id"], fixed["item"]),
+        )
+    report = frozen_report(service.config.data_root, DAY, "v02", RELEASE)
+    snapshot = execution_snapshot(service.database, report)
+    [plan] = snapshot.plans.values()
+    assert len(plan["lines"]) == 3
+    assert any(line.get("quantity") == 100 for line in plan["lines"])
+    (placed,) = snapshot.attempts
+    token = placed["token"]
+    _, sized, scope, at = authorized_attempt(token, snapshot)
+    assert (sized["approved_fraction"], sized["quantity"], at) == ("0.02", 100, NOW)
+    assert snapshot.orders == {
+        (scope["identity"], placed["order_id"]): [token],
+        (fixed["account_identity"], "old-order"): ["old-token"],
+    }
+    for field, value in (("approved_fraction", "0.01"), ("quantity", 200)):
+        replies = [
+            (key, event_id, body | {"items": [body["items"][0] | {field: value}]})
+            if event_id == snapshot.dispatches[token]["event_id"]
+            else (key, event_id, body)
+            for key, event_id, body in snapshot.replies
+        ]
+        with pytest.raises(ValueError, match="approval event"):
+            authorized_attempt(token, replace(snapshot, replies=replies))
+    dispatch = snapshot.dispatches[token] | {"event_id": snapshot.replies[0][1]}
+    with pytest.raises(ValueError):
+        authorized_attempt(token, replace(snapshot, dispatches={token: dispatch}))
+
+    with transaction(service.database) as db:
+        db.execute("DELETE FROM attempt_basis WHERE token=?", (token,))
+    assert service.order_receipts(DAY, item_id=placed["item"]) == []
+    unverified = next(
+        row for row in service.inspect_report(DAY)["items"]
+        if row["report_code"] == "XYZ"
+    )
+    assert unverified["state"] == "unknown"
+    assert unverified.get("quantity") is None and "approve_token" not in unverified
+
+
+@pytest.mark.parametrize(("kind", "direction"), [
+    ("stock", "short"), ("etf", "long"), ("stock", "long"),
+])
+def test_proportional_manual_exit_positions_stay_attributed_until_flat(
+    tmp_path, monkeypatch, kind, direction,
+):
+    from datetime import timedelta
+    from threading import current_thread
+
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.paper_exit import stock_origins
+
+    side = direction.upper()
+
+    class PositionSDK(PlanningOpenD):
+        def place_order(self, **order):
+            _, rows = super().place_order(**order)
+            self.positions = [{
+                "acc_id": 42, "code": order["code"], "currency": "USD",
+                "qty": order["qty"], "market_val": str(order["qty"] * 20),
+                "nominal_price": "20", "cost_price": "20", "cost_price_valid": True,
+                "unrealized_pl": "0", "position_side": side,
+            }]
+            return 0, [rows[0] | {
+                "order_status": "FILLED_ALL", "dealt_qty": order["qty"],
+                "dealt_avg_price": "20",
+            }]
+
+    root, *_ = frozen_bridge(
+        tmp_path, [("ABC", "US", "qualified"), ("XYZ", "US", "qualified")],
+        cutoff_at=NOW, direction=direction, products={"ABC": kind},
+        instrument_names={"ABC": "ordinary index ETF" if kind == "etf" else "ABC"},
+    )
+    sdk = PositionSDK()
+    service, reader, _ = approval_case(tmp_path, sdk=sdk, root=root)
+    inspection = service.inspect_report(DAY)
+    items = {item["report_code"]: item for item in inspection["items"]}
+    assert service.decide(**request_for(items["ABC"], inspection))["item"]["state"] == (
+        "filled"
+    )
+    later = NOW + timedelta(seconds=1)
+    position = position_bodies(service.database)["US.ABC"]
+    assert position["average_entry"] == "20"
+    assert Decimal(position["quantity"]) == (-100 if direction == "short" else 100)
+    assert "<td>ABC</td><td>" in reader.read_text()
+    assert not service.inspect_report(DAY).get("pending_exit_codes")
+
+    service.clock = service.live_clock = lambda: later
+
+    def tick(supervisor):
+        supervisor._start_position_refresh(later)
+        supervisor.position_workers["futu"].join(2)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+        supervisor._maintain()
+
+    assert bool(stock_origins(root, later)) == (kind == "stock" and direction == "long")
+    watch = root / "held-watch.json"
+    funds = sdk.accinfo_query
+    later += timedelta(seconds=1)
+    sdk.accinfo_query = lambda **_: (-1, "fixture disconnected")
+    tick(Supervisor(service, startup_pin=RELEASE))
+    assert json.loads(watch.read_text())["symbols"]
+    after_failure = position_bodies(service.database)["US.ABC"]
+    assert after_failure["quantity"] == position["quantity"]
+    sdk.accinfo_query = funds
+    supervisor = Supervisor(service, startup_pin=RELEASE)
+    entered, release = Event(), Event()
+    read_positions = sdk.position_list_query
+
+    def delayed(**params):
+        result = read_positions(**params)
+        if current_thread() is supervisor.position_workers.get("futu"):
+            entered.set()
+            assert release.wait(5)
+        return result
+
+    stale = kind == "stock" and direction == "long"
+    if stale:
+        monkeypatch.setattr(sdk, "position_list_query", delayed)
+        supervisor._start_position_refresh(later)
+        assert entered.wait(2)
+    sdk.positions = []
+    later += timedelta(seconds=1)
+    if stale:
+        plan, _ = service._current(DAY)
+        scope = {"date": DAY, "owner": plan["owner"], "id": plan["session"]}
+        with service._live(scope, DAY) as entry:
+            entry.reconcile(plan["id"], now=later)
+        service._try_refresh_report(DAY, later)
+        release.set()
+    tick(supervisor)
+    assert "<td>ABC</td><td>" not in reader.read_text()
+    assert json.loads(watch.read_text())["symbols"] == []
+    flat = position_bodies(service.database)["US.ABC"]
+    assert Decimal(flat["quantity"]) == 0 and flat["as_of"] == later.isoformat()
+    assert not stock_origins(root, later)
+    latest = service.inspect_report(DAY)
+    other = next(item for item in latest["items"] if item["report_code"] == "XYZ")
+    assert service.decide(**request_for(other, latest))["item"]["state"] == "filled"
+    assert len(sdk.writes) == 2
+
+
 def seed_scheduled_preopen(service, request):
     """Use the retained scheduled reply path for tests of old pending work."""
     from uuid import uuid4
@@ -138,6 +1196,11 @@ def seed_scheduled_preopen(service, request):
     date = request["report_date"]
     plan, created = service._current(date)
     [line] = [row for row in plan["lines"] if row["item"] == request["item_id"]]
+    if "approved_fraction" in line:
+        plan, created = test_paper_entry.seed_legacy_security_plan(
+            service, date, items={request["item_id"]},
+        )
+        [line] = [row for row in plan["lines"] if row["item"] == request["item_id"]]
     now = (service.live_clock or service.clock)()
     assert now < instant(line["opens_at"])
     scope = service._plan_scope(date, plan, target_revision=plan["report_version"])
@@ -343,7 +1406,8 @@ def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejec
     [item] = inspection["items"]
     assert item["state"] == "night_planning_only"
     assert item["code"] == "SH.600001"
-    assert item["quantity"] == 100
+    assert item["approved_fraction"] == "0.02"
+    assert item["quantity"] is item["reference_price"] is None
     assert item["state_text"] == f"T−1 晚间预检 · 待 {DAY} 00:00 解锁审批"
     assert "approve_token" not in item and "deny_token" not in item
     valid = {
@@ -358,7 +1422,8 @@ def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejec
     signature = service.signer.sign_decision(**valid)
     with pytest.raises(ApprovalWindowError):
         service.decide(**valid, signature=signature, now=evening)
-    assert not sdk.writes and all(method == "GET" for method, *_ in http.calls)
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+    assert all(method == "GET" for method, *_ in http.calls)
 
 
 def test_decide_approve_executes_crypto_1x_immediately_and_persists_kelly_compatible_attempt(  # noqa: E501
@@ -2853,7 +3918,9 @@ def test_service_wave_retry_preserves_concurrent_expansion(
     assert inspection["plan_id"] == lookups[0]
     returned = case.service._current(DAY)[0]
     [stock] = [line for line in returned["lines"] if line["code"] == "US.ABC"]
-    assert stock["reference_price"] == "20"
+    assert stock["approved_fraction"] == "0.02"
+    assert "reference_price" not in stock and "quantity" not in stock
+    assert case.sdk.quote_calls == []
     assert len(lookups) == 1
     with readonly_store(case.service.database) as store:
         assert store.execute("SELECT count(*) FROM plans").fetchone() == (2,)
@@ -3149,7 +4216,9 @@ def test_preopen_click_crossing_open_keeps_wave_rejection_without_replay(
         result = service.decide(
             **request_for(stock, initial), now=opens - timedelta(seconds=1),
         )
-    assert result["item"]["state"] == "blocked"
+    assert result["item"]["state"] == "actionable"
+    assert result["item"]["reason"] == "wave_not_ready"
+    assert result["item"]["approve_token"] != stock["approve_token"]
     assert not case.sdk.writes
     assert service.maintenance_wake.is_set()
     with readonly_store(service.database) as store:

@@ -11,6 +11,51 @@ from trend_v3.collection_recovery import load_daily_pool
 
 
 @pytest.mark.parametrize(
+    ("market", "code", "name", "subpool", "flags", "direction", "expected"),
+    [
+        ("US", "FBTC", "Fidelity Wise Origin Bitcoin Fund", None, {},
+         "short", "futu_simulate"),
+        ("US", "FTGC", "First Trust Global Tactical Commodity Strategy Fund", None,
+         {}, "long", "futu_simulate"),
+        ("US", "RDVY", "First Trust Rising Dividend Achievers ETF", None, {},
+         "long", "futu_simulate"),
+        ("US", "SDVY", "First Trust SMID Cap Rising Dividend Achievers ETF", None, {},
+         "long", "futu_simulate"),
+        ("US", "SPY", "SPDR S&P 500 ETF", "美国做多ETF", {"leveraged": False},
+         "long", "read_only"),
+        ("US", "SPY", "SPDR S&P 500 ETF", "美国反向ETF", {"inverse_proxy": False},
+         "long", "read_only"),
+        ("US", "FUNDS", "指数2倍 ETF", None, {"leveraged": False},
+         "long", "read_only"),
+        ("US", "FUNDS", "Index 3x ETF", None, {"leveraged": False},
+         "long", "read_only"),
+        ("US", "SPY", "SPDR S&P 500 ETF", None,
+         {"leveraged": False, "inverse_proxy": True}, "long", "read_only"),
+        ("US", "SPY", None, None, {"leveraged": False}, "long", "read_only"),
+        ("HK", "2800.HK", "盈富基金", None, {}, "long", "futu_simulate"),
+        ("HK", "2800.HK", "盈富基金", None, {}, "short", "read_only"),
+        *(("HK", "2800.HK", f"{prefix} Index ETF", None, {"leveraged": False},
+           "long", "read_only") for prefix in ("XL", "FL", "XI", "FI")),
+        ("US", "XLK", "XL Sector ETF", None, {}, "long", "futu_simulate"),
+        ("SH", "510300.SH", "沪深300ETF", None, {}, "long", "read_only"),
+    ],
+)
+def test_etf_channel_requires_name_and_rejects_any_risk_evidence(
+    market, code, name, subpool, flags, direction, expected,
+):
+    member = {
+        "market": market, "instrument_type": "ETF", "instrument_id": code,
+        "code": code, "name": name, "data_date": "2026-12-28", "removed": False,
+        "strength": 15 if direction == "short" else 85,
+        "signals": ["凉转寒" if direction == "short" else "温转热"],
+    } | flags
+    candidate = classify_candidate_channel(
+        member, group="ETF", direction=direction, subpool=subpool,
+    )
+    assert candidate["channel"] == expected
+
+
+@pytest.mark.parametrize(
     ("market", "kind", "code", "group", "expected_channel"),
     [
         ("US", "stock", "AAPL", "美股", "futu_simulate"),
@@ -32,6 +77,7 @@ def test_member_channel_enforces_unified_strength_boundaries_and_missing(
         "instrument_type": kind,
         "instrument_id": code,
         "code": code,
+        "name": "Avantis US Large Cap Value ETF" if code == "AVLV" else code,
         "currency": "USD",
         "data_date": "2026-12-14",
         "removed": False,
@@ -1632,7 +1678,7 @@ def test_parent_class_rejects_underscore_strength_before_numeric_conversion(
 
 
 @pytest.mark.parametrize("surface", [
-    "interactive", "scheduled-danger", "dispatch", "dispatch-race",
+    "interactive", "scheduled-danger", "dispatch", "dispatch-race", "stalled-open",
 ])
 def test_stale_opening_is_independent_in_an_existing_mixed_plan(
     tmp_path, monkeypatch, capsys, delivery_host, surface,  # noqa: F811
@@ -1650,6 +1696,7 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         approval,
         frozen_bridge,
         private_input,
+        seed_legacy_security_plan,
         update_selection,
     )
 
@@ -1724,6 +1771,8 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
     )
     plan, _ = service._current(DAY)
     assert plan["id"] == published["id"]
+    if surface.startswith("dispatch"):
+        plan, _ = seed_legacy_security_plan(service, DAY)
     lines = {line["code"]: line for line in plan["lines"]}
     assert {code: line.get("action") for code, line in lines.items()} == {
         "SH.698887": None, "SH.697776": None, "SH.699998": "exit-long",
@@ -1735,7 +1784,64 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         record["class_page_strength"] = 79
         private_input(edition, component.name, document)
 
-    if surface.startswith("dispatch"):
+    if surface == "stalled-open":
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from trend_v3 import paper_approval
+
+        entered, release = Event(), Event()
+        snapshot = sdk.get_market_snapshot
+
+        def stall_open(*, code_list):
+            if code_list == [stale["code"]]:
+                entered.set()
+                assert release.wait(10)
+            return snapshot(code_list=code_list)
+
+        monkeypatch.setattr(sdk, "get_market_snapshot", stall_open)
+        monkeypatch.setattr(paper_approval, "APPROVAL_READ_SECONDS", 5)
+        inspection = service.inspect_report(DAY)
+        [opening] = [
+            item for item in inspection["items"] if item["code"] == stale["code"]
+        ]
+        held = lines["SH.699998"]
+        reply = approval(
+            plan, at=clock.at, selection=[held], event_id="held-reply",
+            late_timing_disclosed=True, interactive_immediate=True,
+            delivered_at=clock.at.isoformat(), owner=plan["owner"],
+            session=plan["session"], author="Ray",
+        )
+        scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(service.decide, **request_for(opening, inspection))
+            try:
+                assert entered.wait(3)
+                with service._live(scope, DAY, reply=reply) as entry:
+                    recorded = entry.record_reply(plan["id"], reply, now=clock.at)
+                    assert recorded["recorded"]
+                    [exit_order] = entry.submit(
+                        plan["id"], item=held["item"], now=clock.at, late_reply=reply,
+                    )
+                    assert exit_order["state"] == "active"
+                    sdk.history.append(sdk.writes[-1] | {
+                        "order_id": "strength-mixed-2", "order_status": "FILLED_ALL",
+                        "dealt_qty": 100, "dealt_avg_price": "20",
+                    })
+                    sdk.positions = []
+                    [closed] = entry.reconcile(
+                        plan["id"], now=clock.at, items={held["item"]},
+                    )
+                    assert closed["state"] == "filled" and closed["reconciled"]
+                assert not pending.done()
+                assert [row["code"] for row in sdk.writes] == ["SH.699998", "SH.699998"]
+            finally:
+                release.set()
+            assert pending.result(5)["item"]["state"] == "active"
+        assert [row["code"] for row in sdk.writes] == [
+            "SH.699998", "SH.699998", "SH.698887",
+        ]
+    elif surface.startswith("dispatch"):
         reply = approval(
             plan, at=clock.at, selection=[stale, healthy], event_id="mixed-approval",
             late_timing_disclosed=True, delivered_at=clock.at.isoformat(),
@@ -1771,7 +1877,7 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
                 "plan_id": plan["id"], "item_id": line["item"], "action": action,
             }
             signed = service.signer.sign_decision(
-                **args, issued_at=clock.at, expires_at=expires,
+                **args, issued_at=clock.at, expires_at=expires, round_number=0,
             )
             return service.decide(
                 **args, signature=signed, issued_at=clock.at.isoformat(),

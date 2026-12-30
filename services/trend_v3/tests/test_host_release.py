@@ -1797,6 +1797,49 @@ def test_prune_read_only_protects_active_recent_and_kelly_opening_shas(mini):
     assert any("active companion" in item for item in result["unknown_references"])
 
 
+
+def test_prune_resolves_proportional_position_origin(release_cli):
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE plans (id TEXT, report_day TEXT, body TEXT);
+            CREATE TABLE attempts (token TEXT, item TEXT, state TEXT,
+                                   filled INTEGER, plan TEXT);
+            CREATE TABLE positions (identity TEXT, body TEXT);
+            CREATE TABLE attempt_basis (token TEXT PRIMARY KEY, account_scope TEXT,
+                                        approved_fraction TEXT, multiplier TEXT);
+        """)
+        for index, (code, proportional, closed) in enumerate((
+            ("US.ABC", False, False), ("US.XYZ", True, True), ("US.QQQ", True, False),
+        ), start=1):
+            date, token = f"2026-12-0{index}", f"fill-{index}"
+            line = {"item": token, "code": code, "market": "US",
+                    "product": "stock", "currency": "USD"}
+            if proportional:
+                line["approved_fraction"] = "0.02"
+                db.execute("INSERT INTO attempt_basis VALUES (?, ?, '0.02', '1')",
+                           (token, json.dumps({"paper-us": {"identity": "account-1"}})))
+            else:
+                line.update(account_identity="account-1", multiplier="1")
+            plan = {"report_version": "v01", "lines": [line]}
+            db.execute("INSERT INTO plans VALUES (?, ?, ?)",
+                       (token, date, json.dumps(plan)))
+            db.execute("INSERT INTO attempts VALUES (?, ?, 'filled', 10, ?)",
+                       (token, token, token))
+            identity = hashlib.sha256(json.dumps([
+                "account-1", code, "US", "stock", "USD", "1",
+            ], separators=(",", ":")).encode()).hexdigest()
+            db.execute("INSERT INTO positions VALUES (?, ?)",
+                       (identity, json.dumps({"quantity": 0 if closed else 10})))
+        tables = {"plans", "attempts", "positions", "attempt_basis"}
+        assert sorted(release_cli.paper_report_refs(db, tables)) == [
+            ("2026-12-01", "v01", "open paper position"),
+            ("2026-12-03", "v01", "open paper position"),
+        ]
+        db.execute("DELETE FROM attempt_basis WHERE token = 'fill-3'")
+        with pytest.raises(release_cli.ReleaseError, match="execution basis"):
+            list(release_cli.paper_report_refs(db, tables))
+
+
 def test_prune_fails_closed_on_unreadable_ledger_or_unknown_ref(mini):
     retained_snapshots(mini, 5)
     kelly = ledger_path(mini, "kelly-paper/paper-kelly.sqlite")

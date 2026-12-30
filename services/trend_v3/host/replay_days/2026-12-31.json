@@ -1,0 +1,550 @@
+{
+ "day": "2026-12-31",
+ "description": "构造的证券开仓重放输入，仅 --fixtures",
+ "submissions": [
+  {
+   "observed_at": "2026-12-31T06:00:30+08:00",
+   "kind": "board_observations",
+   "group": "金融资产",
+   "options": [
+    "--builtin-calendars"
+   ],
+   "frames": {
+    "capture-frames/constructed-e-board.png": {
+     "id": "constructed-e-board",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:00:30+08:00"
+    }
+   },
+   "payload": {
+    "group": "金融资产",
+    "observed_at": "2026-12-31T06:00:30+08:00",
+    "app": "趋势动物Pro",
+    "page": "大类资产",
+    "page_timestamp": "12/31 05:45",
+    "page_time_iso": "2026-12-31T05:45:00+08:00",
+    "source": "capture-frames/constructed-e-board.png",
+    "head_evidence": "capture-frames/constructed-e-board.png",
+    "header_count": 8,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-board.png",
+    "rows": [
+     {
+      "name": "美股",
+      "market": "US",
+      "strength": 6,
+      "temperature": "寒",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#美股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "美国ETF",
+      "market": "US",
+      "strength": 7,
+      "temperature": "寒",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#美国ETF",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "香港ETF",
+      "market": "HK",
+      "strength": 96,
+      "temperature": "热",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#香港ETF",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "港股",
+      "market": "HK",
+      "strength": 9,
+      "temperature": "寒",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#港股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "老登资产代表",
+      "market": "CN",
+      "strength": 95,
+      "temperature": "热",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#老登资产代表",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "美国杠杆ETF",
+      "market": "US",
+      "strength": 11,
+      "temperature": "寒",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#美国杠杆ETF",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "美国反向ETF",
+      "market": "US",
+      "strength": 12,
+      "temperature": "寒",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#美国反向ETF",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "港股科技",
+      "market": "HK",
+      "strength": 90,
+      "temperature": "热",
+      "row_date": "2026-12-30",
+      "source": "capture-frames/constructed-e-board.png#港股科技",
+      "indicator": null,
+      "signals": []
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:01:20+08:00",
+   "kind": "member_observations",
+   "group": "美股",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-msft.png": {
+     "id": "constructed-e-msft",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:01:20+08:00"
+    },
+    "capture-frames/constructed-e-msft-detail.png": {
+     "id": "constructed-e-msft-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:01:20+08:00"
+    }
+   },
+   "payload": {
+    "group": "美股",
+    "observed_at": "2026-12-31T06:01:20+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-msft.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-msft.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "MSFT",
+      "name": "构造股票空头",
+      "market": "US",
+      "instrument_type": "stock",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-msft.png",
+      "detail_source": "capture-frames/constructed-e-msft-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:01:40+08:00",
+   "kind": "member_observations",
+   "group": "美国ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-qqq.png": {
+     "id": "constructed-e-qqq",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:01:40+08:00"
+    },
+    "capture-frames/constructed-e-qqq-detail.png": {
+     "id": "constructed-e-qqq-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:01:40+08:00"
+    }
+   },
+   "payload": {
+    "group": "美国ETF",
+    "observed_at": "2026-12-31T06:01:40+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-qqq.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 4,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-qqq.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "QQQ",
+      "name": "构造宽基指数",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-qqq.png",
+      "detail_source": "capture-frames/constructed-e-qqq-detail.png"
+     },
+     {
+      "instrument_id": "SSO",
+      "name": "构造2倍指数",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-qqq.png",
+      "detail_source": "capture-frames/constructed-e-qqq-detail.png"
+     },
+     {
+      "instrument_id": "XLF",
+      "name": "构造冲突标记",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "leveraged": true,
+      "leverage": 1,
+      "source": "capture-frames/constructed-e-qqq.png",
+      "detail_source": "capture-frames/constructed-e-qqq-detail.png"
+     },
+     {
+      "instrument_id": "AAA",
+      "name": "",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-qqq.png",
+      "detail_source": "capture-frames/constructed-e-qqq-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:05+08:00",
+   "kind": "member_observations",
+   "group": "香港ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-2800-hk.png": {
+     "id": "constructed-e-2800-hk",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:05+08:00"
+    },
+    "capture-frames/constructed-e-2800-hk-detail.png": {
+     "id": "constructed-e-2800-hk-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:05+08:00"
+    }
+   },
+   "payload": {
+    "group": "香港ETF",
+    "observed_at": "2026-12-31T06:03:05+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-2800-hk.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-2800-hk.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "2800.HK",
+      "name": "构造香港宽基指数",
+      "market": "HK",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "热",
+      "strength": 95,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "HKD",
+      "source": "capture-frames/constructed-e-2800-hk.png",
+      "detail_source": "capture-frames/constructed-e-2800-hk-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:15+08:00",
+   "kind": "member_observations",
+   "group": "港股",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-0700-hk.png": {
+     "id": "constructed-e-0700-hk",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:15+08:00"
+    },
+    "capture-frames/constructed-e-0700-hk-detail.png": {
+     "id": "constructed-e-0700-hk-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:15+08:00"
+    }
+   },
+   "payload": {
+    "group": "港股",
+    "observed_at": "2026-12-31T06:03:15+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-0700-hk.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-0700-hk.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "0700.HK",
+      "name": "构造港股空头",
+      "market": "HK",
+      "instrument_type": "stock",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "HKD",
+      "source": "capture-frames/constructed-e-0700-hk.png",
+      "detail_source": "capture-frames/constructed-e-0700-hk-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:25+08:00",
+   "kind": "member_observations",
+   "group": "老登资产代表",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-600000-sh.png": {
+     "id": "constructed-e-600000-sh",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:25+08:00"
+    },
+    "capture-frames/constructed-e-600000-sh-detail.png": {
+     "id": "constructed-e-600000-sh-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:25+08:00"
+    }
+   },
+   "payload": {
+    "group": "老登资产代表",
+    "observed_at": "2026-12-31T06:03:25+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-600000-sh.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-600000-sh.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "600000.SH",
+      "name": "构造A股",
+      "market": "CN",
+      "instrument_type": "stock",
+      "data_date": "2026-12-30",
+      "temperature": "热",
+      "strength": 95,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "CNY",
+      "source": "capture-frames/constructed-e-600000-sh.png",
+      "detail_source": "capture-frames/constructed-e-600000-sh-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:35+08:00",
+   "kind": "member_observations",
+   "group": "美国杠杆ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-upro.png": {
+     "id": "constructed-e-upro",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:35+08:00"
+    },
+    "capture-frames/constructed-e-upro-detail.png": {
+     "id": "constructed-e-upro-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:35+08:00"
+    }
+   },
+   "payload": {
+    "group": "美国杠杆ETF",
+    "observed_at": "2026-12-31T06:03:35+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-upro.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-upro.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "UPRO",
+      "name": "构造指数一",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-upro.png",
+      "detail_source": "capture-frames/constructed-e-upro-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:45+08:00",
+   "kind": "member_observations",
+   "group": "美国反向ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-sh.png": {
+     "id": "constructed-e-sh",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:45+08:00"
+    },
+    "capture-frames/constructed-e-sh-detail.png": {
+     "id": "constructed-e-sh-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:45+08:00"
+    }
+   },
+   "payload": {
+    "group": "美国反向ETF",
+    "observed_at": "2026-12-31T06:03:45+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-sh.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-sh.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "SH",
+      "name": "构造指数二",
+      "market": "US",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-30",
+      "temperature": "寒",
+      "strength": 8,
+      "signals": [
+       "凉转寒"
+      ],
+      "removed": false,
+      "currency": "USD",
+      "source": "capture-frames/constructed-e-sh.png",
+      "detail_source": "capture-frames/constructed-e-sh-detail.png"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-31T06:03:52+08:00",
+   "kind": "member_observations",
+   "group": "港股科技",
+   "options": [],
+   "frames": {
+    "capture-frames/constructed-e-0005-hk.png": {
+     "id": "constructed-e-0005-hk",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:52+08:00"
+    },
+    "capture-frames/constructed-e-0005-hk-detail.png": {
+     "id": "constructed-e-0005-hk-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-31T06:03:52+08:00"
+    }
+   },
+   "payload": {
+    "group": "港股科技",
+    "observed_at": "2026-12-31T06:03:52+08:00",
+    "page": "class_components",
+    "source": "capture-frames/constructed-e-0005-hk.png",
+    "page_timestamp": "12/31 05:50",
+    "page_time_iso": "2026-12-31T05:50:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/constructed-e-0005-hk.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "0005.HK",
+      "name": "构造香港股票",
+      "market": "HK",
+      "instrument_type": "stock",
+      "data_date": "2026-12-30",
+      "temperature": "热",
+      "strength": 95,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "HKD",
+      "source": "capture-frames/constructed-e-0005-hk.png",
+      "detail_source": "capture-frames/constructed-e-0005-hk-detail.png"
+     }
+    ]
+   }
+  }
+ ]
+}

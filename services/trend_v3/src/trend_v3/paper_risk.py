@@ -14,6 +14,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_hk_inverse import order_product
+from .paper_store import execution_line
 
 ENTRY_FRACTION = Decimal("0.02")
 # Present unresolved orders before verified orders, then existing holdings.
@@ -39,6 +40,7 @@ class Portfolio:
         self.cash = {}
         self.footprints = defaultdict(list)
         self.order_ids = set()
+        self.active_orders = set()
         self.unpriced_orders = {}
         self.gross = defaultdict(Decimal)
         self.currency_gaps = set()
@@ -75,27 +77,26 @@ class Portfolio:
             return
         if amount <= 0 and kind == "orders":
             raise PortfolioUnknown("portfolio_exposure_unverified")
+        active = kind == "orders" and item.get("state") == "active"
         token, order = item.get("token"), item.get("id")
+        key = (name, order, code, token)
         if currency != self.accounts[name]["currency"]:
             self.currency_gaps.add(name)
         elif value is not None and (value > 0 or (kind == "positions" and value == 0)):
             # A known zero valuation contributes no exposure but remains a holding.
             self.gross[name] = decimal_sum((self.gross[name], value))
         elif kind == "orders" and text(token) and text(order):
-            key = (name, order, code, token)
             if key in self.unpriced_orders:
                 raise PortfolioUnknown("portfolio_exposure_unverified")
-            self.unpriced_orders[key] = (currency, amount)
+            self.unpriced_orders[key] = (currency, amount, not active)
         else:
             raise PortfolioUnknown("portfolio_exposure_unverified")
-        footprint = (
-            "working_order"
-            if kind == "orders" and item.get("state") == "active"
-            else kind
-        )
+        footprint = "working_order" if active else kind
         self.footprints[code].append((name, amount.copy_abs(), footprint))
         if kind == "orders" and order:
             self.order_ids.add((name, order, code))
+            if active and text(token):
+                self.active_orders.add(key)
 
     def reserve(self, row, quantity, kind="reserved", *, debit=True):
         name, code = row["account"], row["code"]
@@ -192,6 +193,12 @@ class Portfolio:
         budget = min(limits)
         step_cost = decimal_product(unit, step)
         if budget < step_cost:
+            if "approved_fraction" in row:
+                if limits[1] < step_cost:
+                    return 0, "approved_size_exceeds_available_funds"
+                if limits[2] < step_cost:
+                    return 0, "approved_size_exceeds_exposure"
+                return 0, "approval_below_round_lot"
             return 0, "account_or_size_unverified"
         steps = min(step_count(budget, step_cost), step_count(Decimal(2**53), step))
         sized = decimal_product(Decimal(steps), step)
@@ -268,7 +275,14 @@ def existing_reservations(
         if invalid_size and not ignored_accounts and ignore_attempt is None:
             raise PortfolioUnknown("portfolio_exposure_unverified")
         plan = json.loads(attempt["body"])
-        row = next(line for line in plan["lines"] if line["item"] == attempt["item"])
+        matching = [line for line in plan["lines"] if line["item"] == attempt["item"]]
+        if len(matching) != 1:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        (row,) = matching
+        execution = execution_line(store, plan, row, attempt)
+        if execution is None:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        plan, row = execution
         if row["account"] in ignored_accounts or (
             ignore_attempt is not None
             and row["account"] not in portfolio.accounts
@@ -292,7 +306,7 @@ def existing_reservations(
         key = (row["account"], attempt["order_id"], row["code"], attempt["token"])
         if row.get("action") in ("exit-long", "exit-short"):
             if key in portfolio.unpriced_orders:
-                currency, amount = portfolio.unpriced_orders.pop(key)
+                currency, amount, _ = portfolio.unpriced_orders.pop(key)
                 if currency != row["currency"] or not 0 < amount <= quantity:
                     raise PortfolioUnknown("portfolio_exposure_unverified")
             if pending and not has_order:
@@ -300,12 +314,22 @@ def existing_reservations(
                     row["account"], decimal_difference(quantity, filled), "orders",
                 ))
             continue
+        expired = (
+            attempt["state"] == "unknown" and "approved_fraction" in row
+            and row["product"] in {"stock", "etf"} and now >= instant(row["closes_at"])
+            and key not in portfolio.active_orders
+        )
         if key in portfolio.unpriced_orders:
-            currency, amount = portfolio.unpriced_orders.pop(key)
+            currency, amount, debit = portfolio.unpriced_orders.pop(key)
             if currency != row["currency"] or not 0 < amount <= quantity:
                 raise PortfolioUnknown("portfolio_exposure_unverified")
-            portfolio.reserve(row, amount, debit=False)
-        if pending and not has_order:
+            if not expired:
+                portfolio.reserve(row, amount, debit=debit)
+        if expired and not has_order:
+            portfolio.footprints[row["code"]].append((
+                row["account"], decimal_difference(quantity, filled), "orders",
+            ))
+        if pending and not has_order and not expired:
             remaining = (
                 decimal_difference(quantity, filled) if has_position else quantity
             )
@@ -315,7 +339,9 @@ def existing_reservations(
                 portfolio.footprints[row["code"]].append(
                     (row["account"], remaining, "orders")
                 )
-        elif filled and not has_position and now < instant(row["closes_at"]):
+        elif filled and not has_position and (
+            expired or now < instant(row["closes_at"])
+        ):
             portfolio.reserve(row, filled, "confirmed_fill", debit=False)
     if portfolio.unpriced_orders:
         raise PortfolioUnknown("portfolio_exposure_unverified")

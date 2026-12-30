@@ -52,6 +52,99 @@ def test_readonly_http_two_step_grant_serves_exact_static_html_with_readonly_csp
     assert http.calls == [] and reader.read_bytes() == body
 
 
+def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
+    tmp_path, monkeypatch,
+):
+    from datetime import timedelta
+    from threading import Event, Thread
+
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_approval import (
+        new_hk_wave_edition,
+        proportional_stock_case,
+        request_for,
+    )
+    from test_paper_crypto_plan import DAY, NOW
+    from test_paper_entry import PlanningOpenD
+
+    from trend_v3 import interactive_web
+    from trend_v3.paper_entry import PaperEntry
+
+    sdk = PlanningOpenD()
+    service, _, _ = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
+    http = CardHTTP()
+    supervisor = interactive_web.Supervisor(
+        service, startup_pin="test",
+        notifier=make_notifier(tmp_path, http, request_json=http.request),
+    )
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+    monkeypatch.setattr(interactive_web, "read_release_pin", lambda _: "test")
+    entered, release = Event(), Event()
+    reads = []
+    clock = NOW.replace(hour=15, minute=59)
+    service.clock = service.live_clock = lambda: clock
+    freeze = PaperEntry.freeze_positions
+
+    def read(entry, now, **kwargs):
+        if kwargs.get("side") == "binance":
+            return True
+        if kwargs.get("side") == "futu":
+            reads.append(now)
+            entered.set()
+            if len(reads) == 1:
+                assert release.wait(5)
+        return freeze(entry, now, **kwargs)
+
+    monkeypatch.setattr(PaperEntry, "freeze_positions", read)
+
+    def tick():
+        supervisor.stopping.clear()
+        supervisor._maintain()
+
+    try:
+        tick()
+        assert entered.wait(2)
+        worker = supervisor.position_workers["futu"]
+        supervisor.position_workers["binance"].join(2)
+        assert worker.is_alive() and supervisor.position_refresh["binance"][1] is None
+        report = service.inspect_report(DAY)
+        stock = next(i for i in report["items"] if i["report_code"] == "ABC")
+        assert service.decide(**request_for(stock, report))["item"]["state"] == "active"
+        sdk.history = [sdk.writes[0] | {
+            "order_id": "paper-a", "order_status": "FILLED_ALL",
+            "dealt_qty": 100, "dealt_avg_price": "20",
+        }]
+        new_hk_wave_edition(tmp_path, service, clock)
+        tick()
+        assert any("HK.00005" in msg["content"] for msg in http.messages)
+        assert not service.pending_receipt_days()
+        assert supervisor.position_workers["futu"] is worker and reads == [clock]
+        supervisor.stopping.clear()
+        running = Thread(target=supervisor.run)
+        running.start()
+        supervisor.stop()
+        running.join(2)
+        assert not running.is_alive() and worker.is_alive() and worker.daemon
+    finally:
+        release.set()
+    worker.join(2)
+    tick()
+    assert supervisor.position_workers["futu"] is worker and reads == [clock]
+    boundary = clock + timedelta(minutes=1)
+
+    def cross_boundary(*_, **__):
+        nonlocal clock
+        clock = boundary
+
+    monkeypatch.setattr(service, "reconcile_active_orders", cross_boundary)
+    tick()
+    worker = supervisor.position_workers["futu"]
+    worker.join(2)
+    tick()
+    assert supervisor.position_workers["futu"] is worker
+    assert reads == [clock - timedelta(minutes=1), clock]
+
+
 def test_supervisor_plans_without_feishu_and_reconciles_cross_day_post_close_unknown_orders(  # noqa: E501
     tmp_path, monkeypatch,
 ):

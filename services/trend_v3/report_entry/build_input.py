@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import trend_v3
+from trend_v3.paper_evidence import ordinary_etf
 from html_dom import Parser, slots
 from entry_groups import (
     adjudicate_inventory, day, nonempty, valid_id, render, value, CONTRACT_SHORT_POLICY,
@@ -687,18 +688,36 @@ def assemble(report_day,revision,projection,selection,layout,protected,sources,*
         eligibility=None;why=None;elig_source=None
         if (owner_asset in ('美股','美国股票','港股','A股')
             or frozen and actual_market in ('US','HK','CN') and kind=='stock'):
-            eligibility=not (actual_market=='CN' and row['direction']=='short')
-            why='本期 A 股股票不列做空新仓' if not eligibility else None
+            eligibility=not (actual_market in ('CN','HK') and row['direction']=='short')
+            why='本期 A 股和港股股票不列做空新仓' if not eligibility else None
             elig_source=owner_records[0][1] if owner_records else None
         elif str(kind).lower() in ('future','futures'):eligibility=False;why='本期已发布日报技能不将期货列入开仓名单';elig_source=owner_records[0][1] if owner_records else (str(protected['projection_sha256'])+'#'+p_path+'/instrument_type' if p_path else None)
         elif kind=='option':
             active=[(r,s) for r,s in current if type(r.get('tradableFlag')) is bool]
             if active:eligibility=active[0][0]['tradableFlag'];elig_source=active[0][1];why='期权合约已核实不可交易' if not eligibility else None
-        elif frozen and str(kind).lower()=='etf' and 'etfLeverage' in row['facts']:
-            leverage=row['facts']['etfLeverage']
-            eligibility=type(leverage['value']) is int and leverage['value']==1
-            elig_source=leverage['source']
-            why='已核实并非 1 倍 ETF' if not eligibility else None
+        elif frozen and str(kind).lower()=='etf' and actual_market in ('US','HK','CN'):
+            leverage=row['facts'].get('etfLeverage')
+            conflicts_with_ordinary_exposure = any(
+                type(record[field]) is not int or record[field] != 1
+                for record, _ in current
+                for field in ('leverage', 'etfLeverage', 'inverse_factor')
+                if record.get(field) is not None
+            )
+            native_etf = p_asset | {
+                flag: any(record.get(flag) is True for record, _ in current)
+                    or p_asset.get(flag) is True
+                for flag in ('leveraged', 'inverse_proxy')
+            }
+            eligibility = (
+                actual_market != 'CN'
+                and (actual_market != 'HK' or row['direction'] != 'short')
+                and ordinary_etf(native_etf, actual_market, row['group'])
+                and not conflicts_with_ordinary_exposure
+            )
+            elig_source = leverage['source'] if leverage else (
+                str(protected['projection_sha256'])+'#'+p_path+'/name' if p_path else None
+            )
+            why = '该 ETF 不符合普通开仓范围' if not eligibility else None
         elif kind=='ETF' and not frozen:
             leverage={r.get('leverage') for r,s in owner_records if type(r.get('leverage')) in (int,float)}
             if len(leverage)==1:eligibility=next(iter(leverage))==1;elig_source=owner_records[0][1];why='已核实并非 1 倍 ETF' if not eligibility else None
@@ -2133,8 +2152,12 @@ def ingest_hourly_visual_scans(
             sources, directory.parent, scan, member,
         )
         lower_kind = str(selected_kind).lower()
+        ordinary = lower_kind == "etf" and ordinary_etf(
+            member, canonical, matched_group, scan.get("subpool"),
+        )
         has_risk_exclusion = (
             member.get("leveraged") is True or member.get("inverse_proxy") is True
+            or (lower_kind == "etf" and not ordinary)
         )
         raw_temp = member.get("temperature") if "temperature" in member else None
         has_valid_temp = raw_temp in ("冻", "寒", "凉", "平", "温", "热", "沸")
@@ -2191,9 +2214,7 @@ def ingest_hourly_visual_scans(
                 supp_extra["current"] = raw_temp
             if (
                 member.get("_supp_adds_etf_1x") is True
-                and lower_kind == "etf"
-                and member.get("leveraged") is False
-                and member.get("inverse_proxy") is not True
+                and ordinary
             ):
                 supp_extra["eligibility"] = True
             if not supp_extra:
@@ -2301,10 +2322,9 @@ def ingest_hourly_visual_scans(
             extra["eligibility_reason"] = risk_reason
         elif not has_risk_exclusion:
             if canonical in ("US", "HK", "CN") and lower_kind == "stock":
-                extra["eligibility"] = not (canonical == "CN" and direction == "short")
-            elif lower_kind == "etf":
-                if member.get("leveraged") is False and member.get("inverse_proxy") is not True:
-                    extra["eligibility"] = True
+                extra["eligibility"] = not (canonical in ("CN", "HK") and direction == "short")
+            elif ordinary and canonical in ("US", "HK"):
+                extra["eligibility"] = not (canonical == "HK" and direction == "short")
         sources.visual.append(
             (
                 {

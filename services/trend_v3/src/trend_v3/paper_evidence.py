@@ -68,6 +68,25 @@ BRIDGE_MARKETS = {
     "CC": "CRYPTO",
 }
 
+ETF_RISK_WORDS = re.compile(r"倍|杠杆|反向|做空|做多|2X|3X", re.IGNORECASE)
+
+
+def ordinary_etf(member, market, *groups):
+    name = member.get("name")
+    return (
+        text(name)
+        and not any(
+            ETF_RISK_WORDS.search(value) for value in (name, *groups) if text(value)
+        )
+        and not (
+            market == "HK" and name.strip().upper().startswith(("XL", "FL", "XI", "FI"))
+        )
+        and member.get("leveraged") is not True
+        and member.get("inverse_proxy") is not True
+        and member.get("inverse_factor") in (None, 1)
+    )
+
+
 def bridge_projection(report):
     for direction in SIGNALS:
         for index, group in enumerate(report.get(direction, [])):
@@ -1224,6 +1243,11 @@ def routed_candidate(
             return None, "route_unverified"
     elif market == "HK" and product == "stock":
         raw_code = hk_symbol(raw_code)
+    if "approved_fraction" in route:
+        return proportional_candidate(
+            asset, owner, product, direction, report_day, expected,
+            supplement, route, prefix_code, raw_code, strength, inverse,
+        )
     if (
         route.get("environment") != "SIMULATE"
         or not text(route.get("account"))
@@ -1322,6 +1346,44 @@ def routed_candidate(
             if product == "future" and text(route.get("contract_owner"))
             else {}
         ),
+    }, None
+
+
+def proportional_candidate(
+    asset, owner, product, direction, report_day, expected,
+    supplement, route, prefix_code, raw_code, strength, inverse,
+):
+    market = asset["market"]
+    code = route.get("code")
+    currency = route.get("currency")
+    fraction = str(inverse.entry_fraction) if inverse else "0.02"
+    if market == "HK":
+        raw_code = hk_symbol(raw_code)
+    expected_code = inverse.code if inverse else f"{prefix_code}.{raw_code}"
+    if (
+        product not in {"stock", "etf"}
+        or route.get("environment") != "SIMULATE"
+        or route.get("approved_fraction") != fraction
+        or not text(currency) or currency != asset.get("currency")
+        or not raw_code or code != expected_code
+        or (direction == "short" and market != "US")
+        or (product == "etf" and prefix_code in {"SH", "SZ"})
+    ):
+        return None, "route_unverified"
+    session = opening(
+        {"sessions": {market: supplement["session"]}}, market, report_day, expected,
+    )
+    if session is None:
+        return None, "opening_unverified"
+    return {
+        "code": code, "instrument_id": owner, "market": market, "product": product,
+        "economic_instrument": code, "direction": direction,
+        "signal": SIGNALS[direction][2], "signal_date": expected.isoformat(),
+        "currency": currency, "order_type": "MARKET", "approved_fraction": fraction,
+        "opens_at": session["opens_at"], "closes_at": session["closes_at"],
+        "timezone": session["timezone"], "session_date": session["session_date"],
+        "strength": strength,
+        **({"inverse_factor": inverse.factor} if inverse else {}),
     }, None
 
 

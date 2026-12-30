@@ -25,11 +25,15 @@ from test_paper_crypto_exec import (
 )
 from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
 from test_paper_entry import (
+    DAY,
     NATIVE_LAUNCH,
     NATIVE_SESSION,
+    OPEN,
     RELEASE,
     PlanningOpenD,
+    approve_fixture_security,
     exercise_paper_fixture,
+    fixture_card_service,
     private_input,
     run_daily_plan,
     show_plan,
@@ -166,6 +170,10 @@ def open_crypto(
     if sdk is not None:
         advance_to_us_open(monkeypatch, clock)
     assert tab_command("cycle", plan["id"]) == 0
+    if sdk is not None:
+        clock.at = OPEN + timedelta(seconds=1)
+        approve_fixture_security(fixture_card_service(home, lambda: clock.at), DAY,
+                                 "US.ABC", 100)
     if partial is not None:
         assert tab_command("reconcile", plan["id"]) == 0
     capsys.readouterr()
@@ -728,13 +736,53 @@ def fill_reduction(http, *, order_id, remaining, status="FILLED", filled=None):
     http.responses["GET", "/fapi/v1/order"] = lookup
 
 
+@pytest.mark.parametrize("failure", ["crypto-only", "mixed", "http-timeout"])
 def test_long_one_third_take_profit_executes_reduce_only_and_keeps_round_open(
     tmp_path,
     monkeypatch,
     capsys,
+    failure,
 ):
-    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
+    from trend_v3.interactive_web import Supervisor
+
+    sdk = None if failure == "crypto-only" else FilledOpenD()
+    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False, sdk=sdk)
     code = "CC.BTCUSDT"
+    clock = opened.clock
+    clock.at = clock.at.astimezone(NOW.tzinfo) + timedelta(seconds=1)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    supervisor = Supervisor(service, startup_pin=RELEASE)
+    credentials = tmp_path / ".config/trend-v3/paper-entry/binance-demo.json"
+    account = ("GET", "/fapi/v2/account")
+    inventory = opened.http.responses[account]
+    if failure == "http-timeout":
+        opened.http.responses[account] = TimeoutError()
+    else:
+        credentials.chmod(0o644)
+    if sdk:
+        sdk.positions.clear()
+    supervisor._start_position_refresh(clock.at)
+    for worker in supervisor.position_workers.values():
+        worker.join(2)
+    assert supervisor.position_refresh["binance"][1] == clock.at + timedelta(minutes=10)
+    refreshed = position_bodies(opened.database)
+    stale = refreshed[code]
+    assert stale["quantity"] == "0.0019" and not stale["attribution_verified"]
+    if sdk:
+        assert refreshed["US.ABC"]["quantity"] == "0"
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
+        supervisor._maintain()
+        assert "ABC</td><td>" not in (opened.root / f"reports/{DAY}.html").read_text()
+        watch = json.loads((opened.root / "held-watch.json").read_text())["symbols"]
+        assert {row["code"] for row in watch} == {code}
+    futu = supervisor.position_workers["futu"]
+    credentials.chmod(0o600)
+    opened.http.responses[account] = inventory
+    clock.at += timedelta(minutes=10)
+    supervisor._start_position_refresh(clock.at)
+    supervisor.position_workers["binance"].join(2)
+    assert supervisor.position_workers["futu"] is futu
+    assert position_bodies(opened.database)[code]["attribution_verified"]
     opened.http.calls.clear()
     opened.http.responses["GET", "/fapi/v1/ticker/price"] = {
         "symbol": "BTCUSDT",
@@ -744,34 +792,12 @@ def test_long_one_third_take_profit_executes_reduce_only_and_keeps_round_open(
         "symbol": "BTCUSDT",
         "markPrice": "80000",
     }
-    opened.clock.at = NOW + timedelta(minutes=3)
-    frozen = prepare_exits(
-        opened.root,
-        opened.clock.at,
-        "v03",
-        [
-            {
-                "code": code,
-                "instrument_id": opened.instruments["BTC-USD"],
-                "labels": ["开香槟"],
-                "temperature": "热",
-            }
-        ],
-    )
-    info = publish_fixture(tmp_path, frozen)
-    assert (
-        exercise_paper_fixture(
-            [
-                "--session",
-                NATIVE_SESSION,
-                "--report-date",
-                info["report_date"],
-                "plan",
-            ]
-        )
-        == 0
-    )
-    plan = json.loads(capsys.readouterr().out)
+    plan, info, _ = plan_exit_edition(tmp_path, opened, capsys, "v03", [{
+        "code": code,
+        "instrument_id": opened.instruments["BTC-USD"],
+        "labels": ["开香槟"],
+        "temperature": "热",
+    }])
     [line] = plan["lines"]
     assert (
         line["action"],

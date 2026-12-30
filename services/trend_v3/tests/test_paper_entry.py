@@ -1289,7 +1289,9 @@ def install_paper_cli_release_pin(home):
         release.chmod(0o600)
 
 
-def run_daily_plan(home, broker, now, live, monkeypatch, *, command=("plan",)):
+def run_daily_plan(
+    home, broker, now, live, monkeypatch, *, command=("plan",), legacy_stock=False,
+):
     install_paper_cli_release_pin(home)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
@@ -1307,10 +1309,12 @@ def run_daily_plan(home, broker, now, live, monkeypatch, *, command=("plan",)):
         "FutuPaperBroker",
         lambda config, **options: FutuPaperBroker(config, sdk=broker, **options),
     )
-    return exercise_paper_fixture(["--session", NATIVE_SESSION, *command])
+    return exercise_paper_fixture(
+        ["--session", NATIVE_SESSION, *command], legacy_stock=legacy_stock,
+    )
 
 
-def exercise_paper_fixture(argv):
+def exercise_paper_fixture(argv, *, legacy_stock=False):
     """Replay synthetic approved decisions against the real plan and order ledger."""
     from trend_v3.paper_approval import ApprovalConfig, ApprovalService, wave_pool_paths
     from trend_v3.paper_store import readonly_store
@@ -1357,6 +1361,11 @@ def exercise_paper_fixture(argv):
                     clock=paper_cli.utc_now, readiness=readiness if paths else None,
                     was_delivered=was_delivered,
                 )
+            if legacy_stock and any(
+                "approved_fraction" in line for line in plan["lines"]
+            ):
+                stored, _ = seed_legacy_security_plan(approval, report_day)
+                plan = paper_cli.public_plan(stored)
             approval.refresh_report(report_day, now=paper_cli.utc_now())
             paper_cli.emit(plan)
             return 0
@@ -1458,7 +1467,7 @@ def test_over_64mb_legitimate_transcript_passes_scope_window_and_tail_consumers(
     start = datetime(2026, 11, 23, 16, tzinfo=taipei)
     window = held_rollout_window(home, live, start)
     sdk = PlanningOpenD()
-    assert run_daily_plan(home, sdk, PREOPEN, live, monkeypatch) == 0
+    assert run_daily_plan(home, sdk, PREOPEN, live, monkeypatch, legacy_stock=True) == 0
     initial_plan = json.loads(capsys.readouterr().out)
 
     rollout = scheduled_rollout(home)
@@ -1499,7 +1508,10 @@ def test_over_64mb_legitimate_transcript_passes_scope_window_and_tail_consumers(
     assert paper_held_window.verified_window(
         json.loads(window.read_bytes()), DAY, "v02", RELEASE, current=True, root=root,
     ) == start
-    assert exercise_paper_fixture(["--session", NATIVE_SESSION, "plan"]) == 0
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: now)
+    assert exercise_paper_fixture(
+        ["--session", NATIVE_SESSION, "plan"], legacy_stock=True,
+    ) == 0
     repeated_plan = json.loads(capsys.readouterr().out)
     (line,) = repeated_plan["lines"]
     assert (line["code"], line["quantity"], line["order_type"]) == (
@@ -1720,14 +1732,14 @@ def test_original_tab_direct_parent_plans_without_process_listing(
     assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
     planned = json.loads(capsys.readouterr().out)
     (line,) = planned["lines"]
-    assert (line["code"], line["quantity"], line["order_type"]) == (
+    assert (line["code"], line["approved_fraction"], line["order_type"]) == (
         "US.ABC",
-        100,
+        "0.02",
         "MARKET",
     )
     assert planned["execution"] == "awaiting_scheduled_tab_approval"
-    assert opend.quote_calls and opend.calls
-    assert opend.writes == []
+    assert not {"quantity", "reference_price"} & line.keys()
+    assert opend.quote_calls == opend.calls == opend.writes == []
     assert listings == []
 
 
@@ -1838,7 +1850,8 @@ def test_original_tab_deeper_ancestry_requires_traversal_proof(
         assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
         planned = json.loads(capsys.readouterr().out)
         (line,) = planned["lines"]
-        assert (line["code"], line["quantity"]) == ("US.ABC", 100)
+        assert (line["code"], line["approved_fraction"]) == ("US.ABC", "0.02")
+        assert "quantity" not in line and "reference_price" not in line
         assert planned["execution"] == "awaiting_scheduled_tab_approval"
     else:
         with pytest.raises(SystemExit) as stopped:
@@ -2036,7 +2049,8 @@ def test_partially_represented_members_keep_empty_plan_unverified(
     assert plan["execution"] == execution
     if positive:
         (line,) = plan["lines"]
-        assert (line["code"], line["quantity"]) == ("US.ABC", 100)
+        assert (line["code"], line["approved_fraction"]) == ("US.ABC", "0.02")
+        assert "quantity" not in line and "reference_price" not in line
     else:
         assert plan["lines"] == []
         assert "approve_all" not in plan
@@ -2129,7 +2143,8 @@ def test_missing_required_seat_keeps_empty_plan_unverified(
     if positive:
         assert plan["execution"] == "awaiting_scheduled_tab_approval"
         (line,) = plan["lines"]
-        assert (line["code"], line["quantity"]) == ("US.ABC", 100)
+        assert (line["code"], line["approved_fraction"]) == ("US.ABC", "0.02")
+        assert "quantity" not in line and "reference_price" not in line
     else:
         status = "evidence_incomplete" if missing_seats else "verified_no_candidates"
         assert plan["execution"] == status
@@ -2209,11 +2224,8 @@ def test_daily_producer_verified_signal_reaches_preopen_plan(
     assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
     (line,) = plan["lines"]
-    assert (line["code"], line["quantity"], line["reference_price"]) == (
-        "US.ABC",
-        100,
-        "20",
-    )
+    assert (line["code"], line["approved_fraction"]) == ("US.ABC", "0.02")
+    assert "quantity" not in line and "reference_price" not in line
     assert line["direction"] == "long" and line["signal"] == "温转热"
     assert opend.writes == []
     with pytest.raises(SystemExit) as stopped:
@@ -2300,12 +2312,14 @@ def test_daily_cli_plans_from_host_receipt_and_retained_sources(
     assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
     planned = json.loads(capsys.readouterr().out)
     (line,) = planned["lines"]
-    actual = (line["code"], line["quantity"], line["order_type"], line["opens_at"])
-    assert actual == ("US.ABC", 100, "MARKET", OPEN.isoformat())
+    actual = (
+        line["code"], line["approved_fraction"], line["order_type"], line["opens_at"],
+    )
+    assert actual == ("US.ABC", "0.02", "MARKET", OPEN.isoformat())
     assert planned["report_version"] == "v02"
     assert planned["execution"] == "awaiting_scheduled_tab_approval"
-    assert "account" not in line
-    assert opend.writes == []
+    assert not {"account", "quantity", "reference_price"} & line.keys()
+    assert opend.quote_calls == opend.calls == opend.writes == []
     assert (root / "reports/_evidence/.paper-entry/state.sqlite3").is_file()
 
     opend.quote_calls.clear()
@@ -2345,21 +2359,31 @@ def test_daily_cli_hk_calendar_and_round_lot(
     add_verified_empty_board_seats(data)
     _, live, _ = daily_files(tmp_path, data)
     opend = PlanningOpenD(market="HK", day_type=day_type, lot=100)
+    calendar = paper_facts.cash_session_kind
+    monkeypatch.setattr(
+        paper_facts, "cash_session_kind",
+        lambda market, day: ("MORNING" if day_type else "CLOSED")
+        if market == "HK" and day.isoformat() == DAY else calendar(market, day),
+    )
     at = datetime.fromisoformat(f"{DAY}T09:20:00+08:00")
     assert run_daily_plan(tmp_path, opend, at, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert opend.writes == []
+    assert opend.quote_calls == opend.calls == opend.writes == []
     if code is None:
         assert plan["lines"] == []
         assert plan["skipped"] == [{"code": "00005", "reason": reason}]
-        assert [method for method, _ in opend.quote_calls] == ["calendar"]
     else:
         (line,) = plan["lines"]
-        assert (line["code"], line["quantity"], line["currency"], line["opens_at"]) == (
+        assert (
+            line["code"], line["approved_fraction"], line["currency"], line["opens_at"],
+        ) == (
             code,
-            100,
+            "0.02",
             "HKD",
             f"{DAY}T09:30:00+08:00",
+        )
+        approve_fixture_security(
+            fixture_card_service(tmp_path, lambda: at), DAY, code, 100,
         )
 
 
@@ -2465,7 +2489,7 @@ def test_daily_cli_plan_rehearses_subset_and_lost_ack_offline(
             return -1, "lost synthetic acknowledgement"
 
     sdk = LostAck()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     assert [line["code"] for line in plan["lines"]] == ["US.ABC", "US.XYZ"]
     item = plan["lines"][0]["item"]
@@ -2569,8 +2593,9 @@ def test_daily_cli_accepts_owner_controlled_native_transcript_only(
         assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
         planned = json.loads(capsys.readouterr().out)
         (line,) = planned["lines"]
-        assert (line["code"], line["quantity"]) == ("US.ABC", 100)
-        assert not opend.writes
+        assert (line["code"], line["approved_fraction"]) == ("US.ABC", "0.02")
+        assert not {"quantity", "reference_price"} & line.keys()
+        assert opend.quote_calls == opend.calls == opend.writes == []
     else:
         with pytest.raises(SystemExit) as stopped:
             run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch)
@@ -2606,10 +2631,24 @@ def test_daily_cli_requires_active_native_security_snapshot(
     opend.security_status = security_status
     assert run_daily_plan(tmp_path, opend, PREOPEN, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert [line["code"] for line in plan["lines"]] == (["US.AAPL"] if eligible else [])
-    assert opend.writes == []
-    if not eligible:
-        assert opend.calls == []
+    [line] = plan["lines"]
+    assert (line["code"], line["approved_fraction"]) == ("US.AAPL", "0.02")
+    assert opend.calls == opend.quote_calls == opend.writes == []
+    service = fixture_card_service(tmp_path, lambda: PREOPEN)
+    if eligible:
+        approve_fixture_security(service, DAY, "US.AAPL", 100)
+    else:
+        from test_paper_approval import request_for
+
+        inspection = service.inspect_report(DAY)
+        [item] = inspection["items"]
+        request = request_for(item, inspection)
+        failed = service.decide(**request)["item"]
+        expected = "market_halted" if True in (basic_status, snapshot_status) else (
+            "market_status_unverified"
+        )
+        assert failed["reason"] == expected and failed["reason_text"]
+        assert failed["approve_token"] != request["signature"] and opend.writes == []
 
 
 class NativeHKFutureOpenD(PlanningOpenD):
@@ -2896,17 +2935,18 @@ def test_daily_cli_uses_native_cash_and_never_guesses_fx(
     sdk = NativeOpenD()
     assert run_daily_plan(tmp_path, sdk, PREOPEN, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert sdk.writes == []
     (line,) = plan["lines"]
-    assert (line["code"], line["quantity"], line["notional"]) == (
-        "US.AAPL",
-        30,
-        "600",
+    assert (line["code"], line["approved_fraction"], line["currency"]) == (
+        "US.AAPL", "0.02", "USD",
     )
-    assert [kind for kind, _ in sdk.calls].count("funds") == (
-        2 if mixed_currency else 1
-    )
-    assert any(kind == "capacity" for kind, _ in sdk.calls)
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+    service = fixture_card_service(tmp_path, lambda: PREOPEN)
+    approve_fixture_security(service, DAY, "US.AAPL", 50)
+    [order] = sdk.writes
+    assert (order["acc_id"], order["qty"], order["trd_env"]) == (42, 50, "SIMULATE")
+    funds_accounts = [params["acc_id"] for kind, params in sdk.calls if kind == "funds"]
+    assert sorted(funds_accounts) == ([42, 43] if mixed_currency else [42])
+    assert not any(kind == "capacity" for kind, _ in sdk.calls)
     assert not any(
         code.startswith("FX.")
         for _, args in sdk.quote_calls
@@ -2945,25 +2985,138 @@ def tab_record(
         stream.write(paper_entry.encode(record) + "\n")
 
 
-def tab_cli(home, monkeypatch, sdk, live, *, start=PREOPEN):
+def tab_cli(home, monkeypatch, sdk, live, *, start=PREOPEN, legacy_stock=False):
     clock = SimpleNamespace(at=start)
 
     def invoke(*args):
         return exercise_paper_fixture(
-            ["--session", NATIVE_SESSION, "--report-date", DAY, *args]
+            ["--session", NATIVE_SESSION, "--report-date", DAY, *args],
+            legacy_stock=legacy_stock,
         )
 
     def wait(seconds):
         clock.at += timedelta(seconds=seconds)
 
     monkeypatch.setattr(paper_cli, "sleep_open", wait, raising=False)
-    run_daily_plan(home, sdk, start, live, monkeypatch)
+    run_daily_plan(home, sdk, start, live, monkeypatch, legacy_stock=legacy_stock)
     monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
     return clock, invoke
 
 
 def show_plan(home, plan, when):
     tab_record(home, "assistant", plan["delivery"], when, phase="final_answer")
+
+
+def fixture_card_service(home, clock):
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    return ApprovalService(
+        ApprovalConfig(home=home, release_pin=RELEASE),
+        ActionSigner(b"fixture-key" * 4),
+        broker_factory=lambda: paper_cli.build_broker(
+            home, paper_cli.settings(home), clock=clock,
+        ),
+        clock=clock,
+    )
+
+
+def approve_fixture_security(service, day, code, shares, *, group=None):
+    from test_paper_approval import request_for
+
+    inspection = service.inspect_report(day)
+    [item] = [
+        item for item in inspection["items"]
+        if item["code"] == code and item.get("approve_token")
+        and (group is None or item["group_name"] == group)
+    ]
+    assert item["approved_fraction"] == "0.02" and item.get("quantity") is None
+    outcome = service.decide(**request_for(item, inspection))["item"]
+    assert outcome["state"] in {"active", "filled"}, outcome
+    assert outcome["quantity"] == shares
+    return outcome
+
+
+def seed_legacy_security_plan(service, day, *, items=None):
+    """Freeze supported numeric stock terms for tests of an already-issued card."""
+    plan, created = service._current(day)
+    scope = service._plan_scope(day, plan, target_revision=plan["report_version"])
+    now = service.clock()
+    with service._live(scope, day) as entry:
+        return freeze_legacy_security_terms(entry, plan, now, items=items), created
+
+
+def freeze_legacy_security_terms(entry, plan, now, *, items=None):
+    from trend_v3.paper_facts import quotes
+    from trend_v3.paper_store import transaction
+
+    with transaction(entry.database) as store:
+        original_items = {}
+        rows = []
+        for line in plan["lines"]:
+            if "approved_fraction" not in line or (
+                items is not None and line["item"] not in items
+            ):
+                continue
+            terms = line.copy()
+            terms.pop("approved_fraction")
+            market = terms.get("quote_market", terms["market"])
+            price, lot, _ = quotes(
+                entry.broker, terms["code"], market, terms["product"],
+                terms["direction"], paper_evidence.day(terms["signal_date"]),
+                ZoneInfo(terms["timezone"]), now,
+                bridge=True, verify_shortability=False,
+            )
+            alias = entry.broker.planning_account(
+                market, terms["product"], terms["currency"], terms["code"], "1",
+            )
+            accounts = entry.broker.account_scope()
+            assert alias in accounts, terms
+            terms.update(
+                account=alias, reference_price=str(price), lot=lot, multiplier="1",
+            )
+            rows.append(terms)
+            original_items[entry.economic_key(terms)] = line["item"]
+            plan["account_scope"][alias] = accounts[alias]
+        sized = entry.size_candidates(store, rows, skipped := [], now)
+        replacements = {
+            original_items[entry.economic_key(terms)]: terms | {
+                "item": original_items[entry.economic_key(terms)],
+            }
+            for terms in sized
+        }
+        plan["lines"] = [
+            replacements.get(line["item"], line)
+            for line in plan["lines"]
+            if line["item"] not in original_items.values()
+            or line["item"] in replacements
+        ]
+        plan["skipped"].extend(skipped)
+        rejected = {
+            path: gap["reason"]
+            for gap in skipped for path in gap.get("observation_paths", ())
+        }
+        old_paths = {
+            line["item"]: line.get("observation_paths", ()) for line in rows
+        }
+        order = {line["item"]: index for index, line in enumerate(plan["lines"], 1)}
+        for observation in plan.get("observations", ()):
+            key = observation.get("item")
+            if key in order:
+                observation["number"] = order[key]
+            elif key in old_paths:
+                [reason] = {rejected[path] for path in old_paths[key]}
+                observation.pop("item")
+                observation.pop("number")
+                observation.update(state="blocked", reason=reason)
+        plan["content_hash"] = paper_entry.fingerprint({
+            key: value for key, value in plan.items()
+            if key not in {"id", "content_hash"}
+        })
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?",
+            (paper_entry.encode(plan), plan["id"]),
+        )
+    return plan
 
 
 @pytest.mark.parametrize(
@@ -3013,7 +3166,7 @@ def test_unambiguous_single_card_fence_preserves_same_day_agreement(
     data, _ = report("ABC")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     card = plan["delivery"]
     tab_record(
@@ -3067,7 +3220,7 @@ def test_bare_agreement_requires_immediately_unambiguous_order_context(
     data, _ = report("ABC")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     prompt = "要把这份日报的文字调大一点吗？"
     if context_change == "same-message":
@@ -3104,7 +3257,9 @@ def test_original_plan_accepts_first_reply_after_open(tmp_path, monkeypatch, cap
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
     morning = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=morning)
+    clock, invoke = tab_cli(
+        tmp_path, monkeypatch, sdk, live, start=morning, legacy_stock=True,
+    )
     original = json.loads(capsys.readouterr().out)
     show_plan(tmp_path, original, morning + timedelta(seconds=1))
     clock.at += timedelta(seconds=2)
@@ -3188,7 +3343,7 @@ def test_same_day_postclose_confirmation_submits_once_and_reads_broker_outcome(
             return result, rows
 
     sdk = AfterClose()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     show_plan(tmp_path, plan, PREOPEN + timedelta(seconds=1))
 
@@ -3228,7 +3383,7 @@ def test_daily_tab_approval_places_selected_market_order_at_open(
     data, _ = report("ABC", "XYZ")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     selected = plan["lines"][0]
     assert (selected["code"], selected["quantity"]) == ("US.ABC", 100)
@@ -3272,7 +3427,7 @@ def test_daily_tab_approval_excludes_other_or_stale_replies(
     data, _ = report("ABC")
     root, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     approve = "确认全部"
     clock.at += timedelta(seconds=1)
@@ -3362,7 +3517,7 @@ def test_daily_retry_requires_fresh_reply_for_reconciled_remainder(
             return status, rows
 
     sdk = RetryOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     plan_id = plan["id"]
     item = plan["lines"][0]["item"]
@@ -3496,7 +3651,8 @@ def test_mixed_markets_late_subset_waits_for_remaining_open(
     sdk = TwoMarketOpenD()
     hk_open = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
     clock, invoke = tab_cli(
-        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=1)
+        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=1),
+        legacy_stock=True,
     )
     plan = json.loads(capsys.readouterr().out)
     items = {line["code"]: line for line in plan["lines"]}
@@ -3544,7 +3700,7 @@ def test_unconfirmed_late_items_survive_restart_without_replay(
     data, _ = report("ABC", "XYZ", "QRS")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     plan_id = plan["id"]
     first, second, third = plan["lines"]
@@ -3660,7 +3816,7 @@ def test_late_confirmation_sends_frozen_quantity_and_does_not_replay_unknown(
             return result
 
     sdk = CurrentAccount()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     assert plan["lines"][0]["quantity"] == 100
     show_plan(tmp_path, plan, PREOPEN + timedelta(seconds=1))
@@ -3808,7 +3964,8 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
     sdk = LatentOpenD()
     hk_open = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
     clock, invoke = tab_cli(
-        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=10)
+        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=10),
+        legacy_stock=True,
     )
     plan = json.loads(capsys.readouterr().out)
     assert len(plan["lines"]) == 4
@@ -3821,10 +3978,10 @@ def test_scheduled_cli_executes_multi_item_groups_without_catchup(
     sdk.controlled = clock
     route = FutuPaperBroker.route
 
-    def delayed_route(broker, line):
+    def delayed_route(broker, line, **options):
         if sdk.inject_latency:
             clock.at += timedelta(seconds=identity_latency)
-        return route(broker, line)
+        return route(broker, line, **options)
 
     monkeypatch.setattr(FutuPaperBroker, "route", delayed_route)
     if miss_us_wake:
@@ -3908,7 +4065,7 @@ def test_daily_cli_accepts_unambiguous_numbered_chinese_approval(
     data, _ = report("ABC", "QRS", "XYZ")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     clock.at += timedelta(seconds=1)
     if competing_plan:
@@ -3981,7 +4138,8 @@ def test_mixed_openings_withdraw_all_preserves_past_and_cancels_future(
     sdk = TwoMarketOpenD()
     hk_open = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
     clock, invoke = tab_cli(
-        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=1)
+        tmp_path, monkeypatch, sdk, live, start=hk_open - timedelta(minutes=1),
+        legacy_stock=True,
     )
     plan = json.loads(capsys.readouterr().out)
     plan_id = plan["id"]
@@ -4264,15 +4422,14 @@ def test_original_second_seat_outside_threshold_keeps_its_verified_candidate(
         plan = json.loads(capsys.readouterr().out)
         if variant in ["legacy", "threshold", "spurious-third"]:
             actual = [
-                (line["code"], line["direction"], line["quantity"])
+                (line["code"], line["direction"], line["approved_fraction"])
                 for line in plan["lines"]
             ]
             if expected is None:
                 expected = actual
-                assert expected == [("US.ABC", "long", 100)]
+                assert expected == [("US.ABC", "long", "0.02")]
             assert actual == expected, variant
-            assert opend.quote_calls and opend.writes == []
-            assert all("EVIL" not in str(call) for call in opend.quote_calls)
+            assert opend.quote_calls == opend.calls == opend.writes == []
             if variant == "threshold":
                 from trend_v3.paper_evidence import candidates
                 from trend_v3.paper_facts import produce
@@ -4372,9 +4529,10 @@ def test_short_cooling_observation_signal(
     plan = json.loads(capsys.readouterr().out)
     if allowed:
         (line,) = plan["lines"]
-        assert (line["direction"], line["signal"], line["quantity"]) == (
-            "short", "凉转寒", 100)
-        assert line["reference_price"] == "20"  # 100000 * 2% / 20
+        assert (line["direction"], line["signal"], line["approved_fraction"]) == (
+            "short", "凉转寒", "0.02")
+        assert {"quantity", "reference_price"}.isdisjoint(line)
+        assert opend.quote_calls == opend.calls == []
     else:
         assert plan["lines"] == []
         assert plan["execution"] == "evidence_incomplete"
@@ -4386,7 +4544,7 @@ def test_daily_cycle_submits_verified_entry_once(tmp_path, monkeypatch, capsys):
     data, _ = report("ABC", "XYZ")
     _, live, _ = daily_files(tmp_path, data)
     sdk = PlanningOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, legacy_stock=True)
     plan = json.loads(capsys.readouterr().out)
     show_plan(tmp_path, plan, clock.at + timedelta(seconds=1))
     clock.at += timedelta(seconds=2)
@@ -4420,7 +4578,9 @@ def test_same_revision_refresh_preserves_pre_submit_plan(
             }])
 
     sdk = CashOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    clock, invoke = tab_cli(
+        tmp_path, monkeypatch, sdk, live, start=now, legacy_stock=True,
+    )
     plan = json.loads(capsys.readouterr().out)
     (line,) = plan["lines"]
     assert (plan["report_version"], line["code"], line["quantity"]) == (
@@ -4604,11 +4764,9 @@ def test_published_order_refresh_preserves_report_binding(
     sdk = PlanningOpenD()
     clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live)
     plan = json.loads(capsys.readouterr().out)
-    clock.at += timedelta(seconds=1)
-    show_plan(tmp_path, plan, clock.at)
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "确认全部", clock.at)
-    assert invoke("cycle", plan["id"]) == 0
+    clock.at = OPEN + timedelta(seconds=1)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    approve_fixture_security(service, DAY, "US.ABC", 100)
     # Exercise the actual trusted-host verifier, with only external share helpers faked.
     import importlib.util
     import sys
@@ -6137,7 +6295,7 @@ def test_dec8_composite_coverage_inherits_only_verified_parent_date(
 
 def frozen_bridge(
     home, specifications, *, late=False, instrument_names=None, group_name=None,
-    cutoff_at=None, cn_currency="CNY",
+    cutoff_at=None, cn_currency="CNY", direction="long", products=None,
 ):
     """Retain synthetic report artifacts at the ordinary CLI's real file seam."""
     codes = [item[0] for item in specifications]
@@ -6152,6 +6310,12 @@ def frozen_bridge(
     verification = json.loads((revision / "report-verification.json").read_bytes())
     group = data["long"][0]
     group.update(seat=4, board_strength=87, coverage={"state": "pending"})
+    temperature, signal, strength = "热", "温转热", 85
+    if direction == "short":
+        data["short"] = [group]
+        data["long"] = []
+        group.update(board_strength=13)
+        temperature, signal, strength = "寒", "凉转寒", 15
     if group_name is not None:
         group["name"] = group_name
     data.update(
@@ -6164,8 +6328,11 @@ def frozen_bridge(
         currency, kind = {
             "CN": (cn_currency, "stock"),
             "US": ("USD", "stock"),
+            "HK": ("HKD", "stock"),
             "CRYPTO": ("USD", "crypto"),
         }[market]
+        if products:
+            kind = products.get(code, kind)
         asset = group["direct"][offset]
         asset.update(
             code=code,
@@ -6190,9 +6357,9 @@ def frozen_bridge(
                 "tickerSymbol": code,
                 "asset": market,
                 "asOfDate": DATA_DAY,
-                "trendTemperatureCurr": "热",
-                "strength": 85,
-                "tickerLabels": ["温转热"] if state == "qualified" else [],
+                "trendTemperatureCurr": temperature,
+                "strength": strength,
+                "tickerLabels": [signal] if state == "qualified" else [],
             }
         )
     data["collection"]["parent_board"] = {
@@ -6231,14 +6398,14 @@ def frozen_bridge(
         native_location = f"{DAY}/v02/{native.name}#$.data[{offset}]"
         observations.append(
             {
-                "projection_path": f"/long/0/direct/{offset}",
+                "projection_path": f"/{direction}/0/direct/{offset}",
                 "identity": asset["instrument_id"],
                 "code": code,
                 "name": asset["name"],
                 "market": market,
                 "instrument_type": asset["instrument_type"],
                 "currency": asset["currency"],
-                "direction": "long",
+                "direction": direction,
                 "group": group["name"],
                 "section": "大类直属",
                 "target_day": DATA_DAY,
@@ -6251,7 +6418,7 @@ def frozen_bridge(
                 "missing_fields": [] if state == "qualified" else ["labels"],
                 "facts": {
                     "current": {
-                        "value": "热",
+                        "value": temperature,
                         "source": f"{native_location}#trendTemperatureCurr",
                     },
                     "labels": {
@@ -6363,17 +6530,11 @@ def kelly_report_capture(tmp_path, monkeypatch, capsys, *, ambiguous=False, minu
     sdk = CashOpenD()
     clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
-    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
-        ("SZ.309987", 700),
-    ]
-    clock.at += timedelta(seconds=1)
-    show_plan(tmp_path, plan, clock.at)
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
-        assert invoke("cycle", plan["id"]) == 0
-    capsys.readouterr()
+    clock.at = now.replace(hour=9, minute=30, second=1)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    approve_fixture_security(service, DAY, "SZ.309987", 700, group="合成制造类")
     [placed] = sdk.writes
+    assert (placed["code"], placed["qty"]) == ("SZ.309987", 700)
     sdk.history = [{
         **placed, "order_id": "paper-a", "order_status": "FILLED_ALL",
         "dealt_qty": 700, "dealt_avg_price": "27.35",
@@ -6523,10 +6684,15 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     assert verified_display(root, info) == display
 
     origin = frozen_report(root, DAY, "v02", RELEASE)
+    from trend_v3.paper_store import execution_line
+
     with paper_entry.transaction(database) as store:
         [body] = store.execute("SELECT body FROM plans WHERE id=?", (plan["id"],))
-        [line] = json.loads(body["body"])["lines"]
-    account = line["account_identity"]
+        frozen_plan = json.loads(body["body"])
+        [line] = frozen_plan["lines"]
+        [attempt] = store.execute("SELECT * FROM attempts WHERE plan=?", (plan["id"],))
+        _, executed = execution_line(store, frozen_plan, line, attempt)
+    account = executed["account_identity"]
     receipt = "futu-order/" + paper_entry.fingerprint([account, "paper-a"])
     ledger.record_fill(
         RoundIdentity(account, "SIMULATE", "SZ.309987", "long",
@@ -6660,6 +6826,20 @@ def cn_bridge(home):
         home,
         [(code, "CN", "qualified") for code in BRIDGE_CN_CODES]
         + [("600005.SH", "CN", "unknown")],
+    )
+
+
+def interactive_cash_bridge(home, root, sdk, clock):
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    install_paper_cli_release_pin(home)
+    return ApprovalService(
+        ApprovalConfig(home=home, data_root=root, release_pin=RELEASE),
+        ActionSigner(b"synthetic bridge fixture key" * 2),
+        broker_factory=lambda: FutuPaperBroker(
+            paper_cli.settings(home), sdk=sdk, clock=clock,
+        ),
+        clock=clock,
     )
 
 
@@ -7214,6 +7394,8 @@ def test_private_bytes_rejects_hardlinked_frame_png(tmp_path):
 def test_delivered_rerun_hands_all_seven_to_paper_plan(
     tmp_path, monkeypatch, capsys, delivery_host,
 ):
+    from test_paper_approval import request_for
+
     home = tmp_path.resolve()
     root, live, now, revision, _ = cn_bridge(home)
     current_reader = root / "reports" / f"{DAY}.html"
@@ -7270,11 +7452,15 @@ def test_delivered_rerun_hands_all_seven_to_paper_plan(
     plan = json.loads(capsys.readouterr().out)
     assert plan["report_version"] == revision.name
     assert [(row["code"], row["state"]) for row in plan["observations"][:7]] == [
-        (code, "blocked" if code == "600003.SH" else "awaiting_approval")
-        for code in BRIDGE_CN_CODES
+        (code, "awaiting_approval") for code in BRIDGE_CN_CODES
     ]
-    assert "600003.SH | 暂不可确认 | 标的已停牌" in plan["display"]
-    assert len(plan["lines"]) == 6
+    assert len(plan["lines"]) == 7
+    assert sdk.calls == sdk.quote_calls == []
+    service = interactive_cash_bridge(home, root, sdk, lambda: now)
+    inspection = service.inspect_report(DAY)
+    [halted] = [row for row in inspection["items"] if row["code"] == "SH.600003"]
+    result = service.decide(**request_for(halted, inspection))["item"]
+    assert (result["reason"], result["reason_text"]) == ("market_halted", "标的已停牌")
     assert sdk.writes == []
 
 
@@ -7334,7 +7520,7 @@ def test_approved_item_from_delivered_rerun_submits_once(
     assert not boundary.wakes
     clock = SimpleNamespace(at=now + timedelta(seconds=1))
     assert run_daily_plan(home, sdk, clock.at, live, monkeypatch,
-                          command=("plan",)) == 0
+                          command=("plan",), legacy_stock=True) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["report_version"] == "v02"
     assert "SH.600004" not in {line["code"] for line in plan["lines"]}
@@ -7350,6 +7536,7 @@ def test_approved_item_from_delivered_rerun_submits_once(
     def invoke():
         return exercise_paper_fixture(
             ["--session", NATIVE_SESSION, "cycle", plan["id"]],
+            legacy_stock=True,
         )
 
     assert invoke() == 2 and sdk.writes == []
@@ -7413,43 +7600,43 @@ class ZeroValueUSOpenD(BridgeOpenD):
 def test_daily_cn_plan_and_execution_with_zero_value_us_position(
     tmp_path, monkeypatch, capsys,
 ):
-    _, live, now, _, _ = frozen_bridge(
+    from test_paper_approval import request_for
+
+    root, live, now, _, _ = frozen_bridge(
         tmp_path, [("600001.SH", "CN", "qualified")],
     )
     sdk = ZeroValueUSOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    assert run_daily_plan(tmp_path, sdk, now, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
-    # CNY 100,000 * 2% / CNY 20 = 100 shares, one round lot.
-    assert [(row["code"], row["quantity"], row["notional"])
-            for row in plan["lines"]] == [("SH.600001", 100, "2000")]
-    assert sdk.positions in sdk.position_reads
+    [line] = plan["lines"]
+    assert (line["code"], line["approved_fraction"]) == ("SH.600001", "0.02")
+    assert {"quantity", "reference_price", "notional"}.isdisjoint(line)
     assert "SH.600001" in plan["display"]
-    assert "数量 100 | 参考价 20 | 估算 2000 CNY" in plan["display"]
-    assert sdk.writes == []
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at += timedelta(seconds=1)
-    assert invoke("cycle", plan["id"]) == 2
-    assert sdk.writes == []
-    capsys.readouterr()
-    sdk.position_reads.clear()
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert invoke("cycle", plan["id"]) == 0
-    capsys.readouterr()
+    assert "账户净资产的 2%" in plan["display"] and "参考价" not in plan["display"]
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+    service = interactive_cash_bridge(tmp_path, root, sdk, lambda: now)
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    request = request_for(item, inspection)
+    result = service.decide(**request)["item"]
+    assert sdk.positions in sdk.position_reads
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
         "SH.600001", 100, "SIMULATE", 42,
     )
+    assert (result["state"], result["quantity"]) == ("active", 100)
+    restarted = interactive_cash_bridge(tmp_path, root, sdk, lambda: now)
+    assert restarted.decide(**request)["idempotent"]
+    assert sdk.writes == [placed]
     sdk.history = [{
         **placed, "order_id": "paper-a", "order_status": "FILLED_ALL",
         "dealt_qty": 100, "dealt_avg_price": "20",
     }]
-    assert invoke("reconcile", plan["id"]) == 0
-    [result] = json.loads(capsys.readouterr().out)["results"]
-    assert (result["state"], result["filled"], result["remaining"]) == (
-        "filled", 100, 0,
+    assert restarted.reconcile_active_orders(DAY)
+    [settled] = restarted.inspect_report(DAY)["items"]
+    assert (settled["state"], settled["filled"], settled["avg_fill_price"]) == (
+        "filled", "100", "20",
     )
-    assert invoke("cycle", plan["id"]) == 0
     assert sdk.writes == [placed]
 
 
@@ -7484,7 +7671,9 @@ def test_daily_native_cash_order_ignores_account_power(
             }])
 
     sdk = NativeCashOpenD()
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    clock, invoke = tab_cli(
+        tmp_path, monkeypatch, sdk, live, start=now, legacy_stock=True,
+    )
     plan = json.loads(capsys.readouterr().out)
     # 150,000 CNY * 2% = 3,000 CNY; /20 = 150 shares -> one 100-share lot.
     # Usable cash is 10,000 CNY; generic account power has no role.
@@ -7533,8 +7722,11 @@ def test_zero_value_position_keeps_holding_and_unknown_valuation_guard(
     _, live, now, _, _ = frozen_bridge(
         tmp_path, [("600001.SH", "CN", "qualified")],
     )
+    from test_paper_approval import request_for
+
     sdk = ZeroValueUSOpenD()
     position = deepcopy(sdk.positions[0])
+    position.update(acc_id=42, code="SH.600002", currency="CNY")
     if valuation == "held-zero":
         position.update(acc_id=42, code="SH.600001", currency="CNY")
     elif valuation == "missing":
@@ -7547,32 +7739,22 @@ def test_zero_value_position_keeps_holding_and_unknown_valuation_guard(
               else "portfolio_exposure_unverified")
     if stage == "plan":
         sdk.positions = [position]
-    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    clock, _ = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
-    if stage == "plan":
-        assert plan["lines"] == []
-        assert {item["reason"] for item in plan["skipped"]} == {reason}
-        assert [position] in sdk.position_reads
-        assert sdk.writes == []
-    else:
-        assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
-            ("SH.600001", 100),
-        ]
-        clock.at += timedelta(seconds=1)
-        tab_record(
-            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer",
-        )
-        clock.at = datetime.fromisoformat(f"{DAY}T10:00:00+08:00")
-        sdk.snapshot_time = f"{DAY} 09:59:00"
+    [line] = plan["lines"]
+    assert (line["code"], line["approved_fraction"]) == ("SH.600001", "0.02")
+    assert sdk.position_reads == sdk.writes == []
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    if stage == "submit":
+        clock.at += timedelta(seconds=5)
         sdk.positions = [position]
-        sdk.position_reads.clear()
-        tab_record(tmp_path, "user", "只确认第1项", clock.at)
-        assert invoke("cycle", plan["id"]) == 0
-        output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        [result] = next(row["results"] for row in output if row.get("results"))
-        assert (result["state"], result["reason"]) == ("active", None)
-        [ordered] = sdk.writes
-        assert (ordered["code"], ordered["qty"]) == ("SH.600001", 100)
+    request = request_for(item, inspection)
+    result = service.decide(**request)["item"]
+    assert result["reason"] == reason and result["reason_text"]
+    assert result["approve_token"] != request["signature"]
+    assert [position] in sdk.position_reads and sdk.writes == []
     assert position["qty"] == 7
 
 
@@ -7586,18 +7768,15 @@ def test_daily_bridge_preflights_seven_qualified_items_outside_legacy_seats(
     assert run_daily_plan(tmp_path, sdk, now, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["execution"] == "awaiting_scheduled_tab_approval"
-    assert {r["code"]: r["quantity"] for r in plan["lines"]} == {
-        "SH.600001": 100,
-        "SH.600002": 100,
-        "SH.600003": 100,
-        "SH.600004": 100,
-        "SZ.000001": 100,
-        "SZ.000002": 100,
-        "SZ.300001": 100,
+    assert {r["code"] for r in plan["lines"]} == {
+        "SH.600001", "SH.600002", "SH.600003", "SH.600004",
+        "SZ.000001", "SZ.000002", "SZ.300001",
     }
+    for line in plan["lines"]:
+        assert line["approved_fraction"] == "0.02"
+        assert {"quantity", "reference_price", "notional"}.isdisjoint(line)
     assert "600005" not in plan["delivery"]
-    assert all("600005" not in str(item) for item in sdk.quote_calls)
-    assert sdk.writes == []
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
 def test_display_only_class_preserves_paper_inputs(tmp_path, monkeypatch, capsys):
@@ -7648,7 +7827,7 @@ def test_display_only_class_preserves_paper_inputs(tmp_path, monkeypatch, capsys
         assert plan["execution"] == "awaiting_scheduled_tab_approval"
         assert broker.writes == []
         return inventory, [
-            (line["code"], line["direction"], line["quantity"])
+            (line["code"], line["direction"], line["approved_fraction"])
             for line in plan["lines"]
         ]
 
@@ -7661,34 +7840,53 @@ def test_display_only_class_preserves_paper_inputs(tmp_path, monkeypatch, capsys
             ("/long/0/direct/1", "exact-CN-600005.SH", "Verified board group",
              "long", "unknown"),
         ],
-        [("SH.600001", "long", 100)],
+        [("SH.600001", "long", "0.02")],
     )
 
 
 def test_daily_bridge_halted_item_does_not_block_other_six(
     tmp_path, monkeypatch, capsys
 ):
-    _, live, now, _, _ = cn_bridge(tmp_path)
+    from test_paper_approval import request_for
+
+    root, live, now, _, _ = cn_bridge(tmp_path)
     sdk = BridgeOpenD(halted="SH.600003")
     assert run_daily_plan(tmp_path, sdk, now, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
     assert {row["code"] for row in plan["lines"]} == {
         "SH.600001",
         "SH.600002",
+        "SH.600003",
         "SH.600004",
         "SZ.000001",
         "SZ.000002",
         "SZ.300001",
     }
-    assert {"code": "600003.SH", "reason": "market_halted"} in plan["skipped"]
+    assert sdk.calls == sdk.quote_calls == []
+    service = interactive_cash_bridge(tmp_path, root, sdk, lambda: now)
+    inspection = service.inspect_report(DAY)
+    openable = {
+        item["code"]: item for item in inspection["items"] if item.get("approve_token")
+    }
+    assert set(openable) == {line["code"] for line in plan["lines"]}
+    item = service.decide(**request_for(openable["SH.600003"], inspection))["item"]
+    assert item["reason"] == "market_halted" and item["reason_text"] == "标的已停牌"
     assert sdk.writes == []
+    remaining = service.inspect_report(DAY)["items"]
+    assert {
+        row["code"] for row in remaining if row.get("approve_token")
+    } == set(openable)
+    assert all(row["state"] == "actionable" for row in remaining
+               if row["code"] in set(openable) - {item["code"]})
 
 
 @pytest.mark.parametrize("all_blocked", [False, True], ids=["mixed", "all-blocked"])
 def test_daily_card_explains_distinct_opening_blockers(
     tmp_path, monkeypatch, capsys, all_blocked,
 ):
-    _, live, now, _, _ = cn_bridge(tmp_path)
+    from test_paper_approval import request_for
+
+    root, live, now, _, _ = cn_bridge(tmp_path)
 
     class ExistingExposure(BridgeOpenD):
         def get_market_state(self, *, code_list):
@@ -7717,52 +7915,52 @@ def test_daily_card_explains_distinct_opening_blockers(
         for code in held
     ]
     clock, call = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
-    output = capsys.readouterr().out
-    plan = json.loads(output)
-    display = plan["display"]
-    skipped = {
-        "SH.600001": "instrument_position",
-        "SH.600002": "instrument_working_order",
-        "SH.600003": "instrument_order_reconciliation_pending",
-        "SH.600004": "instrument_working_order",
-        "SZ.000001": "instrument_order_reconciliation_pending",
-        "300001.SZ": "market_halted",
-        "600005.SH": "observation_unverified",
+    plan = json.loads(capsys.readouterr().out)
+    blockers = {
+        "SH.600001": ("instrument_position", "已有持仓"),
+        "SH.600002": ("instrument_working_order", "已有挂单"),
+        "SH.600003": (
+            "instrument_order_reconciliation_pending", "委托状态待核，需对账",
+        ),
+        "SH.600004": ("instrument_working_order", "已有挂单"),
+        "SZ.000001": (
+            "instrument_order_reconciliation_pending", "委托状态待核，需对账",
+        ),
+        "SZ.300001": ("market_halted", "标的已停牌"),
     }
     if all_blocked:
-        skipped["SZ.000002"] = "instrument_position"
-    assert {item["code"]: item["reason"] for item in plan["skipped"]} == skipped
-    for code, reason in {
-        "600001.SH": "已有持仓",
-        "600002.SH": "已有挂单",
-        "600003.SH": "委托状态待核，需对账",
-        "600004.SH": "已有挂单",
-        "000001.SZ": "委托状态待核，需对账",
-        "300001.SZ": "标的已停牌",
-    }.items():
-        assert f"{code} | 暂不可确认 | {reason}" in display.splitlines()
-    assert "private-id-" not in output
-    assert sdk.writes == []
-    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == (
-        [] if all_blocked else [("SZ.000002", 100)]
-    )
-
+        blockers["SZ.000002"] = ("instrument_position", "已有持仓")
+    assert {item["code"]: item["reason"] for item in plan["skipped"]} == {
+        "600005.SH": "observation_unverified"
+    }
+    assert {line["code"] for line in plan["lines"]} == set(blockers) | {"SZ.000002"}
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", "确认全部", clock.at)
     assert call("cycle", plan["id"]) == 2
     assert sdk.writes == []
     clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", display, clock.at, phase="final_answer")
-    clock.at = datetime.fromisoformat(f"{DAY}T15:05:00+08:00")
-    sdk.snapshot_time = f"{DAY} 15:00:00"
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", "确认全部", clock.at)
-    assert call("cycle", plan["id"]) == (2 if all_blocked else 0)
+    assert call("cycle", plan["id"]) == 2
+    assert sdk.writes == []
+
+    service = interactive_cash_bridge(tmp_path, root, sdk, lambda: clock.at)
+    for code, reasons in blockers.items():
+        inspection = service.inspect_report(DAY)
+        [item] = [row for row in inspection["items"] if row["code"] == code]
+        request = request_for(item, inspection)
+        outcome = service.decide(**request)["item"]
+        assert (outcome["reason"], outcome["reason_text"]) == reasons
+        assert outcome["approve_token"] != request["signature"]
+        assert "private-id-" not in json.dumps(outcome)
+        assert sdk.writes == []
+    if not all_blocked:
+        approve_fixture_security(service, DAY, "SZ.000002", 100)
     assert [(order["code"], order["qty"]) for order in sdk.writes] == (
         [] if all_blocked else [("SZ.000002", 100)]
     )
-    if all_blocked:
-        assert "000002.SZ | 暂不可确认 | 已有持仓" in display.splitlines()
-        assert "delivery" not in plan and "回复「" not in display
 
 
 def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
@@ -7781,7 +7979,9 @@ def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
         "acc_id": 42, "code": "SH.600001", "currency": "CNY", "qty": 100,
         "market_val": 2000,
     }]
-    clock, call = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    clock, call = tab_cli(
+        tmp_path, monkeypatch, sdk, live, start=now, legacy_stock=True,
+    )
     candidate = json.loads(capsys.readouterr().out)
     plan_id = candidate["id"]
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
@@ -7876,6 +8076,8 @@ def test_daily_bridge_rejects_mixed_revision_cutoff_and_identity(
 def test_daily_bridge_links_verified_item_once_and_keeps_gaps(
     tmp_path, monkeypatch, capsys
 ):
+    from test_paper_approval import request_for
+
     root, live, now, revision, selection = frozen_bridge(
         tmp_path,
         [
@@ -7915,11 +8117,12 @@ def test_daily_bridge_links_verified_item_once_and_keeps_gaps(
     sdk = BridgeOpenD()
     assert run_daily_plan(tmp_path, sdk, now, live, monkeypatch) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert [(r["code"], r["quantity"]) for r in plan["lines"]] == [("SH.600001", 100)]
+    assert [(r["code"], r["approved_fraction"]) for r in plan["lines"]] == [
+        ("SH.600001", "0.02"), ("US.600001.SH", "0.02"),
+    ]
     assert {
         ("600002.SH", "observation_unverified"),
         ("600003.SZ", "route_unverified"),
-        ("600001.SH", "simulate_account_unavailable"),
         ("600004.SH", "observation_withdrawn"),
     } <= {(row["code"], row["reason"]) for row in plan["skipped"]}
     scope = {
@@ -7938,7 +8141,15 @@ def test_daily_bridge_links_verified_item_once_and_keeps_gaps(
         "/long/0/direct/0",
         "/long/1/direct/0",
     ]
-    assert sdk.writes == []
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+    approval = interactive_cash_bridge(tmp_path, root, sdk, lambda: now)
+    inspection = approval.inspect_report(DAY)
+    [wrong_market] = [
+        row for row in inspection["items"] if row["code"] == "US.600001.SH"
+    ]
+    refused = approval.decide(**request_for(wrong_market, inspection))["item"]
+    assert refused["reason"] == "simulate_account_unavailable"
+    assert refused["reason_text"] and sdk.writes == []
 
 
 def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
@@ -7946,6 +8157,8 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     monkeypatch,
     capsys,
 ):
+    from test_paper_approval import request_for
+
     historical = tmp_path / "previous-isolated-run"
     old_root, _, _, _, _ = frozen_bridge(
         historical,
@@ -7969,8 +8182,8 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     cn_sdk = BridgeOpenD()
     assert run_daily_plan(first_late, cn_sdk, late_at, late_owner, monkeypatch) == 0
     late_plan = json.loads(capsys.readouterr().out)
-    assert [(row["code"], row["quantity"]) for row in late_plan["lines"]] == [
-        ("SH.600001", 100)
+    assert [(row["code"], row["approved_fraction"]) for row in late_plan["lines"]] == [
+        ("SH.600001", "0.02")
     ]
     assert cn_sdk.writes == []
 
@@ -7983,9 +8196,9 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     sdk = PlanningOpenD()
     clock, invoke = tab_cli(home, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
-    assert [(r["code"], r["quantity"]) for r in plan["lines"]] == [
-        ("US.ABC", 100),
-        ("US.XYZ", 100),
+    assert [(r["code"], r["approved_fraction"]) for r in plan["lines"]] == [
+        ("US.ABC", "0.02"),
+        ("US.XYZ", "0.02"),
     ]
     reader = root / "reports" / f"{DAY}.html"
 
@@ -8000,11 +8213,15 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     tab_record(home, "user", "只确认第1项", clock.at, recipient="other-tab")
     assert invoke("cycle", plan["id"]) == 2
     assert sdk.writes == []
-    clock.at += timedelta(seconds=1)
-    tab_record(home, "user", "只确认第1项", clock.at)
-    assert invoke("approve", plan["id"]) == 0
     assert positions() == []
-    assert invoke("cycle", plan["id"]) == 0
+    clock.at = OPEN + timedelta(seconds=1)
+    service = fixture_card_service(home, lambda: clock.at)
+    inspection = service.inspect_report(DAY)
+    [opening] = [item for item in inspection["items"] if item["code"] == "US.ABC"]
+    request = request_for(opening, inspection)
+    assert opening["approved_fraction"] == "0.02" and opening.get("quantity") is None
+    submitted = service.decide(**request)["item"]
+    assert submitted["state"] == "active" and submitted["quantity"] == 100
     (order,) = sdk.writes
     assert (order["code"], order["qty"], order["trd_env"]) == (
         "US.ABC",
@@ -8044,7 +8261,8 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     report_fill(40, "FILLED_PART")
     report_fill(40, "FILLED_PART")
     report_fill(100, "FILLED_ALL")
-    assert invoke("cycle", plan["id"]) == 0
+    assert invoke("reconcile", plan["id"]) == 0
+    assert service.decide(**request)["idempotent"] is True
     assert len(sdk.writes) == 1
     sdk.positions = []
     assert invoke("reconcile", plan["id"]) == 0
@@ -9678,6 +9896,8 @@ def previous_close_bridge(home, specifications=None):
 def test_previous_close_a_share_plans_for_next_report_and_submits_once(
     tmp_path, monkeypatch, capsys,
 ):
+    from test_paper_approval import request_for
+
     root, live, evening, _, _ = previous_close_bridge(tmp_path)
 
     class LostAck(BridgeOpenD):
@@ -9691,11 +9911,11 @@ def test_previous_close_a_share_plans_for_next_report_and_submits_once(
         command=("--report-date", DAY, "plan"),
     ) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
-        ("SH.600001", 100),
+    assert [(line["code"], line["approved_fraction"]) for line in plan["lines"]] == [
+        ("SH.600001", "0.02"),
     ]
     assert plan["execution"] == "awaiting_scheduled_tab_approval"
-    assert sdk.writes == []
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
     clock = SimpleNamespace(at=evening + timedelta(seconds=1))
     monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
     monkeypatch.setattr(paper_cli, "sleep_open", lambda seconds: setattr(
@@ -9716,30 +9936,26 @@ def test_previous_close_a_share_plans_for_next_report_and_submits_once(
         error = capsys.readouterr().err
         assert "此命令已停用" in error
     assert sdk.writes == []
-    def invoke(*args):
-        return exercise_paper_fixture([
-            "--session", NATIVE_SESSION, "--report-date", DAY, *args,
-        ])
-
+    service = interactive_cash_bridge(tmp_path, root, sdk, lambda: clock.at)
+    [notice] = service.inspect_report(DAY)["items"]
+    assert notice["state"] == "night_planning_only" and "approve_token" not in notice
     clock.at = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
-    assert invoke("cycle", plan["id"]) == 2
-    capsys.readouterr()
-    assert sdk.writes == []  # Last evening's reply cannot carry across midnight.
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    assert item["state"] == "actionable" and sdk.writes == []
     clock.at += timedelta(seconds=1)
     sdk.snapshot_time = f"{DAY} 09:30:00"
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
-        assert invoke("cycle", plan["id"]) == 0
-    capsys.readouterr()
-    assert len(sdk.writes) == 1
+    request = request_for(item, inspection)
+    result = service.decide(**request)["item"]
+    assert result["state_text"] == "结果待核" and "approve_token" not in result
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"]) == (
         "SH.600001", 100, "SIMULATE",
     )
-    # Every CLI invocation reconstructs the service from its durable database.
-    for command in ("cycle", "reconcile", "cycle"):
-        assert invoke(command, plan["id"]) == 0
-        capsys.readouterr()
+    restarted = interactive_cash_bridge(tmp_path, root, sdk, lambda: clock.at)
+    [item] = restarted.inspect_report(DAY)["items"]
+    assert item["state"] == "unknown" and "approve_token" not in item
+    assert restarted.decide(**request)["idempotent"]
     assert sdk.writes == [placed]  # UNKNOWN is not permission to replay.
 
 
@@ -9976,6 +10192,8 @@ def separate_bridge_route_evidence(root, product, at, *, details=None, update_at
             for path in (signal_path, route_path)
         ],
     }
+    if product == "etf":
+        row["name"] = "盈富基金"
     report = {
         "date": DAY, "cutoff": cutoff, "board_version": "v1",
         "collection": {
@@ -10022,6 +10240,8 @@ def test_paper_bridge_checks_cutoff_on_separate_route_rows(
         assert route["route"]["value"]["code"] == (
             "HK.02800" if product == "etf" else "US.MES2612"
         )
+        if product == "etf":
+            assert route["route"]["source"] == "Daily report product and local calendar"
     else:
         assert "route" not in route and "session" not in route
         assert route["reason"] == "observation_time_unverified"
@@ -10755,27 +10975,17 @@ def test_previous_close_shared_stock_preserves_each_parent_evidence(
     assert run_daily_plan(tmp_path, sdk, evening, live, monkeypatch,
                           command=("--report-date", DAY, "plan")) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
-        ("SH.600001", 100),
+    assert [(line["code"], line["approved_fraction"]) for line in plan["lines"]] == [
+        ("SH.600001", "0.02"),
     ]
     assert [row["state"] for row in plan["observations"]] == (
         ["blocked", "awaiting_approval"] if bad_first
         else ["awaiting_approval", "blocked"]
     )
     assert sdk.writes == []
-    clock = SimpleNamespace(at=datetime.fromisoformat(f"{DAY}T09:20:00+08:00"))
-    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
-    monkeypatch.setattr(paper_cli, "sleep_open", lambda seconds: setattr(
-        clock, "at", clock.at + timedelta(seconds=seconds),
-    ))
-    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
-        assert exercise_paper_fixture([
-            "--session", NATIVE_SESSION, "--report-date", DAY, "cycle", plan["id"],
-        ]) == 0
-    capsys.readouterr()
+    now = datetime.fromisoformat(f"{DAY}T09:20:01+08:00")
+    service = interactive_cash_bridge(tmp_path, root, sdk, lambda: now)
+    approve_fixture_security(service, DAY, "SH.600001", 100)
     assert len(sdk.writes) == 1
 
 
@@ -10998,6 +11208,48 @@ def test_evening_publication_preserves_first_edition_and_only_adds_new_class(
     assert repeated["path"] == second["path"]
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     assert boundary.wakes == []
+
+
+
+@pytest.mark.parametrize("gap", ["market_no_session", "verified_no_candidates",
+                                 "etf_exposure_unverified"])
+def test_empty_plan_with_prior_security_fill_never_reads_futu(
+    tmp_path, monkeypatch, capsys, gap,
+):
+    from test_held_exit import open_stock
+
+    root, _, sdk, clock, _ = open_stock(tmp_path, monkeypatch, capsys)
+    service = fixture_card_service(tmp_path, lambda: clock.at)
+    old, _ = service._current(DAY)
+    next_day = "2026-11-25"
+    scope = session() | {"date": next_day}
+    data = {"date": next_day}
+    routes = {} if gap == "verified_no_candidates" else {
+        "/long/0/direct/0": {
+            "observation": {"code": "XYZ", "market": "US", "state": "qualified",
+                            "missing_fields": []},
+            "reason": gap,
+        },
+    }
+    facts = {"daily_bridge_routes": routes, "report_version": "v01",
+             "report_context": old["report_context"]}
+
+    class TracedFutu(FutuPaperBroker):
+        def account_scope(self):
+            sdk.quote_calls.append("scope")
+            return super().account_scope()
+
+    sdk.calls.clear()
+    sdk.quote_calls.clear()
+    clock.at += timedelta(days=1)
+    with service._live(scope, next_day) as entry:
+        entry.broker = TracedFutu(paper_settings(), sdk=sdk)
+        plan = entry.plan(data, facts, now=clock.at)
+    assert plan["lines"] == [] and plan["account_scope"] == {}
+    assert sdk.calls == sdk.quote_calls == []
+    with paper_entry.transaction(service.database) as ledger:
+        [held] = ledger.execute("SELECT body FROM positions").fetchall()
+        assert json.loads(held["body"])["quantity"] == "100"
 
 
 def test_cross_day_holdings_render_without_same_revision_plan_or_opend(
@@ -12048,6 +12300,7 @@ def test_replaced_tab_supersedes_empty_plan_without_weakening_guards(
         ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
         ActionSigner(b"legacy-state-test-key" * 2),
         broker_factory=lambda: FutuPaperBroker(paper_settings(), sdk=sdk),
+        clock=lambda: PREOPEN,
     )
     previous_bytes = paper_entry.encode(plan)
     with read_execution(database) as (store, _schemas):
@@ -12061,10 +12314,26 @@ def test_replaced_tab_supersedes_empty_plan_without_weakening_guards(
             paper_cli.main(["--session", NATIVE_SESSION, "plan"])
         return
     if blocker in {"active", "unknown"}:
-        # The old order in this fixture has no retained line.
-        with pytest.raises(StopIteration):
-            service.inspect_report(DAY, now=PREOPEN)
-        assert not sdk.writes
+        from test_paper_approval import request_for
+
+        # The old order has no retained line, so the fresh proportional card
+        # can be shown but must fail closed during pre-trade exposure checks.
+        inspection = service.inspect_report(DAY, now=PREOPEN)
+        [item] = [row for row in inspection["items"] if row.get("approve_token")]
+        request = request_for(item, inspection)
+        outcome = service.decide(**request, now=PREOPEN)["item"]
+        assert outcome["reason"] == "portfolio_exposure_unverified"
+        assert outcome["reason_text"]
+        assert outcome["approve_token"] != request["signature"]
+        with read_execution(database) as (store, _schemas):
+            [remaining] = store.execute(
+                "SELECT token, plan, state FROM attempts"
+            ).fetchall()
+            assert tuple(remaining) == ("attempt", plan["id"], blocker)
+            assert store.execute(
+                "SELECT body FROM plans WHERE id=?", (plan["id"],),
+            ).fetchone()[0] == previous_bytes
+        assert sdk.writes == []
         return
     inspected = service.inspect_report(DAY, now=PREOPEN)
     current = service._current(DAY)[0]
@@ -13943,7 +14212,7 @@ def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
     verified_report, verified_facts = produce()
     candidates, _ = paper_evidence.candidates(verified_report, verified_facts)
     assert [candidate["code"] for candidate in candidates] == ["US.ABC"]
-    assert sdk.quote_calls
+    assert sdk.quote_calls == sdk.calls == sdk.writes == []
 
     # A caller with previously built route facts must still recheck the current parent.
     verified_report["collection"]["parent_board"]["groups"][0]["temperature"] = "平"
@@ -14225,7 +14494,8 @@ def test_paper_2026_calendar_alias_rejects_stale_parent_and_accepts_corrected(tm
     accepted = row | {"target_day": corrected, "actual_day": corrected}
     assert paper_evidence.parent_class_entry_gap(projection, accepted) is None
     result, sdk = preflight(accepted)
-    assert "route" in result and sdk.quote_calls
+    assert result["route"]["value"]["code"] == "SH.600566"
+    assert sdk.calls == sdk.quote_calls == []
 
 
 def test_paper_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
@@ -14244,11 +14514,31 @@ def test_paper_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
             paper_evidence.day(basis)
         )
     assert paper_evidence.parent_class_entry_gap(projection, row) is None
-    accepted, sdk = preflight(row)
-    assert "route" in accepted and sdk.quote_calls
+    blocked, sdk = preflight(row)
+    assert blocked["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
     assert paper_evidence.target(collection, "HK", report_date) is None
     blocked, sdk = preflight(row | {"market": "HK"})
     assert blocked["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
+def test_paper_2027_calendar_alias_opens_without_futu(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis = "2027-01-06", "2027-01-05"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    projection, _, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    report_date = paper_evidence.day(report_day)
+    for label in ("CN", "cn_equity"):
+        target = paper_evidence.target(projection["collection"], label, report_date)
+        assert target.isoformat() == basis
+    accepted, sdk = preflight(row)
+    assert accepted["route"]["value"]["approved_fraction"] == "0.02"
+    assert accepted["session"]["opens_at"] == "2027-01-06T09:30:00+08:00"
     assert sdk.calls == sdk.quote_calls == []
 
 

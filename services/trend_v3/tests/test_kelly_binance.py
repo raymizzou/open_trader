@@ -31,8 +31,11 @@ from test_paper_crypto_plan import NOW, crypto_bridge, save_crypto_bridge
 from test_paper_entry import (
     DAY,
     NATIVE_SESSION,
+    OPEN,
     RELEASE,
+    approve_fixture_security,
     exercise_paper_fixture,
+    fixture_card_service,
     private_input,
     tab_record,
 )
@@ -441,6 +444,7 @@ def open_btc(
     quantity,
     short=False,
     sdk=None,
+    legacy_stock=False,
 ):
     fixture = crypto_bridge(home, cutoff=now, stock=sdk is not None)
     root, live, directory, projection, selection, native = fixture
@@ -518,6 +522,7 @@ def open_btc(
         capsys,
         now=now,
         sdk=sdk,
+        legacy_stock=legacy_stock,
     )
     [line] = [item for item in plan["lines"] if item["code"] == "CC.BTCUSDT"]
     assert (line["code"], line["direction"], Decimal(line["quantity"])) == (
@@ -551,6 +556,10 @@ def open_btc(
                 "cycle receipt observer did not stop"
             )
     capsys.readouterr()
+    if sdk is not None and not legacy_stock:
+        clock.at = OPEN + timedelta(seconds=1)
+        approve_fixture_security(fixture_card_service(home, lambda: clock.at), DAY,
+                                 "US.ABC", 100)
     [risk] = http.responses["GET", "/fapi/v2/positionRisk"]({"symbol": "BTCUSDT"})
     risk.update(entryPrice="50000", markPrice="50000")
     [(_, request)] = [
@@ -1059,6 +1068,7 @@ def test_open_btc_reclaims_receipt_observer_before_next_edition(
                 order_id=62291,
                 quantity="0.002",
                 sdk=sdk,
+                legacy_stock=True,
             )
             assert len(threads) == 1
             assert observer_finished.is_set()

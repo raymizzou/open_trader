@@ -201,6 +201,19 @@ def cash_calendar_market(market):
     return CASH_CALENDAR_MARKET_ALIASES.get(label, label)
 
 
+def cash_session_kind(market, session_day):
+    market = cash_calendar_market(market)
+    holidays = _HOLIDAYS.get(market, {}).get(session_day.year)
+    if holidays is None:
+        return None
+    stamp = session_day.isoformat()
+    if session_day.weekday() >= 5 or stamp[5:] in holidays:
+        return "CLOSED"
+    if market == "HK" and stamp in _HK_HALF_DAYS.get(session_day.year, ()):
+        return "MORNING"
+    return "WHOLE"
+
+
 def _hk_cash_close(target_day, proof):
     if isinstance(proof, dict) and proof.get("state") == "verified":
         closes = proof.get("session_closes")

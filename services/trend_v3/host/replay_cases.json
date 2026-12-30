@@ -33,7 +33,8 @@
      "601816.SH",
      "601098.SH"
     ],
-    "quantity": 2000
+    "quantity": 2000,
+    "fraction": "0.02"
    }
   },
   {
@@ -154,10 +155,13 @@
      "600000.SH",
      "000333.SZ",
      "000429.SZ",
-     "001872.SZ"
+     "001872.SZ",
+     "0300.HK"
     ],
     "quantity": 2000,
-    "deny": ["600000.SH"]
+    "fraction": "0.02",
+    "deny": ["600000.SH"],
+    "observe_only": ["0300.HK"]
    }
   },
   {
@@ -177,12 +181,13 @@
    "trade": {
     "at": "2026-12-29T11:14+08:00",
     "codes": ["601156.SH", "601928.SH", "603658.SH", "601825.SH"],
-    "quantity": 2000
+    "quantity": 2000,
+    "fraction": "0.02"
    }
   },
   {
    "id": "C7",
-   "title": "构造用例：美股和普通美国ETF漏代码，只有美股通过开仓审批",
+   "title": "构造用例：美股和普通美国ETF漏代码，两者均通过开仓审批",
    "issue": 768,
    "fixture_only": true,
    "day": "2026-12-30",
@@ -190,17 +195,232 @@
     {
      "at": "2026-12-30T06:04+08:00",
      "completed_has": ["美股", "美国ETF"],
-     "openable": {"美股": ["AAPL"]},
-     "text_has": ["SPY"],
-     "not_openable": ["SPY"]
+     "openable": {"美股": ["AAPL"], "美国ETF": ["SPY"]},
+     "text_has": ["SPY"]
     }
    ],
    "trade": {
     "at": "2026-12-30T06:04+08:00",
-    "codes": ["AAPL"],
+    "codes": ["AAPL", "SPY"],
     "market": "US",
-    "quantity": 2000
+    "quantity": 2000,
+    "fraction": "0.02"
    }
+  },
+  {
+   "id": "E1",
+   "title": "构造用例：富途断线且有已成交历史，两批证券均有开仓卡",
+   "issue": 769,
+   "fixture_only": true,
+   "day": "2026-12-31",
+   "checks": [
+    {
+     "at": "2026-12-31T06:02+08:00",
+     "openable": {
+      "美股": [
+       "MSFT"
+      ],
+      "美国ETF": [
+       "QQQ"
+      ]
+     },
+     "not_openable": [
+      "2800.HK",
+      "600000.SH",
+      "0005.HK"
+     ]
+    },
+    {
+     "at": "2026-12-31T06:04+08:00",
+     "openable": {
+      "美股": [
+       "MSFT"
+      ],
+      "美国ETF": [
+       "QQQ"
+      ],
+      "香港ETF": [
+       "2800.HK"
+      ],
+      "老登资产代表": [
+       "600000.SH"
+      ],
+      "港股科技": [
+       "0005.HK"
+      ]
+     }
+    }
+   ],
+   "trade": {
+    "first_wave": {"at": "2026-12-31T06:02+08:00", "codes": ["MSFT", "QQQ"]},
+    "at": "2026-12-31T06:04+08:00",
+    "codes": [
+     "MSFT",
+     "QQQ",
+     "2800.HK",
+     "600000.SH",
+     "0005.HK"
+    ],
+    "quantity": 2000,
+    "fraction": "0.02",
+    "offline": true,
+    "market": "mixed"
+   }
+  },
+  {
+   "id": "E2-long",
+   "title": "构造用例：美股和美国 ETF 做多，按点击时价格算股数",
+   "issue": 769,
+   "fixture_only": true,
+   "day": "2026-12-30",
+   "checks": [
+    {
+     "at": "2026-12-30T06:04+08:00",
+     "openable": {
+      "美股": [
+       "AAPL"
+      ],
+      "美国ETF": [
+       "SPY"
+      ]
+     }
+    }
+   ],
+   "trade": {
+    "at": "2026-12-30T06:04+08:00",
+    "codes": [
+     "AAPL",
+     "SPY"
+    ],
+    "quantity": 1000,
+    "fraction": "0.02",
+    "market": "US",
+    "click_price": 20,
+    "manual_exits": [
+     "SPY"
+    ]
+   }
+  },
+  {
+   "id": "E2-short",
+   "title": "构造用例：美股和美国 ETF 做空、香港 ETF 做多",
+   "issue": 769,
+   "fixture_only": true,
+   "day": "2026-12-31",
+   "checks": [
+    {
+     "at": "2026-12-31T06:04+08:00",
+     "openable": {
+      "美股": [
+       "MSFT"
+      ],
+      "美国ETF": [
+       "QQQ"
+      ],
+      "香港ETF": [
+       "2800.HK"
+      ],
+      "港股科技": [
+       "0005.HK"
+      ]
+     }
+    }
+   ],
+   "trade": {
+    "at": "2026-12-31T06:04+08:00",
+    "codes": [
+     "MSFT",
+     "QQQ",
+     "2800.HK",
+     "600000.SH",
+     "0005.HK"
+    ],
+    "quantity": 1000,
+    "deny": [
+     "600000.SH"
+    ],
+    "fraction": "0.02",
+    "market": "mixed",
+    "click_price": 20,
+    "short": [
+     "MSFT",
+     "QQQ"
+    ],
+    "manual_exits": [
+     "MSFT",
+     "QQQ",
+     "2800.HK"
+    ],
+    "observe_only": [
+     "0005.HK"
+    ]
+   }
+  },
+  {
+   "id": "E3",
+   "title": "构造用例：连续两次价格不可读，重启拒绝重放旧轮次，最新按钮只发一笔",
+   "issue": 769,
+   "fixture_only": true,
+   "day": "2026-12-30",
+   "checks": [
+    {
+     "at": "2026-12-30T06:04+08:00",
+     "openable": {
+      "美股": [
+       "AAPL"
+      ],
+      "美国ETF": [
+       "SPY"
+      ]
+     }
+    }
+   ],
+   "trade": {
+    "at": "2026-12-30T06:04+08:00",
+    "codes": [
+     "AAPL",
+     "SPY"
+    ],
+    "deny": [
+     "AAPL"
+    ],
+    "quantity": 2000,
+    "fraction": "0.02",
+    "market": "US",
+    "retry_price": 10
+   }
+  },
+  {
+   "id": "E4",
+   "title": "构造用例：排除杠杆、反向、风险名称、冲突标记、缺名称及港股直接做空",
+   "issue": 769,
+   "fixture_only": true,
+   "day": "2026-12-31",
+   "checks": [
+    {
+     "at": "2026-12-31T06:04+08:00",
+     "completed_has": [
+      "港股",
+      "美国ETF",
+      "美国反向ETF",
+      "美国杠杆ETF",
+      "香港ETF"
+     ],
+     "openable": {
+      "香港ETF": [
+       "2800.HK"
+      ]
+     },
+     "watch_only": [
+      "UPRO",
+      "SH",
+      "SSO",
+      "XLF",
+      "AAA",
+      "0700.HK"
+     ]
+    }
+   ]
   }
  ]
 }
