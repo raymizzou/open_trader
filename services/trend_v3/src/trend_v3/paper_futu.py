@@ -817,13 +817,12 @@ class FutuPaperBroker:
             result = self.normalize(
                 row, line, token, quantity=quantity, known_id=known_id
             )
-            match = (order_id(row.get("order_id")), result)
-            if result is not None and match not in matches:
-                matches.append(match)
+            if result is not None and result not in matches:
+                matches.append(result)
         # Two conflicting returns or a missing marker cannot prove terminal state.
         if len(matches) > 1:
             return {"state": "unknown", "conflict": True}
-        return matches[0][1] if matches else None
+        return matches[0] if matches else None
 
     @staticmethod
     def normalize(row, line, token, *, quantity, known_id=None):
@@ -849,7 +848,7 @@ class FutuPaperBroker:
         proportional = "approved_fraction" in line
         if proportional and status == "TIMEOUT":
             return {
-                "state": "unknown",
+                "id": found, "state": "unknown",
                 "reason": futu_reason(row.get("last_err_msg")),
             }
         if proportional and status in {"FAILED", "SUBMIT_FAILED"}:

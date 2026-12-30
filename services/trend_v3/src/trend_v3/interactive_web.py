@@ -263,8 +263,8 @@ class Supervisor:
         self.maintenance_wake = service.maintenance_wake
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
-        self.position_worker = None
-        self.position_refresh = (None, None)
+        self.position_workers = {}
+        self.position_refresh = {}
         self.maintenance_errors = set()
         self.kelly_sync = KellySync(
             service.config, service.database, service.clock, self._kelly_report_update,
@@ -399,7 +399,7 @@ class Supervisor:
                     self.maintenance_errors.discard(("订单对账", date))
 
             self.kelly_sync.start(now)
-            self._start_position_refresh(now)
+            self._start_position_refresh(self.service.clock())
 
             if self.notifier is not None:
                 for date in sorted(active_days):
@@ -483,32 +483,34 @@ class Supervisor:
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
 
     def _start_position_refresh(self, now):
-        if self.position_worker is not None and self.position_worker.is_alive():
-            return
         date = (now.astimezone(TAIPEI) + timedelta(hours=8)).date().isoformat()
-        previous, retry_at = self.position_refresh
-        if previous == date and (retry_at is None or now < retry_at):
-            return
-        self.position_worker = Thread(
-            target=self._refresh_positions, args=(date,),
-            name="trend-v3-positions", daemon=True,
-        )
-        self.position_worker.start()
+        for side in ("futu", "binance"):
+            worker = self.position_workers.get(side)
+            if worker is not None and worker.is_alive():
+                continue
+            previous, retry_at = self.position_refresh.get(side, (None, None))
+            if previous == date and (retry_at is None or now < retry_at):
+                continue
+            self.position_workers[side] = Thread(
+                target=self._refresh_positions, args=(side, date, now),
+                name=f"trend-v3-positions-{side}", daemon=True,
+            )
+            self.position_workers[side].start()
 
-    def _refresh_positions(self, date):
+    def _refresh_positions(self, side, date, now):
         refreshed = None
         try:
             with self.service._live({"date": date}, date) as entry:
-                refreshed = entry.freeze_positions(self.service.clock())
+                refreshed = entry.freeze_positions(now, side=side)
             failed = refreshed is False
         except Exception:
             failed = True
-        key = ("持仓刷新", "全部线路")
+        key = ("持仓刷新", side)
+        retry_at = self.service.clock() + timedelta(minutes=10) if failed else None
+        self.position_refresh[side] = date, retry_at
         if failed:
-            self.position_refresh = date, self.service.clock() + timedelta(minutes=10)
             self._log_once(*key)
         else:
-            self.position_refresh = date, None
             self.maintenance_errors.discard(key)
         if refreshed is not None:
             self._kelly_report_update()

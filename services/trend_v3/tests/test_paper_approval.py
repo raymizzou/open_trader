@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +26,8 @@ from test_paper_entry import (
     private_input,
     save_bridge_fixture,
 )
+
+from trend_v3.paper_store import execution_line, transaction
 
 delivery_host = test_paper_entry.delivery_host
 
@@ -334,7 +337,7 @@ def test_proportional_click_reissues_only_known_unsent_and_sizes_when_clicked(tm
         ("timeout-query", "结果待核", "富途提示资金不足"),
         ("error-only", "结果待核", "富途提示不能做空"),
         ("id-only", "结果待核", "富途未说明可识别的原因"),
-        ("blank-query", "结果待核", "富途未说明可识别的原因"),
+        ("blank-query", "结果待核", "富途提示资金不足"),
         ("wrong-identity", "结果待核", "富途未说明可识别的原因"),
         ("failed-with-fill", "结果待核", "富途未说明可识别的原因"),
     ],
@@ -377,7 +380,7 @@ def test_proportional_order_result_requires_matching_zero_fill_rejection(
     stock = next(item for item in inspection["items"] if item["report_code"] == "ABC")
     request = request_for(stock, inspection)
     item = service.decide(**request, now=NOW)["item"]
-    if result == "timeout-query":
+    if result in {"timeout-query", "blank-query"}:
         fields = {key: val for key, val in sdk.writes[0].items() if key != "acc_id"}
         sdk.history = [fields | {
             "order_id": "paper-a", "order_status": "TIMEOUT", "dealt_qty": 0,
@@ -388,16 +391,27 @@ def test_proportional_order_result_requires_matching_zero_fill_rejection(
                     if row["report_code"] == "ABC")
     assert item["state_text"] == state_text
     assert item["reason_text"] == reason_text
+    receipt_query = "SELECT state, order_id FROM attempts"
     with closing(connect(service.database)) as ledger:
-        (receipt,) = ledger.execute("SELECT state, order_id FROM attempts").fetchall()
-    if result == "blank-query":
+        (receipt,) = ledger.execute(receipt_query).fetchall()
+    if result in {"TIMEOUT", "timeout-query", "blank-query"}:
         assert receipt == ("unknown", "paper-a")
-    if result == "TIMEOUT" or result.startswith("timeout-"):
+    if result == "timeout-wrong-identity":
         assert receipt == ("unknown", None)
     assert "fixture-private" not in str(item)
     assert b"fixture-private" not in service.database.read_bytes()
     assert "approve_token" not in item
     assert service.decide(**request, now=NOW)["idempotent"]
+    if result == "blank-query":
+        filled = sdk.history[0] | {
+            "order_status": "FILLED_ALL", "dealt_qty": 100, "dealt_avg_price": "20",
+        }
+        for order_id, state in [("paper-b", "unknown"), ("paper-a", "filled")]:
+            sdk.history = [filled | {"order_id": order_id}]
+            close = datetime.fromisoformat(stock["closes_at"])
+            service.reconcile_active_orders(DAY, now=close)
+            with closing(connect(service.database)) as ledger:
+                assert ledger.execute(receipt_query).fetchone() == (state, "paper-a")
     assert len(sdk.writes) == 1
 
 
@@ -442,24 +456,34 @@ def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("status", [None, "TIMEOUT", "SUBMITTED"])
-def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path, status):
+@pytest.mark.parametrize(("status", "cash"), [
+    (None, "2000"), ("SUBMITTED", "2000"),
+    ("TIMEOUT", "2000"), ("TIMEOUT", "4000"), ("blank", "2000"), ("blank", "4000"),
+    ("unmatched", "4000"),
+])
+def test_pending_stock_cash_reservations(tmp_path, status, cash):
     class UnknownOpenD(PlanningOpenD):
         def accinfo_query(self, **params):
             status, rows = super().accinfo_query(**params)
-            return status, [row | {"available_funds": "2000"} for row in rows]
+            return status, [row | {"available_funds": cash} for row in rows]
 
         def place_order(self, **order):
             self.writes.append(order)
             if not status:
                 return -1, "lost response"
+            if status in {"blank", "unmatched"} and len(self.writes) == 1:
+                return 0, [{"order_id": "paper-a", "order_status": float("nan")}]
             return 0, [self.order_list_query()[1][0] | order]
 
         def order_list_query(self, **params):
-            return 0, [self.writes[0] | {
-                "order_id": "paper-a", "order_status": status,
-                "dealt_qty": 0, "currency": "USD",
-            }] if status and self.writes else []
+            if not status or not self.writes:
+                return 0, []
+            first = self.writes[0]
+            return 0, [first | {
+                "order_status": status if status == "SUBMITTED" else "TIMEOUT",
+                "remark": "foreign" if status == "unmatched" else first["remark"],
+                "order_id": "paper-a", "dealt_qty": 0, "currency": "USD",
+            }]
 
     sdk = UnknownOpenD()
     service, inspection, items = proportional_stock_case(tmp_path, sdk, ("ABC", "XYZ"))
@@ -468,13 +492,35 @@ def test_unknown_stock_reserves_cash_without_broker_working_order(tmp_path, stat
     assert first["state"] == ("active" if status == "SUBMITTED" else "unknown")
     assert "approve_token" not in first and service.decide(**request)["idempotent"]
     second = service.decide(**request_for(items["XYZ"], inspection))["item"]
-    if status == "SUBMITTED":
+    if status == "unmatched":
+        assert second["reason"] == "portfolio_exposure_unverified"
+        assert len(sdk.writes) == 1
+    elif status == "SUBMITTED" or cash == "4000":
         assert second["quantity"] == 100
         assert [row["code"] for row in sdk.writes] == ["US.ABC", "US.XYZ"]
     else:
-        assert second["reason"] == ("portfolio_exposure_unverified" if status
-                                    else "approved_size_exceeds_available_funds")
+        assert second["reason"] == "approved_size_exceeds_available_funds"
         assert second["state"] == "actionable" and len(sdk.writes) == 1
+    if (status, cash) == ("blank", "2000"):
+        plan, _ = service._current(DAY)
+        line = plan["lines"][0]
+        with (
+            service._live({"date": DAY}, DAY) as entry,
+            transaction(service.database) as db,
+        ):
+            _, sized = execution_line(db, plan, line, entry.attempt(db, line))
+            close = datetime.fromisoformat(line["closes_at"])
+            before = entry.portfolio(db, close - timedelta(seconds=1))
+            after = entry.portfolio(db, close)
+            account = sized["account"]
+            assert before.cash[account] == 0 and before.quantity(sized)[0] == 0
+            assert after.gross[account] == 0 and after.quantity(sized)[0] == 100
+            assert after.quantity(sized | {"code": "US.XYZ"})[0] == 100
+            next_day = (close + timedelta(days=1)).date().isoformat()
+            assert entry.attempt(db, sized | {"session_date": next_day}) is None
+            sdk.positions = [{"code": "US.ABC", "qty": 100, "market_val": "2000",
+                              "currency": "USD", "acc_id": 42}]
+            assert entry.portfolio(db, close).quantity(sized)[0] == 0
 
 
 @pytest.mark.parametrize("reply_type", ["approve", "retry"])
@@ -1073,7 +1119,7 @@ def test_proportional_manual_exit_positions_stay_attributed_until_flat(
 
     def tick(supervisor):
         supervisor._start_position_refresh(later)
-        supervisor.position_worker.join(2)
+        supervisor.position_workers["futu"].join(2)
         supervisor.maintenance_wake.wait = lambda _: supervisor.stopping.set()
         supervisor._maintain()
 
@@ -1093,7 +1139,7 @@ def test_proportional_manual_exit_positions_stay_attributed_until_flat(
 
     def delayed(**params):
         result = read_positions(**params)
-        if current_thread() is supervisor.position_worker:
+        if current_thread() is supervisor.position_workers.get("futu"):
             entered.set()
             assert release.wait(5)
         return result

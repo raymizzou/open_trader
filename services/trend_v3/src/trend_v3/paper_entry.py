@@ -2290,22 +2290,23 @@ class PaperEntry:
         previous = quantity_decimal(attempt["filled"])
         explicit_conflict = (
             isinstance(response, dict) and response.get("conflict") is True
+        ) or (
+            order_id is not None and attempt["order_id"] not in {None, order_id}
         )
         if state == "unknown" and not explicit_conflict:
             if (
-                "approved_fraction" in line and isinstance(response, dict)
-                and response.get("reason") == reason
+                "approved_fraction" in line and order_id
                 and attempt["state"] in {"active", "unknown"}
             ):
                 store.execute(
-                    """UPDATE attempts SET state='unknown', order_id=NULL, reason=?
+                    """UPDATE attempts SET state='unknown',
+                       order_id=COALESCE(order_id, ?), reason=?
                        WHERE token=?""",
-                    (reason, attempt["token"]),
+                    (order_id, reason, attempt["token"]),
                 )
             return
         conflicting = explicit_conflict or (
-            (attempt["order_id"] and attempt["order_id"] != order_id)
-            or filled < (previous or 0)
+            filled < (previous or 0)
             or (
                 attempt["reconciled"] is not None
                 and attempt["state"] in RETRYABLE | {"filled"}
@@ -2725,7 +2726,7 @@ class PaperEntry:
             ],
         }
 
-    def freeze_positions(self, now, *, routes=None):
+    def freeze_positions(self, now, *, routes=None, side=None):
         """Freeze attributed positions. Return False for an unreadable route."""
         if not hasattr(self.broker, "snapshot"):
             return
@@ -2751,6 +2752,13 @@ class PaperEntry:
             }
         groups = {}
         for (plan, line), attempt, filled in history:
+            route = self.frozen_route_key(plan, line)
+            invalid = route is None and not valid_frozen_account(plan, line)
+            if routes is not None and route not in routes and not invalid:
+                continue
+            expected = route or ("binance" if line["product"] == "crypto" else "futu")
+            if side is not None and expected != side:
+                continue
             key = fingerprint(
                 [
                     line["account_identity"],
@@ -2771,18 +2779,6 @@ class PaperEntry:
                     "exit_kind": line.get("exit_kind"),
                 }
             )
-        if routes is not None:
-            groups = {
-                key: group for key, group in groups.items()
-                if (
-                    (route := self.frozen_route_key(group["plan"], group["line"]))
-                    in routes
-                    or (
-                        route is None
-                        and not valid_frozen_account(group["plan"], group["line"])
-                    )
-                )
-            }
         if not groups:
             return
         scopes = self.frozen_scopes_by_route(
@@ -2794,7 +2790,10 @@ class PaperEntry:
         for key, group in groups.items():
             line, attempts = group["line"], group["attempts"]
             route = self.frozen_route_key(group["plan"], line)
-            if route is not None and route not in accounts_by_route:
+            if route is None:
+                if side is not None and valid_frozen_account(group["plan"], line):
+                    accounts_by_route[None] = {}
+            elif route not in accounts_by_route:
                 try:
                     scope = scopes.get(route)
                     if scope is not None:

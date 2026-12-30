@@ -56,7 +56,7 @@ def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
     tmp_path, monkeypatch,
 ):
     from datetime import timedelta
-    from threading import Event, Thread, current_thread
+    from threading import Event, Thread
 
     from test_interactive_notify import CardHTTP, make_notifier
     from test_paper_approval import (
@@ -86,7 +86,9 @@ def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
     freeze = PaperEntry.freeze_positions
 
     def read(entry, now, **kwargs):
-        if current_thread() is getattr(supervisor, "position_worker", None):
+        if kwargs.get("side") == "binance":
+            return True
+        if kwargs.get("side") == "futu":
             reads.append(now)
             entered.set()
             if len(reads) == 1:
@@ -102,7 +104,9 @@ def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
     try:
         tick()
         assert entered.wait(2)
-        worker = supervisor.position_worker
+        worker = supervisor.position_workers["futu"]
+        supervisor.position_workers["binance"].join(2)
+        assert worker.is_alive() and supervisor.position_refresh["binance"][1] is None
         report = service.inspect_report(DAY)
         stock = next(i for i in report["items"] if i["report_code"] == "ABC")
         assert service.decide(**request_for(stock, report))["item"]["state"] == "active"
@@ -114,7 +118,7 @@ def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
         tick()
         assert any("HK.00005" in msg["content"] for msg in http.messages)
         assert not service.pending_receipt_days()
-        assert supervisor.position_worker is worker and reads == [clock]
+        assert supervisor.position_workers["futu"] is worker and reads == [clock]
         supervisor.stopping.clear()
         running = Thread(target=supervisor.run)
         running.start()
@@ -125,10 +129,19 @@ def test_supervisor_refreshes_positions_daily_without_blocking_maintenance(
         release.set()
     worker.join(2)
     tick()
-    assert supervisor.position_worker is worker and reads == [clock]
-    clock += timedelta(minutes=1)
+    assert supervisor.position_workers["futu"] is worker and reads == [clock]
+    boundary = clock + timedelta(minutes=1)
+
+    def cross_boundary(*_, **__):
+        nonlocal clock
+        clock = boundary
+
+    monkeypatch.setattr(service, "reconcile_active_orders", cross_boundary)
     tick()
-    supervisor.position_worker.join(2)
+    worker = supervisor.position_workers["futu"]
+    worker.join(2)
+    tick()
+    assert supervisor.position_workers["futu"] is worker
     assert reads == [clock - timedelta(minutes=1), clock]
 
 

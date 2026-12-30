@@ -76,6 +76,7 @@ class Portfolio:
             return
         if amount <= 0 and kind == "orders":
             raise PortfolioUnknown("portfolio_exposure_unverified")
+        active = kind == "orders" and item.get("state") == "active"
         token, order = item.get("token"), item.get("id")
         if currency != self.accounts[name]["currency"]:
             self.currency_gaps.add(name)
@@ -86,14 +87,10 @@ class Portfolio:
             key = (name, order, code, token)
             if key in self.unpriced_orders:
                 raise PortfolioUnknown("portfolio_exposure_unverified")
-            self.unpriced_orders[key] = (currency, amount)
+            self.unpriced_orders[key] = (currency, amount, not active)
         else:
             raise PortfolioUnknown("portfolio_exposure_unverified")
-        footprint = (
-            "working_order"
-            if kind == "orders" and item.get("state") == "active"
-            else kind
-        )
+        footprint = "working_order" if active else kind
         self.footprints[code].append((name, amount.copy_abs(), footprint))
         if kind == "orders" and order:
             self.order_ids.add((name, order, code))
@@ -306,7 +303,7 @@ def existing_reservations(
         key = (row["account"], attempt["order_id"], row["code"], attempt["token"])
         if row.get("action") in ("exit-long", "exit-short"):
             if key in portfolio.unpriced_orders:
-                currency, amount = portfolio.unpriced_orders.pop(key)
+                currency, amount, _ = portfolio.unpriced_orders.pop(key)
                 if currency != row["currency"] or not 0 < amount <= quantity:
                     raise PortfolioUnknown("portfolio_exposure_unverified")
             if pending and not has_order:
@@ -314,12 +311,20 @@ def existing_reservations(
                     row["account"], decimal_difference(quantity, filled), "orders",
                 ))
             continue
+        expired = (
+            attempt["state"] == "unknown" and "approved_fraction" in row
+            and row["product"] in {"stock", "etf"} and now >= instant(row["closes_at"])
+        )
         if key in portfolio.unpriced_orders:
-            currency, amount = portfolio.unpriced_orders.pop(key)
+            currency, amount, debit = portfolio.unpriced_orders.pop(key)
             if currency != row["currency"] or not 0 < amount <= quantity:
                 raise PortfolioUnknown("portfolio_exposure_unverified")
-            portfolio.reserve(row, amount, debit=False)
-        if pending and not has_order:
+            if expired:
+                kind = "orders" if debit else "working_order"
+                positions.remove((row["account"], amount, kind))
+            else:
+                portfolio.reserve(row, amount, debit=debit)
+        if pending and not has_order and not expired:
             remaining = (
                 decimal_difference(quantity, filled) if has_position else quantity
             )
@@ -329,7 +334,9 @@ def existing_reservations(
                 portfolio.footprints[row["code"]].append(
                     (row["account"], remaining, "orders")
                 )
-        elif filled and not has_position and now < instant(row["closes_at"]):
+        elif filled and not has_position and (
+            expired or now < instant(row["closes_at"])
+        ):
             portfolio.reserve(row, filled, "confirmed_fill", debit=False)
     if portfolio.unpriced_orders:
         raise PortfolioUnknown("portfolio_exposure_unverified")
