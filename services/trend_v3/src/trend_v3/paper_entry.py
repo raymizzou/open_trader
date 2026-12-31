@@ -235,6 +235,19 @@ def late_deadline(line, at):
     return deadline
 
 
+def feishu_approval_start(report_day):
+    return datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
+
+
+def card_line_key(line):
+    if line.get("action") in EXIT_ACTIONS:
+        return [
+            line["position_key"], line["origin"]["attempt"],
+            line.get("exit_kind", line["action"]),
+        ]
+    return [line["economic_instrument"], line["direction"], line["session_date"]]
+
+
 def approval_deadline(line, at):
     if at >= instant(line["opens_at"]):
         return min(late_deadline(line, at), instant(line["closes_at"]))
@@ -321,6 +334,7 @@ class PaperEntry:
         session,
         *,
         verify_reply=None,
+        feishu_reply=False,
         clock=None,
         check_plan=None,
         check_opening_lines=None,
@@ -332,6 +346,7 @@ class PaperEntry:
         self.broker = broker
         self.session = session
         self.verify_reply = verify_reply
+        self.feishu_reply = feishu_reply
         self.clock = clock
         self.check_plan = check_plan
         self.check_opening_lines = check_opening_lines
@@ -424,6 +439,12 @@ class PaperEntry:
                         )
                         if self.clock:
                             commit_now = max(commit_now, self.clock())
+                        if any(
+                            now < instant(line["closes_at"]) <= commit_now
+                            for line in plan["lines"]
+                            if line.get("action") not in EXIT_ACTIONS
+                        ):
+                            continue
                         expanding = (
                             expand_wave and not inherited and current is not None
                             and current["revision"] == facts.get("report_revision")
@@ -501,8 +522,26 @@ class PaperEntry:
             ) or (scheduled and _within_planning_session(line, now))
 
         eligible = []
+        planned_before_close = set()
+        if any(now >= instant(row["closes_at"]) for row in rows):
+            planned_before_close = {
+                tuple(card_line_key(line))
+                for body, created in store.execute(
+                    "SELECT body, created FROM plans WHERE report_day=?",
+                    (report["date"],),
+                )
+                for line in json.loads(body)["lines"]
+                if line.get("action") not in EXIT_ACTIONS
+                and instant(created) < instant(line["closes_at"])
+            }
         for row in rows:
-            if within_planning_window(row):
+            if now >= instant(row["closes_at"]):
+                reason = (
+                    "missed_open" if tuple(card_line_key(row)) in planned_before_close
+                    else "planned_after_close"
+                )
+                skipped.append(candidate_gap(row, reason))
+            elif within_planning_window(row):
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
@@ -530,9 +569,13 @@ class PaperEntry:
                 ):
                     return previous, None
         exit_only = not same_taipei_day and not previous_close and not eligible
+        evening_exit = (
+            report_day is not None
+            and feishu_approval_start(report_day) <= now and taipei_day < report_day
+        )
         if exit_only and not (
             scheduled and held_exits and report_day is not None
-            and taipei_day == report_day + timedelta(days=1)
+            and (evening_exit or taipei_day == report_day + timedelta(days=1))
         ):
             raise ValueError("report date must match the current scheduled report")
         commitments = self._wave_commitments(
@@ -626,7 +669,10 @@ class PaperEntry:
                     )
                     if (
                         exit_only and line is not None
-                        and not late_trade_date(line, now)
+                        and not (
+                            evening_exit and now < instant(line["opens_at"])
+                            or late_trade_date(line, now)
+                        )
                     ):
                         line = None
                     if skip_reason == TRIM_BELOW_MINIMUM:
@@ -709,18 +755,31 @@ class PaperEntry:
             "content_hash": content_hash,
             **content,
         }
-        return plan, (approvals, decisions, preserved)
+        newer_revision = (
+            scheduled and previous is not None and previous["revision"] is not None
+            and revision is not None and previous["revision"] < revision
+        )
+        refusal_lines = lines if newer_revision else []
+        if scheduled and expanding and revision is not None:
+            prior_keys = {tuple(card_line_key(line)) for line in previous["lines"]}
+            refusal_lines = [
+                line for line in lines if tuple(card_line_key(line)) not in prior_keys
+                and line["item"] not in approvals and line["item"] not in decisions
+            ]
+        return plan, (approvals, decisions, preserved, refusal_lines)
 
     def _save_plan(self, store, plan, commitments, now):
         store.execute(
             "INSERT OR IGNORE INTO plans VALUES (?, ?, ?, ?)",
             (plan["id"], plan["date"], encode(plan), now.isoformat()),
         )
-        approvals, decisions, preserved = commitments
+        approvals, decisions, preserved, refusal_lines = commitments
         if preserved:
             self._copy_wave_commitments(
                 store, plan["id"], preserved, approvals, decisions
             )
+        if refusal_lines:
+            self._carry_refusals(store, plan, refusal_lines)
         store.execute(
             "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
             (plan["date"], plan["id"]),
@@ -880,6 +939,37 @@ class PaperEntry:
             if quantity is not None and quantity > 0:
                 reservations.append((line, quantity))
         return reservations
+
+    @staticmethod
+    def _carry_refusals(store, plan, lines):
+        targets = {tuple(card_line_key(line)): line["item"] for line in lines}
+        refusals, decisions = {}, {}
+        for row in store.execute(
+            """SELECT p.body, a.item, a.quantity, a.at, d.state, d.reason
+               FROM approvals a JOIN plans p ON p.id = a.plan
+               LEFT JOIN decisions d ON d.plan = a.plan AND d.item = a.item
+               WHERE p.report_day = ? AND p.id != ?
+               ORDER BY a.at DESC, p.rowid DESC""",
+            (plan["date"], plan["id"]),
+        ):
+            old = json.loads(row["body"])
+            if old["revision"] is None or old["revision"] >= plan["revision"]:
+                continue
+            for line in old["lines"]:
+                if line["item"] != row["item"]:
+                    continue
+                target = targets.pop(tuple(card_line_key(line)), None)
+                if (
+                    target is not None and quantity_decimal(row["quantity"]) == 0
+                    and row["reason"] != "ray_withdrawn"
+                ):
+                    refusals[target] = row
+                    if row["reason"] is not None:
+                        decisions[target] = row
+                break
+        PaperEntry._copy_wave_commitments(
+            store, plan["id"], lines, refusals, decisions,
+        )
 
     @staticmethod
     def _copy_wave_commitments(store, plan_id, lines, approvals, decisions):
@@ -1369,6 +1459,12 @@ class PaperEntry:
     def valid_reply(self, reply, plan, created, now):
         at = instant(reply.get("at"))
         delivered = instant(reply.get("delivered_at"))
+        report_day = day(plan["date"])
+        earliest = (
+            feishu_approval_start(report_day)
+            if self.feishu_reply and reply.get("decision") in {"approve", "deny"}
+            else datetime.combine(report_day, time(), TAIPEI)
+        )
         return (
             isinstance(reply.get("items"), list)
             and all(
@@ -1385,7 +1481,7 @@ class PaperEntry:
             and reply.get("plan") == plan["id"]
             and reply.get("report_version") == plan["report_version"]
             and at is not None
-            and at.astimezone(TAIPEI).date() >= day(plan["date"])
+            and at >= earliest
             and delivered is not None
             and created <= delivered <= at <= now
         )

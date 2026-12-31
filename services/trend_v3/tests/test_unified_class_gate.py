@@ -394,8 +394,6 @@ def test_e4_preopen_buy_survives_new_service_and_broken_funds(
 def test_e4_expiry_after_futu_market_refusal_closes_the_old_card(
     preopen_buy, monkeypatch,
 ):
-    from trend_v3.paper_approval import ApprovalAuthError
-
     now, sdk, service, request = preopen_buy
 
     def refuse(**order):
@@ -409,8 +407,11 @@ def test_e4_expiry_after_futu_market_refusal_closes_the_old_card(
     assert order["order_type"] == "MARKET"
     assert item["state"] == "unknown" and item["reason_text"] == "富途不支持市价单"
     assert "approve_token" not in item and item["submitted_at"]
-    with pytest.raises(ApprovalAuthError):
-        service.decide(**request)
+    replayed = service.decide(**request)
+    assert replayed["idempotent"] is True
+    current = replayed["item"]
+    assert current["state"] == "unknown"
+    assert "approve_token" not in current and "deny_token" not in current
     assert service.dispatch_due_openings(DAY) == [] and len(sdk.writes) == 1
 
 
@@ -614,6 +615,7 @@ def test_e4_order_notification_reports_sent_then_filled_once(tmp_path, preopen_b
 def test_order_notices_survive_report_revision(
     tmp_path, preopen_buy, fill_after_midnight,
 ):
+    from test_interactive_notify import decision_buttons
     from test_paper_crypto_exit import prepare_exits, publish_fixture
     from test_paper_entry import OpenD
 
@@ -654,7 +656,18 @@ def test_order_notices_survive_report_revision(
 
     if fill_after_midnight:
         maintain()
-        assert not notifier.store.sent_parts(DAY)
+        [retained] = notifier.store.sent_parts(DAY)
+        assert (retained["feishu_message_id"], retained["revision"]) == ("om_1", "v03")
+        [card] = [
+            card for message, card in feishu.patches
+            if message == "om_1" and "v03" in card["header"]["title"]["content"]
+        ]
+        [receipt] = [
+            row["content"]
+            for row in card["elements"] if "US.ABC" in row.get("content", "")
+        ]
+        assert "已提交" in receipt
+        assert not decision_buttons(card)
         now.at = OPEN + timedelta(hours=3)
         assert DAY not in report_days(service, now.at)
     else:

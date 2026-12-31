@@ -396,6 +396,7 @@ def test_n5_case_checks_require_complete_inventory_and_panel_placement(replay, p
         "E2-short",
         "E3",
         "E4",
+        "E5",
     }
     assert replay.check_case(case, [checkpoint]) == []
     for key, variants in {
@@ -1112,7 +1113,7 @@ def test_checked_in_fixtures_cover_cases_without_private_state(replay):
         pytest.param(
             ["--fixtures"],
             ["C1", "C2", "C3", "C4", "C5", "C6", "C7",
-             "E1", "E2-long", "E2-short", "E3", "E4"],
+             "E1", "E2-long", "E2-short", "E3", "E4", "E5"],
             id="fixtures",
         ),
         pytest.param(["--case", "C5"], [], id="frozen-c5"),
@@ -1232,3 +1233,41 @@ def test_stock_held_replay_requires_every_checkpoint_and_first_card_time(replay)
     assert replay.exit_code([], replay.held_replay_problems(late, 0, kind="stock")) == 2
     errors = replay.held_replay_problems(points, 1, kind="stock")
     assert replay.exit_code([], errors) == 2
+
+
+def test_evening_replay_requires_two_new_plan_ids_and_no_duplicate_message(replay):
+    trade = {
+        "at": "2026-12-23T00:02+08:00",
+        "codes": ["600001.SH"],
+        "quantity": 2000,
+        "evening_cards": [
+            "2026-12-22T16:04+08:00",
+            "2026-12-22T17:04+08:00",
+            "2026-12-22T18:04+08:00",
+        ],
+    }
+    case = {
+        "id": "E5", "day": "2026-12-23", "fixture_only": True,
+        "checks": [{"at": trade["at"], "completed_has": ["A股"]}], "trade": trade,
+    }
+    assert replay.load_cases({"cases": [case]}) == [case]
+    assert replay.case_times([case]) == {trade["at"], *trade["evening_cards"]}
+    observed = {
+        "evening_cards": [["om_1", "v02", "p2"], ["om_1", "v03", "p3"],
+                          ["om_1", "v04", "p4"]],
+        "orders_before_click": 0,
+        "orders": [["SH.600001", 2000, "BUY", "SIMULATE", "MARKET"]],
+        "orders_unchanged_after_duplicate": True,
+        "orders_after_midnight": 1,
+        "messages_after_midnight": 1,
+    }
+    assert replay.check_trade(trade, observed) is None
+    for step in (
+        {"orders_before_click": 1}, {"orders_after_midnight": 2},
+        {"messages_after_midnight": 2},
+        {"orders": [["SH.600001", 2000, "BUY", "SIMULATE", "LIMIT"]]},
+        {"orders_unchanged_after_duplicate": False},
+        {"evening_cards": [["om_1", "v02", "p2"], ["om_1", "v03", "p2"],
+                           ["om_2", "v04", "p4"]]},
+    ):
+        assert replay.check_trade(trade, observed | step) is not None

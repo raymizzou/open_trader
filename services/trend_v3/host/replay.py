@@ -17,6 +17,7 @@ import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from difflib import unified_diff
@@ -272,7 +273,7 @@ def load_cases(value):
                 not required <= trade.keys() <= required | {
                     "deny", "pending_exit_codes", "market", "fraction",
                     "short", "manual_exits", "click_price", "retry_price", "offline",
-                    "observe_only", "first_wave",
+                    "observe_only", "first_wave", "evening_cards",
                 }
                 or trade.get("market", "CN") not in ("CN", "US", "HK", "mixed")
                 or ({"retry_price", "offline", "click_price", "short", "manual_exits"}
@@ -294,6 +295,25 @@ def load_cases(value):
                         or datetime.fromisoformat(first["at"])
                         >= datetime.fromisoformat(trade["at"])):
                     raise ValueError(f"Invalid first trade wave: {first!r}")
+            if "evening_cards" in trade:
+                evenings = trade["evening_cards"]
+                if (
+                    not case.get("fixture_only") or len(trade["codes"]) != 1
+                    or trade.keys() - required - {"evening_cards", "fraction", "market"}
+                    or not isinstance(evenings, list) or len(evenings) != 3
+                    or any(not isinstance(stamp, str) for stamp in evenings)
+                    or len(set(evenings)) != 3
+                ):
+                    raise ValueError(f"Invalid evening trade: {trade!r}")
+                stamps = [datetime.fromisoformat(stamp).astimezone(TAIPEI)
+                          for stamp in evenings]
+                report_day = date.fromisoformat(case["day"])
+                if (stamps != sorted(stamps)
+                        or any(stamp.date() != report_day - timedelta(days=1)
+                               for stamp in stamps)
+                        or datetime.fromisoformat(trade["at"]).astimezone(TAIPEI).date()
+                        != report_day):
+                    raise ValueError(f"Invalid evening trade timing: {trade!r}")
         start, end = window(case["day"])
         times = map(datetime.fromisoformat, case_times([case]))
         if any(not start <= at < end for at in times):
@@ -306,6 +326,7 @@ def case_times(cases):
     for case in cases:
         if trade := case.get("trade"):
             times.add(trade["at"])
+            times.update(trade.get("evening_cards", ()))
             if first := trade.get("first_wave"):
                 times.add(first["at"])
     return times
@@ -377,6 +398,33 @@ def broker_code(code):
 
 
 def check_trade(trade, observed):
+    if "evening_cards" in trade:
+        stages = observed.get("evening_cards", [])
+        revisions = [revision for _, revision, _ in stages]
+        code, quantity = broker_code(trade["codes"][0]), trade["quantity"]
+        checks = {
+            "three revisions on one original card": (
+                True, len(stages) == 3 and len({message for message, _, _ in stages}) == 1
+                and all(message and plan for message, _, plan in stages)
+                and len({plan for _, _, plan in stages}) == 3
+                and all(re.fullmatch(r"v\d+", revision) for revision in revisions)
+                and sorted({int(revision[1:]) for revision in revisions})
+                == [int(revision[1:]) for revision in revisions],
+            ),
+            "orders before click": (0, observed.get("orders_before_click")),
+            "evening order": (
+                [[code, quantity, "BUY", "SIMULATE", "MARKET"]], observed.get("orders"),
+            ),
+            "orders unchanged after duplicate": (
+                True, observed.get("orders_unchanged_after_duplicate"),
+            ),
+            "orders after midnight": (1, observed.get("orders_after_midnight")),
+            "approval messages after midnight": (1, observed.get("messages_after_midnight")),
+        }
+        return next(
+            ((step, want, got) for step, (want, got) in checks.items() if want != got), None,
+        )
+
     codes, qty = sorted(trade["codes"]), trade["quantity"]
     planned = Decimal(trade["fraction"]) if "fraction" in trade else qty
     denied = sorted(set(trade.get("deny", [])))
@@ -1036,6 +1084,66 @@ def trade_day(config, signer, day, at, database, trade, parse, *, wave=None):
     return actual
 
 
+def evening_trade(config, signer, day, at, trade, state):
+    from replay_held import FeishuHTTP, click_feishu_button, configure_feishu
+    from replay_held_stock import card_buttons
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_notify import FeishuReportNotifier
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    state["at"] = at
+
+    def clock():
+        return state["at"]
+
+    if "service" not in state:
+        sdk = OpeningFakeSDK(trade.get("market", "CN"), clock)
+        service = ApprovalService(
+            config, signer, clock=clock,
+            broker_factory=lambda: FutuPaperBroker(sdk.settings(), sdk=sdk, clock=clock),
+        )
+        http = FeishuHTTP()
+        configure_feishu(config)
+        notifier = FeishuReportNotifier(
+            config, signer, request_json=http.request, inspect_report=service.inspect_report,
+        )
+        state.update(service=service, notifier=notifier, http=http, sdk=sdk,
+                     actual={"evening_cards": []})
+    service, notifier, http, sdk, actual = (
+        state[name] for name in ("service", "notifier", "http", "sdk", "actual")
+    )
+    view = service.inspect_report(day)
+    notifier.notify_if_needed(view, now=at)
+    if at.astimezone(TAIPEI).date().isoformat() == day:
+        actual["orders_after_midnight"] = len(sdk.orders)
+        actual["messages_after_midnight"] = sum(
+            any(button.get("value", {}).get("action") == "approve"
+                for element in card["elements"] for button in element.get("actions", ()))
+            for _, card in http.sent
+        )
+        return actual
+
+    code = broker_code(trade["codes"][0])
+    message, callback, _ = card_buttons(http, view)[code, "approve"]
+    actual["evening_cards"].append([message, view["revision"], view["plan_id"]])
+    if len(actual["evening_cards"]) == 3:
+        actual["orders_before_click"] = len(sdk.orders)
+        with FeishuCardActionHandler(service, notifier) as handler:
+            click_feishu_button(handler, message, callback)
+            orders = deepcopy(sdk.orders)
+            assert len(orders) == 1, "E5 first click must place exactly one order"
+            assert orders[0]["order_type"] == "MARKET", "E5 requires a MARKET order"
+            click_feishu_button(handler, message, callback)
+            unchanged = sdk.orders == orders
+            actual["orders_unchanged_after_duplicate"] = unchanged
+            assert unchanged, "E5 duplicate click changed orders"
+        fields = ("code", "qty", "trd_side", "trd_env", "order_type")
+        actual["orders"] = [[row[field] for field in fields] for row in orders]
+    return actual
+
+
 def frozen_submissions(saved, day, *, strict=True):
     from trend_v3.daily_class_store import (
         _capture_frame_references,
@@ -1264,6 +1372,12 @@ def replay_worker(saved, pin, day, cases, output):
         pending = iter(records)
         record = next(pending, None)
         checkpoints = schedule(day, (row[0] for row in records))
+        for case in cases:
+            if case.get("trade", {}).get("evening_cards"):
+                for stamp in case_times([case]):
+                    at = datetime.fromisoformat(stamp)
+                    checkpoints.setdefault(at, at + MINUTE)
+        checkpoints = dict(sorted(checkpoints.items()))
         times = [at.isoformat(timespec="minutes") for at in checkpoints]
         print(json.dumps({"schedule": times}), file=stream, flush=True)
         first = next(iter(checkpoints), None)
@@ -1315,10 +1429,13 @@ def replay_worker(saved, pin, day, cases, output):
                     continue
                 first = trade.get("first_wave")
                 first_stage = first and datetime.fromisoformat(first["at"]) == at
-                if not first_stage and datetime.fromisoformat(trade["at"]) != at:
+                evenings = trade.get("evening_cards", ())
+                evening_stage = at in map(datetime.fromisoformat, evenings)
+                final_stage = datetime.fromisoformat(trade["at"]) == at
+                if not (first_stage or evening_stage or final_stage):
                     continue
                 copy = home.parent / f"trade-{index}"
-                if first and not first_stage and copy.is_dir():
+                if (first or evenings) and copy.is_dir():
                     copied_reports = copy / DATA / "reports"
                     shutil.copytree(evidence / day, copied_reports / "_evidence" / day,
                                     dirs_exist_ok=True)
@@ -1326,15 +1443,22 @@ def replay_worker(saved, pin, day, cases, output):
                 else:
                     clone(home, copy)
                     launch_receipt(copy, day, dict(launch))
-                outcome = trade_day(
-                    ApprovalConfig(home=copy, release_pin=pin,
-                                   external_base_url="https://reports.example.invalid",
-                                   allowed_feishu_open_ids=(OPERATOR,)),
-                    signer, day, plan_at, copy / DATA / "reports/_evidence" / LEDGER,
-                    trade | first if first_stage else trade, parse,
-                    wave=waves.setdefault(case["id"], {}) if first else None,
+                trade_config = ApprovalConfig(
+                    home=copy, release_pin=pin,
+                    external_base_url="https://reports.example.invalid",
+                    allowed_feishu_open_ids=(OPERATOR,),
                 )
-                if not first_stage:
+                if evenings:
+                    outcome = evening_trade(trade_config, signer, day, plan_at, trade,
+                                            waves.setdefault(case["id"], {}))
+                else:
+                    outcome = trade_day(
+                        trade_config, signer, day, plan_at,
+                        copy / DATA / "reports/_evidence" / LEDGER,
+                        trade | first if first_stage else trade, parse,
+                        wave=waves.setdefault(case["id"], {}) if first else None,
+                    )
+                if final_stage:
                     point.setdefault("trades", {})[case["id"]] = outcome
                     cleanup(copy)
             point["plan"], plan, inspection = {}, {}, None

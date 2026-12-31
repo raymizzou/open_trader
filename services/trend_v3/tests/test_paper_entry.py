@@ -8182,9 +8182,9 @@ def test_daily_bridge_cycle_replays_partial_fills_as_verified_holdings(
     cn_sdk = BridgeOpenD()
     assert run_daily_plan(first_late, cn_sdk, late_at, late_owner, monkeypatch) == 0
     late_plan = json.loads(capsys.readouterr().out)
-    assert [(row["code"], row["approved_fraction"]) for row in late_plan["lines"]] == [
-        ("SH.600001", "0.02")
-    ]
+    assert late_plan["lines"] == []
+    skipped = {"code": "SH.600001", "reason": "planned_after_close"}
+    assert skipped in late_plan["skipped"]
     assert cn_sdk.writes == []
 
     root, live, now, _, _ = frozen_bridge(
@@ -9937,14 +9937,10 @@ def test_previous_close_a_share_plans_for_next_report_and_submits_once(
         assert "此命令已停用" in error
     assert sdk.writes == []
     service = interactive_cash_bridge(tmp_path, root, sdk, lambda: clock.at)
-    [notice] = service.inspect_report(DAY)["items"]
-    assert notice["state"] == "night_planning_only" and "approve_token" not in notice
-    clock.at = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
     inspection = service.inspect_report(DAY)
     [item] = inspection["items"]
     assert item["state"] == "actionable" and sdk.writes == []
-    clock.at += timedelta(seconds=1)
-    sdk.snapshot_time = f"{DAY} 09:30:00"
+    assert clock.at.date().isoformat() == DATA_DAY
     request = request_for(item, inspection)
     result = service.decide(**request)["item"]
     assert result["state_text"] == "结果待核" and "approve_token" not in result
@@ -10542,7 +10538,7 @@ def test_report_day_edition_handoff_uses_taipei_midnight(
 @pytest.mark.parametrize(("notice_retained", "execution_at"), [
     (True, "00:00"), (False, "00:05"),
 ])
-def test_evening_delivery_hands_off_planning_only(
+def test_evening_delivery_exposes_plan_without_legacy_wake(
     tmp_path, monkeypatch, capsys, delivery_host, notice_retained, execution_at,
 ):
     home = tmp_path.resolve()
@@ -10567,8 +10563,8 @@ def test_evening_delivery_hands_off_planning_only(
     row, notice, _ = retained_handoff_fixture(home, root, evening, phase="planning")
     view = service.inspect_report(DAY)
     [item] = view["items"]
-    assert item["code"] == "SH.600001" and item["state"] == "night_planning_only"
-    assert "approve_token" not in item
+    assert item["code"] == "SH.600001" and item["state"] == "actionable"
+    assert request_for(item, view)["signature"]
     if not notice_retained:
         notice.unlink()
     clock.at = datetime.fromisoformat(f"{DAY}T{execution_at}:00+08:00")
@@ -15188,3 +15184,88 @@ def test_wave_expansion_allows_exact_carried_reconciled_opening_retry(
     snapshot = execution_snapshot(service.database, frozen)
     attempt, terms, _, _ = authorized_attempt(filled["attempt"], snapshot)
     assert attempt["order_id"] == "retry-2" and terms["item"] == line["item"]
+
+
+def test_report_revisions_keep_refusal_through_missing_item_without_carrying_approval(
+    tmp_path,
+):
+    service = make_service(tmp_path)
+
+    def edition(version, codes, *, price="20"):
+        data, facts = report(*codes)
+        facts.update(report_revision=version, report_version=f"v{version:02}")
+        if "REFUSE" in codes:
+            facts["instruments"]["REFUSE"]["route"]["value"]["reference_price"] = price
+        return service.plan(data, facts, now=PREOPEN + timedelta(seconds=version))
+
+    original = edition(2, ("REFUSE", "ALLOW"))
+    rejected, approved = original["lines"]
+    assert [row["code"] for row in (rejected, approved)] == ["US.REFUSE", "US.ALLOW"]
+    at = PREOPEN + timedelta(seconds=3)
+    for line, action in ((rejected, "deny"), (approved, "approve")):
+        reply = approval(
+            original, at=at, selection=[line], decision=action,
+            event_id=f"fixture-{action}", delivered_at=at.isoformat(),
+        )
+        assert service.record_reply(original["id"], reply, now=at)["recorded"]
+    with paper_entry.transaction(service.database) as store:
+        service.finalize(store, original["id"], rejected, "ray_denied", state="denied")
+
+    middle = edition(4, ("ALLOW",))
+    third = edition(5, ("REFUSE", "ALLOW"), price="25")
+    fourth = edition(6, ("REFUSE", "ALLOW"), price="30")
+    with paper_entry.transaction(service.database) as store:
+        assert service.approvals(store, middle["id"]) == {}
+        for plan in (third, fourth):
+            [refusal, approval_candidate] = plan["lines"]
+            assert refusal["item"] != rejected["item"]
+            [saved] = service.approvals(store, plan["id"]).values()
+            assert (saved["item"], saved["quantity"]) == (refusal["item"], "0")
+            decision = service.decision(store, plan["id"], refusal)
+            assert decision["reason"] == "ray_denied"
+            assert service.decision(store, plan["id"], approval_candidate) is None
+    assert service.broker.orders == []
+
+
+def test_same_revision_expansion_carries_only_older_refusal_for_returning_items(
+    tmp_path,
+):
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    entry = make_service(tmp_path)
+    original_report, original_facts = report("REFUSE", "ALLOW")
+    original_facts.update(report_revision=2, report_version="v02")
+    original = entry.plan(original_report, original_facts, now=PREOPEN)
+    at = PREOPEN + timedelta(seconds=1)
+    lines = {line["code"]: line for line in original["lines"]}
+    for code, action in (("US.REFUSE", "deny"), ("US.ALLOW", "approve")):
+        reply = approval(
+            original, at=at, selection=[lines[code]], decision=action,
+            event_id=f"old-{action}", delivered_at=at.isoformat(),
+        )
+        assert entry.record_reply(original["id"], reply, now=at)["recorded"]
+    with paper_entry.transaction(entry.database) as store:
+        entry.finalize(
+            store, original["id"], lines["US.REFUSE"], "ray_denied", state="denied",
+        )
+
+    revised_report, facts = report("REFUSE", "ALLOW", "KEEP")
+    facts.update(report_revision=3, report_version="v03", daily_evidence_hash="3" * 64)
+    initial_facts = facts | {"instruments": {"KEEP": facts["instruments"]["KEEP"]}}
+    initial = entry.plan(revised_report, initial_facts, now=at + timedelta(seconds=1))
+    assert [line["code"] for line in initial["lines"]] == ["US.KEEP"]
+    now = at + timedelta(seconds=2)
+    expanded = entry.plan(revised_report, facts, now=now, expand_wave=True)
+    assert expanded["report_hash"] == initial["report_hash"]
+    assert expanded["id"] != initial["id"]
+    service = ApprovalService(ApprovalConfig(home=tmp_path), ActionSigner(b"x" * 32))
+    view = service._inspection(
+        (revised_report, None, {"report_date": DAY, "revision": "v03"}),
+        expanded, now, database=entry.database,
+    )
+    items = {item["report_code"]: item for item in view["items"]}
+    assert entry.broker.orders == []
+    assert items["ALLOW"]["state"] == "actionable" and items["ALLOW"]["approve_token"]
+    refused = items["REFUSE"]
+    assert (refused["state"], refused["reason"]) == ("denied", "ray_denied")
+    assert not any(refused.get(token) for token in ("approve_token", "deny_token"))

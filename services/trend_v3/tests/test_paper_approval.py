@@ -1383,45 +1383,22 @@ def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_an
         ]
 
 
-def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejects_early_decide(  # noqa: E501
+def test_inspect_report_makes_previous_evening_proportion_actionable_without_reads(
     tmp_path,
 ):
-    from datetime import timedelta
-
-    import pytest
-
-    from trend_v3.paper_approval import ApprovalWindowError
-
     root, _, evening, _, _ = previous_close_bridge(tmp_path)
     sdk = BridgeOpenD()
     service, _, http = approval_case(
         tmp_path, root=root, sdk=sdk, clock=lambda: evening,
     )
-    from trend_v3.paper_futu import FutuPaperBroker
-
-    service.broker_factory = lambda: FutuPaperBroker(
-        {"environment": "SIMULATE", "port": 11111}, sdk=sdk
-    )
     inspection = service.inspect_report(DAY, now=evening)
     [item] = inspection["items"]
-    assert item["state"] == "night_planning_only"
+    assert item["state"] == "actionable"
     assert item["code"] == "SH.600001"
     assert item["approved_fraction"] == "0.02"
     assert item["quantity"] is item["reference_price"] is None
-    assert item["state_text"] == f"T−1 晚间预检 · 待 {DAY} 00:00 解锁审批"
-    assert "approve_token" not in item and "deny_token" not in item
-    valid = {
-        "report_date": DAY,
-        "revision": "v02",
-        "plan_id": inspection["plan_id"],
-        "item_id": item["item_id"],
-        "action": "approve",
-        "issued_at": evening,
-        "expires_at": evening + timedelta(days=1),
-    }
-    signature = service.signer.sign_decision(**valid)
-    with pytest.raises(ApprovalWindowError):
-        service.decide(**valid, signature=signature, now=evening)
+    for action in ("approve", "deny"):
+        service.validate_decision(**request_for(item, inspection, action), now=evening)
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
     assert all(method == "GET" for method, *_ in http.calls)
 
@@ -3240,10 +3217,11 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path,
 def test_same_revision_wave_expands_without_losing_exit_state(
     tmp_path, monkeypatch, capsys, exit_state,
 ):
+    import json
     from datetime import timedelta
     from hashlib import sha256
 
-    from test_interactive_notify import CardHTTP, make_notifier
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
     from test_paper_crypto_exec import binance_writes
     from test_paper_crypto_exit import (
         btc_exit_observation,
@@ -3375,7 +3353,10 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert receipt["item"]["state"] == exit_state
 
     http = CardHTTP()
-    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
     send_initial = exit_state == "actionable"
     if send_initial:
         assert notifier.notify_if_needed(initial, now=cutoff) == "om_1"
@@ -3404,7 +3385,17 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     if send_initial:
         assert notifier.notify_if_needed(expanded, now=opened.clock.at) == "om_2"
         [(target, previous_card)] = http.patches
-        assert target == "om_1" and "已被" in str(previous_card)
+        assert target == "om_1" and "已被" not in str(previous_card)
+        buttons = [button["value"] for button in decision_buttons(previous_card)]
+        assert {button["action"] for button in buttons} == {"approve", "deny"}
+        assert {button["item_id"] for button in buttons} == {retained["item_id"]}
+        assert {button["plan_id"] for button in buttons} == {expanded["plan_id"]}
+        new_card = json.loads(http.messages[1]["content"])
+        assert "已被" not in str(new_card)
+        new_items = {
+            button["value"]["item_id"] for button in decision_buttons(new_card)
+        }
+        assert new_items == {opening["item_id"]}
     if exit_state == "filled":
         assert retained["order_id"] == "62103"
     if exit_state == "queued_preopen":
@@ -4588,3 +4579,35 @@ def test_cached_service_rechecks_wave_after_source_verification(
             "US.ABC", "CC.BTCUSDT", "CC.ETHUSDT",
         }
     assert changed and not case.sdk.writes
+
+
+def test_revised_fixed_quantity_item_displays_original_order_quantity(tmp_path):
+    from test_paper_crypto_exec import fill_orders
+
+    def fills(http):
+        fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
+
+    service, _, _ = approval_case(tmp_path, prepare=fills)
+    old = service.inspect_report(DAY, now=NOW)
+    [item] = old["items"]
+    receipt = service.decide(**request_for(item, old), now=NOW)
+    assert receipt["item"]["state"] == "filled"
+    plan, _ = service._current(DAY)
+    [original] = plan["lines"]
+    assert original["quantity"] == "0.0022"
+    revised = original | {"item": "new-fixture-item", "quantity": "0.0033"}
+    latest = plan | {
+        "id": "new-fixture-plan", "report_version": "v03", "lines": [revised],
+    }
+    projection, _, info = service.latest_report(DAY, source_only=True)
+
+    view = service._inspection(
+        (projection, None, info | {"revision": "v03"}), latest, NOW,
+    )
+    [item] = view["items"]
+    assert view["revision"] == "v03"
+    assert item["item_id"] == revised["item"] and item["plan_id"] == latest["id"]
+    assert item["state"] == "filled"
+    assert item["quantity"] == "0.0022"
+    assert item["order_id"] == "62101" and item["avg_fill_price"] == "90000"
+    assert "approve_token" not in item and "deny_token" not in item

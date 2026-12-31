@@ -49,6 +49,7 @@ PAPER_REASONS = {
     "not_approved": "开盘前未收到确认",
     "ray_denied": "Ray 明确拒绝",
     "missed_open": "已错过本次开盘",
+    "planned_after_close": "已错过本次开盘",
     "open_dispatch_deadline": "开盘报单时间已过",
     "late_dispatch_deadline": "本次开盘后确认已过期",
     "late_not_authorized": "本次开盘后确认已失效",
@@ -684,12 +685,22 @@ def render_simulation(
             '<p class="positions-note">持仓证据待核</p>'
             if paper.get("manual_status") == "unavailable" else ""
         )
+        missed = dict.fromkeys(
+            code for row in paper["skipped"]
+            if isinstance(row, dict) and row.get("reason") == "planned_after_close"
+            and isinstance(code := row.get("code"), str) and PAPER_CODE.fullmatch(code)
+        )
+        missed_note = (
+            '<p class="positions-note">已错过本次开盘：'
+            + "、".join(escape(code) for code in missed) + "</p>"
+            if missed else ""
+        )
         return pending + render_holdings(
             paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat,
             universal=universal,
         ) + render_exits(paper.get("held_exits"), modern=modern) + render_manual_fills(
             paper.get("manual_fills", ()), universal=universal,
-        )
+        ) + missed_note
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):

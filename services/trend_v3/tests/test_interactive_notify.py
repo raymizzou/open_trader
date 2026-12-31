@@ -141,7 +141,7 @@ def test_rejected_click_notice_omits_unavailable_order_details(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [None, "post", "confirm"])
-def test_daily_readonly_notice_via_supervisor_isolates_errors_retires_stale_and_maintains_yesterday_cards(  # noqa: E501
+def test_daily_readonly_notice_via_supervisor_defers_card_updates_until_plan_inspection(  # noqa: E501
     tmp_path, monkeypatch, failure,
 ):
     from concurrent.futures import ThreadPoolExecutor
@@ -226,6 +226,8 @@ def test_daily_readonly_notice_via_supervisor_isolates_errors_retires_stale_and_
     with monkeypatch.context() as scoped:
         scoped.setattr(service, "inspect_report", unavailable)
         tick()
+    assert not http.patches
+    tick()
     [(retired_id, retired)] = http.patches
     assert retired_id == "om_2" and "v03" in json.dumps(retired)
     assert not decision_buttons(retired)
@@ -235,21 +237,32 @@ def test_daily_readonly_notice_via_supervisor_isolates_errors_retires_stale_and_
     assert len(decision_cards()) == 1 and len(http.messages) == 2
 
 
-def test_evening_preview_never_posts(tmp_path):
+def test_actionable_evening_card_posts_at_taipei_16_not_before(tmp_path):
+    from datetime import timedelta
+
     http = FeishuHTTP()
     notifier = make_notifier(tmp_path, http)
-    evening = datetime.fromisoformat("2026-11-23T20:00:00+08:00")
-    planned = inspection("night_planning_only") | {
-        "wave_ready": True,
-        "ready_classes": ["加密币"],
-    }
+    start = datetime.fromisoformat("2026-11-23T16:00:00+08:00")
+    planned = inspection("actionable")
+    [item] = planned["items"]
+    item.update(
+        code="SH.600001", name="测试股票", group_name="A股",
+        route_label="Futu SIMULATE", quantity=None, approved_fraction="0.02",
+        is_preopen=True,
+        issued_at=(start - timedelta(seconds=1)).isoformat(),
+        opens_at=f"{DAY}T09:30:00+08:00", closes_at=f"{DAY}T15:00:00+08:00",
+        expires_at=f"{DAY}T15:00:00+08:00",
+    )
 
-    assert notifier.notify_if_needed(planned, now=evening) is None
+    assert notifier.notify_if_needed(planned, now=start - timedelta(seconds=1)) is None
     assert http.messages == []
+    assert notifier.notify_if_needed(planned, now=start) == "om_1"
+    [message] = http.messages
+    assert len(decision_buttons(json.loads(message["content"]))) == 2
 
 
 @pytest.mark.parametrize("dispatch_delay", [3, 600], ids=["within-slack", "deadline"])
-def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_phase_expiry(  # noqa: E501
+def test_preopen_and_crypto_card_buttons_last_until_market_close(  # noqa: E501
     tmp_path, monkeypatch, dispatch_delay,
 ):
     from contextlib import contextmanager
@@ -262,6 +275,7 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.paper_approval import ApprovalAuthError
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
     clock = SimpleNamespace(now=opens - timedelta(seconds=1))
@@ -290,42 +304,48 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
         "立即发送", "10 分钟", stock["opens_at"], stock["closes_at"],
     ))
     assert "排队" not in prior
-    assert datetime.fromisoformat(stock["expires_at"]) == opens
+    assert stock["expires_at"] == stock["closes_at"]
+    assert crypto["expires_at"] == crypto["closes_at"]
     assert all(part in text_above_buttons(card, crypto) for part in (
-        "1x", "立即发送", "10 分钟", crypto["closes_at"], crypto["expires_at"],
+        "1x", "立即发送", "10 分钟", crypto["closes_at"],
     ))
 
-    clock.now = opens + timedelta(milliseconds=500)
-    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
-    acknowledgements = []
-    with FeishuCardActionHandler(service, notifier) as handler:
-        handler.handle(action_frame(request_for(stock, plan)), acknowledgements.append)
-        assert ack_toast(acknowledgements[-1])["type"] == "error"
-        assert handler.wait_idle(timeout=5)
-    assert sdk.writes == []
-    equity = text_above_buttons(http.patches[-1][1], stock)
-    assert "立即发送" in equity and "10 分钟" in equity
+    after_midnight = datetime.fromisoformat("2026-11-25T00:01:00+08:00")
+    service.validate_decision(**request_for(stock, plan), now=after_midnight)
+    for item in (stock, crypto):
+        with pytest.raises(ApprovalAuthError):
+            service.validate_decision(
+                **request_for(item, plan),
+                now=datetime.fromisoformat(item["closes_at"]),
+            )
 
+    clock.now = opens + timedelta(milliseconds=500)
+    clicked = clock.now
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
     read_proportional = service._read_proportional
 
     @contextmanager
     def read_after_wake(scope, plan, line, now, read_by):
         assert now == opens + timedelta(milliseconds=500)
         with read_proportional(scope, plan, line, now, read_by) as result:
-            clock.now = opens + timedelta(seconds=dispatch_delay)
+            clock.now = clicked + timedelta(seconds=dispatch_delay)
             yield result
 
     monkeypatch.setattr(service, "_read_proportional", read_after_wake)
-    result = service.decide(
-        **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
-    )
+    acknowledgements = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request_for(stock, plan)), acknowledgements.append)
+        assert ack_toast(acknowledgements[-1])["type"] == "info"
+        assert handler.wait_idle(timeout=5)
+    result = next(item for item in service.inspect_report(DAY)["items"]
+                  if item["item_id"] == stock["item_id"])
     if dispatch_delay == 600:
-        assert result["item"]["state"] == "actionable"
-        assert result["item"]["reason"] == "late_dispatch_deadline"
-        assert result["item"]["approve_token"] != stock["approve_token"]
+        assert result["state"] == "actionable"
+        assert result["reason"] == "late_dispatch_deadline"
+        assert result["approve_token"] != stock["approve_token"]
         assert sdk.writes == []
         return
-    assert result["item"]["state"] == "filled"
+    assert result["state"] == "filled"
     assert len(sdk.writes) == 1 and sdk.writes[0]["code"] == "US.ABC"
 
 
@@ -538,7 +558,7 @@ def test_notifier_sends_feishu_app_link_on_first_pending_plan_and_dedupes_same_s
         ).fetchone() == ("sent", 1, "om_1")
 
 
-def test_notifier_sends_only_at_midnight_for_already_open_decision(tmp_path):
+def test_notifier_waits_for_actionable_row_then_dedupes_across_midnight(tmp_path):
     http = FeishuHTTP()
     notifier = make_notifier(tmp_path, http)
     evening = datetime.fromisoformat("2026-11-23T20:00:00+08:00")
@@ -1016,7 +1036,7 @@ def test_card_post_reconciles_web_decision_committed_before_send_returns(tmp_pat
     assert not decision_buttons(http.patches[-1][1])
 
 
-def test_large_plan_keeps_items_on_their_original_cards_and_retires_each_part(tmp_path):
+def test_large_plan_keeps_matching_items_on_their_original_part(tmp_path):
     from trend_v3.paper_entry import encode
 
     http = CardHTTP()
@@ -1058,15 +1078,19 @@ def test_large_plan_keeps_items_on_their_original_cards_and_retires_each_part(tm
     assert notifier.sync_latest_card(updated, now=NOW)
     assert [key for key, _ in http.patches] == ["om_1"]
     http.patches.clear()
-    assert (
-        notifier.notify_if_needed(
-            updated | {"revision": "v03", "items": [rest[-1]]},
-            now=NOW,
-        )
-        == f"om_{len(expected) + 1}"
-    )
+    assert notifier.notify_if_needed(
+        updated | {"revision": "v03", "items": [rest[-1]]}, now=NOW,
+    ) is None
+    assert len(http.messages) == len(expected)
     assert {key for key, _ in http.patches} == set(expected)
-    assert all(not decision_buttons(card) for _, card in http.patches)
+    [retained_id] = [key for key, ids in expected.items() if rest[-1]["item_id"] in ids]
+    assert {
+        key: {button["value"]["item_id"] for button in decision_buttons(card)}
+        for key, card in http.patches
+    } == {key: ids & {rest[-1]["item_id"]} for key, ids in expected.items()}
+    assert notifier.store.confirms_action(
+        DAY, "v03", updated["plan_id"], retained_id, rest[-1]["item_id"],
+    )
 
 
 @pytest.mark.parametrize("status", ["sent", "unknown"])
@@ -1349,10 +1373,11 @@ def test_maintenance_cannot_restore_buttons_after_synchronized_denial(
     if refresh == "new-edition":
         assert len(http.patches) == 2
         assert http.patches[-1][0] == "om_1"
-        assert http.patches[-1][1]["header"]["template"] == "grey"
+        assert "v03" in http.patches[-1][1]["header"]["title"]["content"]
+        assert len(decision_buttons(http.patches[-1][1])) == 2
     else:
         assert len(http.patches) == 1
-    assert not decision_buttons(http.patches[-1][1])
+        assert not decision_buttons(http.patches[-1][1])
 
 
 @pytest.mark.parametrize("suppression", ["wave_ready", "display_synced"])
@@ -1917,7 +1942,7 @@ def test_first_post_reflects_decision_committed_during_token_fetch(
     ["notice", "wave", "display", "notice-after-token", "wave-after-token",
      "display-after-token"],
 )
-def test_suppressed_replacement_still_retires_prior_card(tmp_path, suppression):
+def test_suppressed_replacement_does_not_post_matching_items(tmp_path, suppression):
     old = inspection("actionable")
     [item] = old["items"]
     old["items"] = [
@@ -1958,16 +1983,15 @@ def test_suppressed_replacement_still_retires_prior_card(tmp_path, suppression):
     assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 6
 
     current = replacement if suppression.endswith("after-token") else suppressed
-    expected = "om_2" if suppression.startswith("display") else None
-    assert notifier.notify_if_needed(current, now=NOW) == expected
-    tokens_after_retirement = http.token_requests
+    assert notifier.notify_if_needed(current, now=NOW) is None
+    tokens_after_update = http.token_requests
     assert notifier.notify_if_needed(suppressed, now=NOW) is None
-    assert http.token_requests == tokens_after_retirement
-    assert len(http.messages) == (2 if expected else 1)
-    [(message_id, retired)] = http.patches
-    assert message_id == "om_1"
-    assert retired["header"]["template"] == "grey"
-    assert not decision_buttons(retired)
+    assert http.token_requests == tokens_after_update
+    assert len(http.messages) == 1
+    assert all(message_id == "om_1" for message_id, _ in http.patches)
+    assert len(decision_buttons(http.patches[-1][1])) == (
+        6 if suppression.startswith("display") else 0
+    )
 
 
 @pytest.mark.parametrize("sync", ["maintenance", "callback"])
@@ -2221,3 +2245,558 @@ def test_legacy_evening_partition_leaves_room_for_waiting_class_header(tmp_path)
         and not decision_buttons(card)
         for _, card in http.patches
     )
+
+
+@pytest.mark.parametrize("failure", [None, "before-patch", "lost-response"])
+def test_revision_patches_original_before_rebinding_and_posts_only_new_items(
+    tmp_path, failure
+):
+    class RevisionHTTP(CardHTTP):
+        outage = failure
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH":
+                assert notifier.store.confirms_action(
+                    DAY, "v02", "fixture-plan", "om_1", "fixture-item"
+                )
+                assert not notifier.store.confirms_action(
+                    DAY, "v03", "v03-plan", "om_1", "changed-item"
+                )
+                if self.outage == "before-patch":
+                    raise OSError("fixture PATCH did not land")
+            reply = super().request(url, body, headers, timeout, method=method)
+            if method == "PATCH" and self.outage == "lost-response":
+                raise OSError("fixture PATCH landed but response was lost")
+            return reply
+
+        def post(self, url, body, headers, timeout):
+            if self.messages and not url.endswith("/internal"):
+                assert notifier.store.confirms_action(
+                    DAY, "v03", "v03-plan", "om_1", "changed-item"
+                ) is (self.outage is None)
+            return super().post(url, body, headers, timeout)
+
+    original = inspection("actionable")
+    [old] = original["items"]
+    old["card_match_key"] = ["CC.BTCUSDT", "long", DAY]
+    revised = old | {
+        "item_id": "changed-item",
+        "plan_id": "v03-plan",
+        "quantity": "0.0033",
+        "approve_token": "v03-signature",
+    }
+    fresh = revised | {
+        "item_id": "new-item",
+        "code": "CC.NEWUSDT",
+        "card_match_key": ["CC.NEWUSDT", "long", DAY],
+    }
+    latest = original | {
+        "revision": "v03",
+        "plan_id": "v03-plan",
+        "items": [revised, fresh],
+    }
+    http = RevisionHTTP()
+
+    def make():
+        notifier = make_notifier(tmp_path, http, request_json=http.request)
+        notifier.card_plan_items = lambda *_args, **_kwargs: original["items"]
+        return notifier
+
+    notifier = make()
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    assert notifier.notify_if_needed(latest, now=NOW) == "om_2"
+    if failure:
+        assert len(http.messages) == 2
+        assert notifier.store.confirms_action(
+            DAY, "v02", "fixture-plan", "om_1", "fixture-item"
+        )
+        assert not notifier.store.confirms_action(
+            DAY, "v03", "v03-plan", "om_1", "changed-item"
+        )
+        notifier = make()
+        http.outage = None
+        assert notifier.notify_if_needed(latest, now=NOW) is None
+    message_id, card = http.patches[-1]
+    assert message_id == "om_1" and "v03" in card["header"]["title"]["content"]
+    assert "0.0033" in json.dumps(card)
+    [approve, deny] = decision_buttons(card)
+    assert approve["value"]["signature"] == "v03-signature"
+    assert {row["value"]["item_id"] for row in (approve, deny)} == {"changed-item"}
+    assert not notifier.store.confirms_action(
+        DAY, "v02", "fixture-plan", "om_1", "fixture-item"
+    )
+    assert notifier.store.confirms_action(
+        DAY, "v03", "v03-plan", "om_1", "changed-item"
+    )
+    new_card = json.loads(http.messages[-1]["content"])
+    assert {button["value"]["item_id"] for button in decision_buttons(new_card)} == {
+        "new-item",
+    }
+    assert notifier.notify_if_needed(latest, now=NOW) is None
+    assert len(http.messages) == 2
+
+
+def test_failed_revision_patch_retries_only_original_while_other_cards_continue(
+    tmp_path,
+):
+    class PartialOutage(CardHTTP):
+        fail_first = True
+        first_attempts = 0
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and url.endswith("/om_1"):
+                self.first_attempts += 1
+                if self.fail_first:
+                    raise OSError("fixture first card cannot be updated")
+            return super().request(url, body, headers, timeout, method=method)
+
+    original = inspection("actionable")
+    [template] = original["items"]
+    a, b, c = [
+        template | {
+            "item_id": label, "code": f"CC.{label}USDT",
+            "card_match_key": [label, "long", DAY],
+        }
+        for label in "ABC"
+    ]
+    original = original | {"items": [a, b]}
+    latest = original | {
+        "revision": "v03", "plan_id": "v03-plan",
+        "items": [
+            row | {"item_id": f"new-{row['item_id']}", "plan_id": "v03-plan"}
+            for row in (a, b, c)
+        ],
+    }
+    http = PartialOutage()
+    current = original | {"items": [a]}
+
+    def make():
+        notifier = make_notifier(
+            tmp_path, http, request_json=http.request,
+            inspect_report=lambda _date, *, now: current,
+        )
+        notifier.card_plan_items = lambda *_args, **_kwargs: original["items"]
+        return notifier
+
+    notifier = make()
+    assert notifier.notify_if_needed(current, now=NOW) == "om_1"
+    current = original
+    assert notifier.notify_if_needed(current, now=NOW) == "om_2"
+    current = latest
+    assert notifier.notify_if_needed(latest, now=NOW) == "om_3"
+    assert len(http.messages) == 3
+    [patched] = http.patches
+    assert patched[0] == "om_2" and "v03" in patched[1]["header"]["title"]["content"]
+    assert notifier.store.confirms_action(DAY, "v02", "fixture-plan", "om_1", "A")
+    assert not notifier.store.confirms_action(DAY, "v03", "v03-plan", "om_1", "new-A")
+    latest = latest | {"items": [
+        item | {"quantity": "0.0044"} if item["item_id"] == "new-B" else item
+        for item in latest["items"]
+    ]}
+    current = latest
+    assert notifier.notify_if_needed(current, now=NOW) is None
+    assert len(http.messages) == 3 and http.first_attempts == 2
+    assert [target for target, _ in http.patches] == ["om_2", "om_2"]
+    assert "0.0044" in json.dumps(http.patches[-1][1])
+
+    restarted = make()
+    http.fail_first = False
+    assert restarted.notify_if_needed(latest, now=NOW) is None
+    assert restarted.notify_if_needed(latest, now=NOW) is None
+    assert len(http.messages) == 3 and http.first_attempts == 3
+    assert [target for target, _ in http.patches] == ["om_2", "om_2", "om_1"]
+    cards = {
+        f"om_{index}": json.loads(message["content"])
+        for index, message in enumerate(http.messages, 1)
+    }
+    cards.update(http.patches)
+    expected = {"om_1": {"new-A"}, "om_2": {"new-B"}, "om_3": {"new-C"}}
+    assert {
+        message: {button["value"]["item_id"] for button in decision_buttons(card)}
+        for message, card in cards.items()
+    } == expected
+    for message, [item_id] in expected.items():
+        assert restarted.store.confirms_action(DAY, "v03", "v03-plan", message, item_id)
+    assert not restarted.store.confirms_action(DAY, "v02", "fixture-plan", "om_1", "A")
+
+
+def test_revision_preserves_other_items_when_only_some_leave_the_card(tmp_path):
+    original = inspection("actionable")
+    [template] = original["items"]
+    labels = ("REMAIN", "GONE", "DENIED", "SUBMITTED")
+    original["items"] = [
+        template | {"item_id": label, "code": f"CC.{label}USDT"} for label in labels
+    ]
+    remaining, gone, denied, submitted = original["items"]
+    historical = [
+        remaining,
+        gone,
+        denied | {"state": "denied", "state_text": "已拒绝 · 本期不再报单"},
+        submitted
+        | {"state": "active", "state_text": "已提交", "attempt_token": "fixture"},
+    ]
+    latest = original | {
+        "revision": "v03",
+        "plan_id": "v03-plan",
+        "items": [
+            remaining | {"plan_id": "v03-plan"},
+        ],
+    }
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier.card_plan_items = lambda *_args, **_kwargs: historical
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    assert notifier.notify_if_needed(latest, now=NOW) is None
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1"
+    assert {button["value"]["item_id"] for button in decision_buttons(card)} == {
+        "REMAIN"
+    }
+    for code, status in (
+        ("GONE", "新版已无此项"),
+        ("DENIED", "已拒绝"),
+        ("SUBMITTED", "已提交"),
+    ):
+        [line] = [
+            row["content"]
+            for row in card["elements"]
+            if f"CC.{code}USDT" in row.get("content", "")
+        ]
+        assert status in line
+    assert not notifier.store.confirms_action(DAY, "v03", "v03-plan", "om_1", "GONE")
+
+    restarted = make_notifier(tmp_path, http, request_json=http.request)
+    restarted.card_plan_items = notifier.card_plan_items
+    assert restarted.sync_latest_card(latest, now=NOW)
+    assert len(http.messages) == len(http.patches) == 1
+
+
+def test_old_click_already_queued_cannot_execute_after_card_rebind(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+    from datetime import timedelta
+    from shutil import copytree
+    from threading import Event
+    from types import SimpleNamespace
+
+    from test_feishu_ws import ack_toast, action_frame
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import binance_writes
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_crypto_plan import save_crypto_bridge
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    clock = SimpleNamespace(now=NOW)
+    service, reader, broker = approval_case(tmp_path, clock=lambda: clock.now)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    archive = service.evidence / DAY / "v02" / "reader-original.html"
+    archive.write_bytes(reader.read_bytes())
+    archive.chmod(0o600)
+    old = service.inspect_report(DAY)
+    [item] = old["items"]
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path,
+        http,
+        request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    assert notifier.notify_if_needed(old, now=NOW) == "om_1"
+    dequeued, release = Event(), Event()
+    calls, acks = [], []
+    monkeypatch.setattr(service, "decide", lambda **value: calls.append(value))
+    with FeishuCardActionHandler(service, notifier) as handler:
+        decide = handler._decide
+
+        def after_rebind(*args):
+            dequeued.set()
+            assert release.wait(5)
+            decide(*args)
+
+        monkeypatch.setattr(handler, "_decide", after_rebind)
+        handler.handle(action_frame(request_for(item, old)), acks.append)
+        try:
+            assert ack_toast(acks[0])["type"] == "info" and dequeued.wait(5)
+            clock.now += timedelta(minutes=1)
+            report, selection, info = service.latest_report(DAY, source_only=True)
+            previous = service.evidence / DAY / "v02"
+            revised = copytree(previous, previous.with_name("v03"))
+            selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+            native = json.loads((revised / "bridge-fixture-native.json").read_bytes())
+            cutoff = clock.now.isoformat()
+            report["cutoff"] = cutoff
+            selection.update(revision="v03", cutoff=cutoff)
+            selection["daily_bridge"].update(revision="v03", cutoff=cutoff)
+            info = info | {"revision": "v03", "cutoff": cutoff}
+            save_crypto_bridge(revised, report, selection, native)
+            publish_fixture(tmp_path, (report, selection, info, revised))
+            latest = service.inspect_report(DAY)
+            assert latest["plan_id"] != old["plan_id"]
+            assert notifier.notify_if_needed(latest, now=clock.now) is None
+            [new_item] = latest["items"]
+            assert (
+                request_for(new_item, latest)["signature"]
+                != request_for(item, old)["signature"]
+            )
+            assert notifier.store.confirms_action(
+                DAY,
+                "v03",
+                latest["plan_id"],
+                "om_1",
+                new_item["item_id"],
+            )
+        finally:
+            release.set()
+        assert handler.wait_idle(timeout=5)
+    assert calls == [] and binance_writes(broker) == []
+
+
+@pytest.mark.parametrize("already_moved", [False, True])
+def test_unreadable_card_history_does_not_block_new_items(tmp_path, already_moved):
+    original = inspection("actionable")
+    [old] = original["items"]
+    gone = old | {"item_id": "gone", "code": "US.GONE"}
+    original["items"].append(gone)
+    latest = original | {"revision": "v03", "plan_id": "v03-plan", "items": [
+        old | {"plan_id": "v03-plan"},
+    ]}
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier.card_plan_items = lambda *_args, **_kwargs: original["items"]
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    if already_moved:
+        assert notifier.notify_if_needed(latest, now=NOW) is None
+        assert [message for message, _ in http.patches] == ["om_1"]
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("fixture archived plan is unreadable")
+
+    notifier.card_plan_items = unavailable
+    [remaining] = latest["items"]
+    fresh = remaining | {"item_id": "new", "code": "US.NEW"}
+    assert notifier.notify_if_needed(
+        latest | {"items": [remaining, fresh]}, now=NOW,
+    ) == "om_2"
+    assert [message for message, _ in http.patches] == ["om_1"]
+    old_controls = {
+        button["value"]["item_id"] for button in decision_buttons(http.patches[0][1])
+    }
+    assert old_controls == ({remaining["item_id"]} if already_moved else set())
+    new_card = json.loads(http.messages[-1]["content"])
+    assert {button["value"]["item_id"] for button in decision_buttons(new_card)} == (
+        {"new"} if already_moved else {remaining["item_id"], "new"}
+    )
+
+
+@pytest.mark.parametrize("reason", ["等待行情核验", "日报交易计划生成中"])
+def test_supervisor_retires_older_card_only_when_no_class_is_ready(
+    tmp_path, monkeypatch, reason,
+):
+    from threading import Event
+
+    from test_paper_approval import approval_case
+
+    from trend_v3.interactive_web import Supervisor
+
+    service, _, _ = approval_case(tmp_path)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    old = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(old, now=NOW) == "om_1"
+    monkeypatch.setattr(service, "inspect_report", lambda *_args, **_kwargs: {
+        "report_date": DAY, "revision": "v03", "plan_id": None, "items": [],
+        "unavailable_reason": reason, "wave_ready": reason != "等待行情核验",
+    })
+    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
+    supervisor.maintenance_wake = Event()
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+    supervisor._maintain()
+    if reason == "等待行情核验":
+        [(message_id, card)] = http.patches
+        assert message_id == "om_1" and not decision_buttons(card)
+        assert not notifier.store.sent_parts(DAY)
+    else:
+        assert not http.patches
+        assert len(notifier.store.sent_parts(DAY)) == 1
+
+
+def test_revised_card_keeps_original_filled_stock_receipt_after_item_changes(tmp_path):
+    from datetime import timedelta
+    from shutil import copytree
+    from types import SimpleNamespace
+
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import FilledOpenD
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import OPEN
+
+    clock = SimpleNamespace(now=OPEN - timedelta(minutes=2))
+    sdk = FilledOpenD()
+    service, reader, _ = approval_case(
+        tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
+    )
+    initial = service.evidence / DAY / "v02"
+    original = initial / "reader-original.html"
+    original.write_bytes(reader.read_bytes())
+    original.chmod(0o600)
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    first = service.inspect_report(DAY)
+    old = next(item for item in first["items"] if item["code"] == "US.ABC")
+    assert notifier.notify_if_needed(first, now=clock.now) == "om_1"
+    initial_card = json.loads(http.messages[0]["content"])
+    [buy] = [
+        button["value"] for button in decision_buttons(initial_card)
+        if button["value"]["item_id"] == old["item_id"]
+        and button["value"]["action"] == "approve"
+    ]
+    assert buy["signature"] == request_for(old, first)["signature"]
+    assert service.decide(**buy)["item"]["state"] == "filled"
+    [order] = sdk.writes
+    assert order["qty"] == 100
+
+    clock.now += timedelta(minutes=1)
+    report, selection, info = service.latest_report(DAY, source_only=True)
+    revised = copytree(initial, initial.with_name("v03"))
+    selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+    native = json.loads((revised / "bridge-fixture-native.json").read_bytes())
+    report["long"][0]["direct"].reverse()
+    for row in selection["daily_bridge"]["observations"]:
+        row["projection_path"] = f"/long/0/direct/{int(row['code'] == 'ABC')}"
+    cutoff = clock.now.isoformat()
+    report["cutoff"] = cutoff
+    selection.update(revision="v03", cutoff=cutoff)
+    selection["daily_bridge"].update(revision="v03", cutoff=cutoff)
+    info = info | {"revision": "v03", "cutoff": cutoff}
+    save_crypto_bridge(revised, report, selection, native)
+    publish_fixture(tmp_path, (report, selection, info, revised))
+
+    view = service.inspect_report(DAY)
+    stock = next(item for item in view["items"] if item["code"] == "US.ABC")
+    assert view["revision"] == "v03"
+    assert stock["observation_paths"] == ["/long/0/direct/1"]
+    assert view["plan_id"] != first["plan_id"] and stock["item_id"] != old["item_id"]
+    assert notifier.notify_if_needed(view, now=clock.now) is None
+    [(message, card)] = http.patches
+    assert message == "om_1" and len(http.messages) == 1
+    assert "v03" in card["header"]["title"]["content"]
+    [receipt] = [
+        element["content"] for element in card["elements"]
+        if "US.ABC" in element.get("content", "")
+    ]
+    for term in ("全部成交", "数量 100", "订单 paper-a", "成交均价 20"):
+        assert term in receipt
+    button_items = {button["value"]["item_id"] for button in decision_buttons(card)}
+    assert not button_items & {old["item_id"], stock["item_id"]}
+    assert sdk.writes == [order]
+
+
+@pytest.mark.parametrize("original_plan_available", [True, False])
+def test_requoted_crypto_card_uses_only_verified_order_amounts(
+    tmp_path, original_plan_available,
+):
+    from datetime import timedelta
+    from shutil import copytree
+    from types import SimpleNamespace
+
+    from test_paper_approval import approval_case, request_for
+    from test_paper_binance import order_receipt
+    from test_paper_crypto_exec import binance_writes
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_crypto_plan import save_crypto_bridge
+
+    from trend_v3.interactive_notify import build_feishu_card
+
+    clock = SimpleNamespace(now=NOW)
+    service, reader, broker = approval_case(tmp_path, clock=lambda: clock.now)
+    prior = service.evidence / DAY / "v02"
+    archive = prior / "reader-original.html"
+    archive.write_bytes(reader.read_bytes())
+    archive.chmod(0o600)
+    receipts = {}
+
+    def reject(params):
+        token = params["newClientOrderId"]
+        receipts[token] = order_receipt(
+            orderId=62101, clientOrderId=token, origQty=params["quantity"],
+            status="REJECTED", executedQty="0", cumQuote="0", avgPrice="0",
+        )
+        return receipts[token]
+
+    broker.responses["POST", "/fapi/v1/order"] = reject
+    broker.responses["GET", "/fapi/v1/order"] = lambda params: receipts[
+        params["origClientOrderId"]
+    ]
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    first = service.inspect_report(DAY)
+    [old] = first["items"]
+    assert notifier.notify_if_needed(first, now=clock.now) == "om_1"
+    rejected = service.decide(**request_for(old, first))["item"]
+    assert (rejected["state_text"], rejected["order_id"], rejected["filled"]) == (
+        "拒单", "62101", "0",
+    )
+
+    clock.now += timedelta(minutes=1)
+    projection, selection, info = service.latest_report(DAY, source_only=True)
+    revised = copytree(prior, prior.with_name("v03"))
+    selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+    native = json.loads((revised / "bridge-fixture-native.json").read_bytes())
+    cutoff = clock.now.isoformat()
+    projection["cutoff"] = cutoff
+    selection.update(revision="v03", cutoff=cutoff)
+    selection["daily_bridge"].update(revision="v03", cutoff=cutoff)
+    info = info | {"revision": "v03", "cutoff": cutoff}
+    save_crypto_bridge(revised, projection, selection, native)
+    publish_fixture(tmp_path, (projection, selection, info, revised))
+    broker.responses["GET", "/fapi/v1/ticker/price"] = {
+        "symbol": "BTCUSDT", "price": "91000",
+    }
+    broker.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": "BTCUSDT", "markPrice": "91000",
+    }
+
+    latest = service.inspect_report(DAY)
+    plan, _ = service._current(DAY)
+    [line] = plan["lines"]
+    [item] = latest["items"]
+    assert latest["revision"] == "v03" and latest["plan_id"] != first["plan_id"]
+    assert item["item_id"] == line["item"] and item["item_id"] != old["item_id"]
+    assert (line["quantity"], line["reference_price"], line["notional"]) == (
+        "0.0021", "91000", "191.1000",
+    )
+    if original_plan_available:
+        assert notifier.notify_if_needed(latest, now=clock.now) is None
+        [(message, card)] = http.patches
+        assert message == "om_1" and len(http.messages) == 1
+        expected = ("拒单", "数量 0.0022", "参考价 90000", "名义额 198.0000 USDT")
+    else:
+        # Simulate a missing historical plan with the recorded attempt still present.
+        with sqlite3.connect(service.database) as db:
+            db.execute("DELETE FROM plans WHERE id=?", (first["plan_id"],))
+        latest = service.inspect_report(DAY)
+        [item] = latest["items"]
+        assert item["state"] == "unknown"
+        card = build_feishu_card(latest, report_link="", window_stage="execution")
+        expected = ("结果待核",)
+
+    card_text = json.dumps(card, ensure_ascii=False)
+    assert not decision_buttons(card)
+    assert [path for path, _ in binance_writes(broker)].count("/fapi/v1/order") == 1
+    for term in expected:
+        assert term in card_text
+    for new_value in ("数量 0.0021", "参考价 91000", "名义额 191.1000"):
+        assert new_value not in card_text
+    if not original_plan_available:
+        assert all(item[field] is None for field in (
+            "quantity", "position_quantity", "reference_price", "notional",
+        ))

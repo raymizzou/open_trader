@@ -2397,3 +2397,63 @@ def test_cross_plan_crypto_retry_retains_origin_for_next_report(
         broker.close()
     [exit_line] = plan["lines"]
     assert (exit_line["action"], exit_line["quantity"]) == ("exit-long", "0.0019")
+
+
+@pytest.mark.parametrize("original_plan_available", [True, False])
+def test_fixed_exit_card_uses_only_verified_position_quantity(
+    tmp_path, monkeypatch, capsys, original_plan_available,
+):
+    from test_held_exit import held_approval_service
+    from test_interactive_notify import decision_buttons
+
+    from trend_v3.interactive_notify import build_feishu_card
+
+    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
+    opened.clock.at += timedelta(minutes=3)
+    close, _, cli = plan_exit_edition(
+        tmp_path, opened, capsys, "v03", [btc_exit_observation(opened, "危险信号")],
+    )
+    service = held_approval_service(tmp_path, opened.root, opened.clock)
+    with transaction(opened.database) as store:
+        (body,) = store.execute(
+            "SELECT body FROM plans WHERE id=?", (close["id"],),
+        ).fetchone()
+        original = json.loads(body)
+    [line] = original["lines"]
+    [held] = original["held_exits"]
+    assert line["position_quantity"] == "0.0019"
+    resized = line | {"item": "changed-exit-item", "position_quantity": "0.0013"}
+    current = original | {
+        "id": "changed-exit-plan", "lines": [resized],
+        "held_exits": [held | {"position_quantity": "0.0013"}],
+    }
+    artifacts = service.latest_report(DAY, source_only=True)
+
+    def display(plan):
+        view = service._inspection(artifacts, plan, opened.clock.at)
+        [item] = view["items"]
+        card = build_feishu_card(view, report_link="", window_stage="execution")
+        return item, json.dumps(card, ensure_ascii=False), decision_buttons(card)
+
+    pending_line = {
+        key: value for key, value in resized.items() if key != "position_quantity"
+    }
+    pending, card, buttons = display(current | {"lines": [pending_line]})
+    assert pending["position_quantity"] == "0.0013" and "在仓 0.0013" in card
+    assert {button["value"]["action"] for button in buttons} == {"approve", "deny"}
+
+    approve_exit_edition(
+        tmp_path, opened, capsys, close, cli, order_id=62201, remaining="0",
+    )
+    if not original_plan_available:
+        with transaction(opened.database) as store:
+            store.execute("UPDATE plans SET body='{}' WHERE id=?", (close["id"],))
+    item, card, buttons = display(current)
+    if original_plan_available:
+        assert (item["state"], item["order_id"]) == ("filled", "62201")
+        assert item["position_quantity"] == "0.0019" and "在仓 0.0019" in card
+    else:
+        assert item["state"] == "unknown" and "结果待核" in card
+        assert item["position_quantity"] is None and "在仓 " not in card
+    assert "在仓 0.0013" not in card
+    assert not buttons

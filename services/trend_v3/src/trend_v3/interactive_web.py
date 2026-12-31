@@ -419,17 +419,6 @@ class Supervisor:
                     self._log_once("昨日审批卡查询", previous)
                 else:
                     self.maintenance_errors.discard(("昨日审批卡查询", previous))
-                dates = active_days | ({previous} if previous_sent else set())
-                for date in sorted(dates):
-                    try:
-                        summary = self.service.verified_report_summary(date)
-                        self.notifier.retire_superseded_cards(
-                            date, summary["revision"], now=now,
-                        )
-                    except Exception:
-                        self._log_once("飞书旧审批卡退役", date)
-                    else:
-                        self.maintenance_errors.discard(("飞书旧审批卡退役", date))
 
             inspections = {}
             for date in sorted(active_days):
@@ -460,7 +449,14 @@ class Supervisor:
                         self.maintenance_errors.discard(("飞书委托消息", date))
                     try:
                         if date in inspections:
-                            self.notifier.notify_if_needed(inspection, now=now)
+                            if inspection.get("unavailable_reason") in {
+                                "已错过本次开盘", "等待行情核验",
+                            }:
+                                self.notifier.retire_superseded_cards(
+                                    date, inspection["revision"], now=now,
+                                )
+                            else:
+                                self.notifier.notify_if_needed(inspection, now=now)
                     except Exception:
                         self._log_once("飞书审批卡维护", date)
                     else:
