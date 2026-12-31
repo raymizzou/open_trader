@@ -1256,7 +1256,8 @@ def test_evening_replay_requires_two_new_plan_ids_and_no_duplicate_message(repla
         "evening_cards": [["om_1", "v02", "p2"], ["om_1", "v03", "p3"],
                           ["om_1", "v04", "p4"]],
         "orders_before_click": 0,
-        "orders": [["SH.600001", 2000, "BUY", "SIMULATE"]],
+        "orders": [["SH.600001", 2000, "BUY", "SIMULATE", "MARKET"]],
+        "orders_unchanged_after_duplicate": True,
         "orders_after_midnight": 1,
         "messages_after_midnight": 1,
     }
@@ -1264,6 +1265,8 @@ def test_evening_replay_requires_two_new_plan_ids_and_no_duplicate_message(repla
     for step in (
         {"orders_before_click": 1}, {"orders_after_midnight": 2},
         {"messages_after_midnight": 2},
+        {"orders": [["SH.600001", 2000, "BUY", "SIMULATE", "LIMIT"]]},
+        {"orders_unchanged_after_duplicate": False},
         {"evening_cards": [["om_1", "v02", "p2"], ["om_1", "v03", "p2"],
                            ["om_2", "v04", "p4"]]},
     ):

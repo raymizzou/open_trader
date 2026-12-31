@@ -759,20 +759,27 @@ class PaperEntry:
             scheduled and previous is not None and previous["revision"] is not None
             and revision is not None and previous["revision"] < revision
         )
-        return plan, (approvals, decisions, preserved, newer_revision)
+        refusal_lines = lines if newer_revision else []
+        if scheduled and expanding and revision is not None:
+            prior_keys = {tuple(card_line_key(line)) for line in previous["lines"]}
+            refusal_lines = [
+                line for line in lines if tuple(card_line_key(line)) not in prior_keys
+                and line["item"] not in approvals and line["item"] not in decisions
+            ]
+        return plan, (approvals, decisions, preserved, refusal_lines)
 
     def _save_plan(self, store, plan, commitments, now):
         store.execute(
             "INSERT OR IGNORE INTO plans VALUES (?, ?, ?, ?)",
             (plan["id"], plan["date"], encode(plan), now.isoformat()),
         )
-        approvals, decisions, preserved, newer_revision = commitments
+        approvals, decisions, preserved, refusal_lines = commitments
         if preserved:
             self._copy_wave_commitments(
                 store, plan["id"], preserved, approvals, decisions
             )
-        if newer_revision:
-            self._carry_refusals(store, plan)
+        if refusal_lines:
+            self._carry_refusals(store, plan, refusal_lines)
         store.execute(
             "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
             (plan["date"], plan["id"]),
@@ -934,8 +941,8 @@ class PaperEntry:
         return reservations
 
     @staticmethod
-    def _carry_refusals(store, plan):
-        targets = {tuple(card_line_key(line)): line["item"] for line in plan["lines"]}
+    def _carry_refusals(store, plan, lines):
+        targets = {tuple(card_line_key(line)): line["item"] for line in lines}
         refusals, decisions = {}, {}
         for row in store.execute(
             """SELECT p.body, a.item, a.quantity, a.at, d.state, d.reason
@@ -961,7 +968,7 @@ class PaperEntry:
                         decisions[target] = row
                 break
         PaperEntry._copy_wave_commitments(
-            store, plan["id"], plan["lines"], refusals, decisions,
+            store, plan["id"], lines, refusals, decisions,
         )
 
     @staticmethod

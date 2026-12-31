@@ -15225,3 +15225,47 @@ def test_report_revisions_keep_refusal_through_missing_item_without_carrying_app
             assert decision["reason"] == "ray_denied"
             assert service.decision(store, plan["id"], approval_candidate) is None
     assert service.broker.orders == []
+
+
+def test_same_revision_expansion_carries_only_older_refusal_for_returning_items(
+    tmp_path,
+):
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    entry = make_service(tmp_path)
+    original_report, original_facts = report("REFUSE", "ALLOW")
+    original_facts.update(report_revision=2, report_version="v02")
+    original = entry.plan(original_report, original_facts, now=PREOPEN)
+    at = PREOPEN + timedelta(seconds=1)
+    lines = {line["code"]: line for line in original["lines"]}
+    for code, action in (("US.REFUSE", "deny"), ("US.ALLOW", "approve")):
+        reply = approval(
+            original, at=at, selection=[lines[code]], decision=action,
+            event_id=f"old-{action}", delivered_at=at.isoformat(),
+        )
+        assert entry.record_reply(original["id"], reply, now=at)["recorded"]
+    with paper_entry.transaction(entry.database) as store:
+        entry.finalize(
+            store, original["id"], lines["US.REFUSE"], "ray_denied", state="denied",
+        )
+
+    revised_report, facts = report("REFUSE", "ALLOW", "KEEP")
+    facts.update(report_revision=3, report_version="v03", daily_evidence_hash="3" * 64)
+    initial_facts = facts | {"instruments": {"KEEP": facts["instruments"]["KEEP"]}}
+    initial = entry.plan(revised_report, initial_facts, now=at + timedelta(seconds=1))
+    assert [line["code"] for line in initial["lines"]] == ["US.KEEP"]
+    now = at + timedelta(seconds=2)
+    expanded = entry.plan(revised_report, facts, now=now, expand_wave=True)
+    assert expanded["report_hash"] == initial["report_hash"]
+    assert expanded["id"] != initial["id"]
+    service = ApprovalService(ApprovalConfig(home=tmp_path), ActionSigner(b"x" * 32))
+    view = service._inspection(
+        (revised_report, None, {"report_date": DAY, "revision": "v03"}),
+        expanded, now, database=entry.database,
+    )
+    items = {item["report_code"]: item for item in view["items"]}
+    assert entry.broker.orders == []
+    assert items["ALLOW"]["state"] == "actionable" and items["ALLOW"]["approve_token"]
+    refused = items["REFUSE"]
+    assert (refused["state"], refused["reason"]) == ("denied", "ray_denied")
+    assert not any(refused.get(token) for token in ("approve_token", "deny_token"))

@@ -17,6 +17,7 @@ import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from difflib import unified_diff
@@ -400,6 +401,7 @@ def check_trade(trade, observed):
     if "evening_cards" in trade:
         stages = observed.get("evening_cards", [])
         revisions = [revision for _, revision, _ in stages]
+        code, quantity = broker_code(trade["codes"][0]), trade["quantity"]
         checks = {
             "three revisions on one original card": (
                 True, len(stages) == 3 and len({message for message, _, _ in stages}) == 1
@@ -411,8 +413,10 @@ def check_trade(trade, observed):
             ),
             "orders before click": (0, observed.get("orders_before_click")),
             "evening order": (
-                [[broker_code(trade["codes"][0]), trade["quantity"], "BUY", "SIMULATE"]],
-                observed.get("orders"),
+                [[code, quantity, "BUY", "SIMULATE", "MARKET"]], observed.get("orders"),
+            ),
+            "orders unchanged after duplicate": (
+                True, observed.get("orders_unchanged_after_duplicate"),
             ),
             "orders after midnight": (1, observed.get("orders_after_midnight")),
             "approval messages after midnight": (1, observed.get("messages_after_midnight")),
@@ -1128,9 +1132,15 @@ def evening_trade(config, signer, day, at, trade, state):
         actual["orders_before_click"] = len(sdk.orders)
         with FeishuCardActionHandler(service, notifier) as handler:
             click_feishu_button(handler, message, callback)
+            orders = deepcopy(sdk.orders)
+            assert len(orders) == 1, "E5 first click must place exactly one order"
+            assert orders[0]["order_type"] == "MARKET", "E5 requires a MARKET order"
             click_feishu_button(handler, message, callback)
-        fields = ("code", "qty", "trd_side", "trd_env")
-        actual["orders"] = [[row[field] for field in fields] for row in sdk.orders]
+            unchanged = sdk.orders == orders
+            actual["orders_unchanged_after_duplicate"] = unchanged
+            assert unchanged, "E5 duplicate click changed orders"
+        fields = ("code", "qty", "trd_side", "trd_env", "order_type")
+        actual["orders"] = [[row[field] for field in fields] for row in orders]
     return actual
 
 

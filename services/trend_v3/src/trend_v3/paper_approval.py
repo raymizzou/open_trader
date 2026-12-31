@@ -1310,10 +1310,12 @@ class ApprovalService:
                 "SELECT submitted_at FROM attempt_dispatches WHERE token = ?",
                 (attempt["token"],),
             ).fetchone()
-            execution = execution_line(store, plan, line, attempt)
+            same_item = (attempt["plan"], attempt["item"]) == (plan["id"], item_id)
+            execution = self._receipt_execution(store, plan, attempt)
             if execution is None:
                 return result | {
                     "state": "unknown", "state_text": "结果待核",
+                    "quantity": result["quantity"] if same_item else None,
                     "reason": "approval_evidence_unavailable",
                     "reason_text": PAPER_REASONS["approval_evidence_unavailable"],
                 }
@@ -1413,6 +1415,25 @@ class ApprovalService:
                 for action in actions
             },
         }
+
+    @staticmethod
+    def _receipt_execution(store, plan, attempt):
+        plan_id = attempt["plan"]
+        with suppress(KeyError, TypeError, ValueError):
+            if plan["id"] != plan_id:
+                row = store.execute(
+                    "SELECT body, report_day FROM plans WHERE id = ?", (plan_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                plan = json.loads(row["body"])
+                if not isinstance(plan, dict) or not plan_identity_matches(
+                    plan, plan_id, row["report_day"],
+                ):
+                    return None
+            [line] = [line for line in plan["lines"] if line["item"] == attempt["item"]]
+            return execution_line(store, plan, line, attempt)
+        return None
 
     @staticmethod
     def _receipt(attempt, line):
@@ -1899,8 +1920,7 @@ class ApprovalService:
             )
             for row in attempts:
                 plan = json.loads(row["body"])
-                [line] = [item for item in plan["lines"] if item["item"] == row["item"]]
-                execution = execution_line(store, plan, line, row)
+                execution = self._receipt_execution(store, plan, row)
                 if execution is not None:
                     rows.append((row, plan, execution[1]))
         receipts, names = [], {}
