@@ -20,7 +20,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .paper_approval import ActionSigner
 from .paper_authority import private_bytes, read_json, require_private_dir
-from .paper_entry import encode
+from .paper_entry import encode, feishu_approval_start
 from .paper_evidence import TAIPEI, day, instant
 from .paper_futu import BrokerUnavailable
 from .paper_store import readonly_store
@@ -390,6 +390,29 @@ class InteractiveNotificationStore:
                 ),
             )
 
+    def move_part(self, row, key, index, count, keys, state, ready_classes):
+        with self.transaction() as db:
+            old = _stage_key(row)
+            changed = db.execute(
+                "UPDATE feishu_interactive_cards SET revision=?, plan_id=?, "
+                "part_index=?, part_count=?, item_keys_json=?, rendered_state=?, "
+                "ready_classes_json=? "
+                f"WHERE {STAGE_KEY} AND part_index=? AND feishu_message_id=? "
+                "AND status='sent' AND superseded_by IS NULL",
+                (key[1], key[2], index, count, encode(keys), state,
+                 encode(sorted(ready_classes)), *old, row["part_index"],
+                 row["feishu_message_id"]),
+            )
+            if changed.rowcount != 1:
+                raise NotificationError("Feishu card delivery changed during update")
+            db.execute(
+                f"INSERT OR IGNORE INTO feishu_notifications ({LEGACY_COLUMNS}) "
+                "SELECT report_date, ?, ?, window_stage, 'sent', pending_count, "
+                "items_summary, target_url, ?, created_at, sent_at "
+                f"FROM feishu_notifications WHERE {STAGE_KEY}",
+                (key[1], key[2], row["feishu_message_id"], *old),
+            )
+
     @staticmethod
     def _migrate_preview(db):
         # The preview sent in order and saved each confirmed ID before the next POST.
@@ -517,6 +540,7 @@ class FeishuReportNotifier:
         owner = getattr(inspect_report, "__self__", None)
         self.clock = clock or getattr(owner, "clock", None)
         self.order_receipts = order_receipts or getattr(owner, "order_receipts", None)
+        self.card_plan_items = getattr(owner, "card_plan_items", None)
         if request_json is None and post_json is not None:
             try:
                 signature(post_json).bind(None, None, None, None, method="PATCH")
@@ -816,20 +840,18 @@ class FeishuReportNotifier:
         report_day = day(date)
         now = self._current_now(now)
         local_day = now.astimezone(TAIPEI).date()
-        if report_day == local_day - timedelta(days=1):
-            self._retire_prior_cards(key, inspection, now)
-            return None
-        if report_day != local_day:
+        if report_day != local_day - timedelta(days=1) and not _posting_window_open(
+            report_day, now,
+        ):
             return None
 
-        latest = self._sync_confirmed_parts(key, inspection, now)
+        latest = self._sync_confirmed_parts(date, inspection, now)
         now = self._current_now(now)
         if latest is None or not _posting_window_open(report_day, now):
-            self._retire_prior_cards(key, inspection, now)
             return None
+        key = (*self._key(latest), "execution")
         _, pending, unseen = self.store.delivery(key, _decision_rows(latest, now))
         if not pending and not unseen:
-            self._retire_prior_cards(key, latest, now, sync_current=False)
             return None
 
         settings = self._delivery_settings()
@@ -841,7 +863,6 @@ class FeishuReportNotifier:
             latest is None or self._key(latest) != key[:3]
             or not _posting_window_open(report_day, now)
         ):
-            self._retire_prior_cards(key, inspection, now)
             return None
 
         first, pending, unseen = self.store.delivery(key, _decision_rows(latest, now))
@@ -861,7 +882,6 @@ class FeishuReportNotifier:
             )
             first_reserved = first
         else:
-            self._retire_prior_cards(key, latest, now, sync_current=False)
             return None
 
         first_sent = None
@@ -918,15 +938,11 @@ class FeishuReportNotifier:
                     key, index, message_id, now, rendered_state,
                     ready_classes=ready_classes,
                 )
-                if first_sent is None:
-                    self._supersede(key, url, settings=settings, token=token)
-                    first_sent = message_id
+                first_sent = first_sent or message_id
                 self._sync_initial_part(
                     key, index, count, posted_keys, rendered_state, message_id, now,
                     settings=settings, token=token,
                 )
-        if first_sent is None:
-            self._retire_prior_cards(key, inspection, now)
         return first_sent
 
     def _reserve_delivery(self, key, inspection, rows, url, first, now, settings):
@@ -948,35 +964,30 @@ class FeishuReportNotifier:
             (index, count, keys) for index, keys in enumerate(membership, first)
         ]
 
-    def _sync_confirmed_parts(self, key, inspection, now):
+    def _sync_confirmed_parts(self, date, inspection, now):
         with self.card_updates:
             now = self._current_now(now)
-            confirmed = self.store.confirmed_parts(key)
-            if not confirmed:
+            sent = self.store.sent_parts(date)
+            if not sent:
                 return inspection
-            inspection = self._inspection_for_update(key[0], inspection, now)
-            if inspection is None or self._key(inspection) != key[:3]:
-                return None
-            prior = self.store.sent_parts(key[0], before=key)
-            self._update_confirmed_parts(key, inspection, now, confirmed, prior)
-        return inspection
-
-    def _retire_prior_cards(self, key, inspection, now, *, sync_current=True):
-        date = key[0]
-        with self.card_updates:
-            now = self._current_now(now)
-            if not self.store.sent_parts(date):
-                return
             inspection = self._inspection_for_update(date, inspection, now)
             if inspection is None:
-                return
-            key = (*self._key(inspection), key[3])
+                return None
+            key = (*self._key(inspection), "execution")
+            if any(int(row["revision"][1:]) > int(key[1][1:]) for row in sent):
+                return None
             prior = [
-                row for row in self.store.sent_parts(date)
-                if _stage_key(row) != key
+                row for row in reversed(sent) if _stage_key(row) != key
             ]
-            confirmed = self.store.confirmed_parts(key) if sync_current else ()
-            self._update_confirmed_parts(key, inspection, now, confirmed, prior)
+            if prior:
+                inspection = self._move_prior_parts(key, inspection, now, prior)
+                if inspection is None:
+                    return None
+            self._update_confirmed_parts(
+                key, inspection, self._current_now(now),
+                self.store.confirmed_parts(key),
+            )
+            return inspection
 
     def _inspection_for_update(self, date, inspection, now):
         try:
@@ -993,20 +1004,123 @@ class FeishuReportNotifier:
             return None
         return inspection
 
-    def _update_confirmed_parts(self, key, inspection, now, confirmed, prior):
+    def _move_prior_parts(self, key, inspection, now, prior):
+        settings = self._delivery_settings()
+        token = self._tenant_token(settings)
+        now = self._current_now(now)
+        inspection = self._inspection_for_update(key[0], inspection, now)
+        if inspection is None or self._key(inspection) != key[:3]:
+            return None
+        current = _feishu_inspection(inspection, now)
+        indexed = {_card_match(item): item for item in current["items"]}
+        url = report_url(self.config, self.signer, key[0], now=now)
+        history = {}
+        failed = False
+        for row in prior:
+            keys = json.loads(row["item_keys_json"])
+            if keys is None or row["window_stage"] != "execution":
+                self._supersede(key, url, settings=settings, token=token, prior=(row,))
+                continue
+            old_items = self._card_history(key[0], row["plan_id"], now, history)
+            if old_items is None:
+                self._supersede(key, url, settings=settings, token=token, prior=(row,))
+                continue
+            carried = []
+            for old_key in keys:
+                parts = json.loads(old_key)
+                if parts[0] is None:
+                    carried.append(old_key)
+                elif item := indexed.get(_card_match(old_items.get(old_key), old_key)):
+                    carried.append(_item_key(item))
+                elif old_key in old_items:
+                    carried.append(encode([None, row["plan_id"], old_key]))
+            if not carried:
+                self._supersede(key, url, settings=settings, token=token, prior=(row,))
+                continue
+            index, _, _ = self.store.delivery(key, ())
+            count = max(row["part_count"], index + 1)
+            view = self._with_card_history(current, carried, now, history)
+            if view is None:
+                self._supersede(key, url, settings=settings, token=token, prior=(row,))
+                continue
+            card = _card_for_part(view, carried, url, key[3], index, count)
+            state = _part_rendered_state(view, carried, key[3], index, count)
+            try:
+                self._patch_message(row["feishu_message_id"], card, settings=settings,
+                                    token=token)
+                self.store.move_part(row, key, index, count, carried, state,
+                                     _ready_classes(current))
+            except (NotificationError, OSError, sqlite3.Error):
+                LOGGER.warning(
+                    "Feishu replacement card sync is unavailable (%s)", key[0],
+                )
+                failed = True
+        return None if failed else inspection
+
+    def _card_history(self, date, plan_id, now, history):
+        if plan_id not in history:
+            try:
+                items = (
+                    self.card_plan_items(date, plan_id, now=now)
+                    if self.card_plan_items else ()
+                )
+                history[plan_id] = {_item_key(item): item for item in items}
+            except (OSError, ValueError, KeyError, sqlite3.Error):
+                LOGGER.warning("Feishu archived card plan is unavailable (%s)", date)
+                history[plan_id] = None
+        return history[plan_id]
+
+    def _with_card_history(self, inspection, keys, now, history):
+        items = list(inspection["items"])
+        for key in keys or ():
+            decoded = json.loads(key)
+            if decoded[0] is not None:
+                continue
+            _, plan_id, old_key = decoded
+            saved = self._card_history(inspection["report_date"], plan_id, now, history)
+            if saved is None:
+                return None
+            if item := saved.get(old_key):
+                retained = {"denied", "withdrawn", "unknown"}
+                if item["state"] not in retained and not item.get("attempt_token"):
+                    item = item | {
+                        "state": "blocked", "state_text": "新版已无此项",
+                        "reason_text": None,
+                    }
+                items.append(item | {
+                    "card_item_key": key, "approve_token": None,
+                    "deny_token": None, "withdraw_token": None,
+                })
+        return inspection | {"items": items}
+
+    def _changed_card_parts(self, inspection, stage, confirmed, *, now):
+        history = {}
+        updates = []
+        for row in confirmed:
+            keys = json.loads(row["item_keys_json"])
+            view = self._with_card_history(inspection, keys, now, history)
+            if view is None:
+                continue
+            state = _part_rendered_state(
+                view, keys, stage, row["part_index"], row["part_count"],
+            )
+            if _part_needs_update(row["rendered_state"], state, now):
+                updates.append((row, keys, state, view))
+        return updates
+
+    def _update_confirmed_parts(self, key, inspection, now, confirmed):
         inspection = self._with_feedback(_feishu_inspection(inspection, now))
-        updates = _changed_card_parts(inspection, key[3], confirmed, now=now)
-        if not updates and not prior:
+        updates = self._changed_card_parts(inspection, key[3], confirmed, now=now)
+        if not updates:
             return
         url = report_url(self.config, self.signer, key[0], now=now)
         settings = self._delivery_settings()
         token = self._tenant_token(settings)
-        self._supersede(key, url, settings=settings, token=token, prior=prior)
         ready_classes = _ready_classes(inspection)
-        for row, keys, rendered_state in updates:
+        for row, keys, rendered_state, view in updates:
             index, count = row["part_index"], row["part_count"]
             message_id = row["feishu_message_id"]
-            card = _card_for_part(inspection, keys, url, key[3], index, count)
+            card = _card_for_part(view, keys, url, key[3], index, count)
             try:
                 self._patch_confirmed_part(
                     key, index, message_id, card, rendered_state,
@@ -1100,7 +1214,7 @@ class FeishuReportNotifier:
                 self.item_feedback.setdefault(key, {}).update(feedback)
             inspection = self._with_feedback(_feishu_inspection(inspection, now))
             stage = target["window_stage"]
-            updates = _changed_card_parts(
+            updates = self._changed_card_parts(
                 inspection, stage,
                 (row for row in reversed(confirmed) if row["window_stage"] == stage),
                 now=now,
@@ -1112,9 +1226,9 @@ class FeishuReportNotifier:
             token = self._tenant_token(settings)
             failed = False
             ready_classes = _ready_classes(inspection)
-            for row, keys, rendered_state in updates:
+            for row, keys, rendered_state, view in updates:
                 index, count = row["part_index"], row["part_count"]
-                card = _card_for_part(inspection, keys, url, stage, index, count)
+                card = _card_for_part(view, keys, url, stage, index, count)
                 try:
                     self._patch_confirmed_part(
                         _stage_key(row), index, row["feishu_message_id"], card,
@@ -1134,7 +1248,10 @@ def _stage_key(row):
 
 
 def _posting_window_open(report_day, now):
-    return report_day == now.astimezone(TAIPEI).date()
+    return (
+        feishu_approval_start(report_day) <= now
+        and now.astimezone(TAIPEI).date() <= report_day
+    )
 
 
 def _item_window_open(item, now):
@@ -1146,7 +1263,7 @@ def _item_window_open(item, now):
         return False
     start = issued if item.get("is_preopen") else max(opens, issued)
     cutoff = instant(item.get("execution_window_end")) or closes
-    end = min(opens if item.get("is_preopen") else cutoff, expires)
+    end = min(cutoff, expires)
     return start <= now < end
 
 
@@ -1193,7 +1310,7 @@ def _interactive_message(content, receive_id, nonce):
 
 
 def _item_key(item):
-    return encode(
+    return item.get("card_item_key") or encode(
         [
             item.get("item_id"),
             item.get("group_name"),
@@ -1202,6 +1319,12 @@ def _item_key(item):
             bool(item.get("is_exit")),
         ]
     )
+
+
+def _card_match(item, fallback=None):
+    if item is not None and item.get("card_match_key") is not None:
+        return encode(item["card_match_key"])
+    return fallback if fallback is not None else _item_key(item)
 
 
 def _part_card(inspection, items, url, stage, index, total):
@@ -1272,18 +1395,6 @@ def _part_needs_update(saved, current, now):
     return saved_expiry is None or (
         now >= saved_expiry and current_expiry > saved_expiry
     )
-
-
-def _changed_card_parts(inspection, stage, confirmed, *, now):
-    updates = []
-    for row in confirmed:
-        keys = json.loads(row["item_keys_json"])
-        rendered_state = _part_rendered_state(
-            inspection, keys, stage, row["part_index"], row["part_count"],
-        )
-        if _part_needs_update(row["rendered_state"], rendered_state, now):
-            updates.append((row, keys, rendered_state))
-    return updates
 
 
 def _card_fits(card, max_card_bytes):

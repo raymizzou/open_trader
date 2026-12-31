@@ -705,7 +705,7 @@ def test_callback_rejects_unauthorized_forged_early_and_stale_decisions(
                 **signed, issued_at=now, expires_at=expires
             ),
         }
-        error = "T−1 晚间仅预检，审批于台北时间 00:00 解锁"
+        error = "互动审批尚未到前一天 16:00"
     elif case == "stale":
         now = NOW + timedelta(seconds=1)
         service.clock = lambda: now

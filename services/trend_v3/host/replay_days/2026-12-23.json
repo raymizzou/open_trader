@@ -1,0 +1,328 @@
+{
+ "day": "2026-12-23",
+ "submissions": [
+  {
+   "observed_at": "2026-12-22T16:00:30+08:00",
+   "kind": "board_observations",
+   "group": "金融资产",
+   "options": [
+    "--builtin-calendars"
+   ],
+   "frames": {
+    "capture-frames/evening-revisions-board.png": {
+     "id": "evening-revisions-board",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T16:00:30+08:00"
+    }
+   },
+   "payload": {
+    "group": "金融资产",
+    "observed_at": "2026-12-22T16:00:30+08:00",
+    "app": "趋势动物Pro",
+    "page": "大类资产",
+    "page_timestamp": "12/22 16:00",
+    "page_time_iso": "2026-12-22T16:00:00+08:00",
+    "source": "capture-frames/evening-revisions-board.png",
+    "head_evidence": "capture-frames/evening-revisions-board.png",
+    "header_count": 3,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-board.png",
+    "rows": [
+     {
+      "name": "A股",
+      "market": "CN",
+      "strength": 89,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board.png#A股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "港股",
+      "market": "HK",
+      "strength": 88,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board.png#港股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "香港ETF",
+      "market": "HK",
+      "strength": 87,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board.png#香港ETF",
+      "indicator": null,
+      "signals": []
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-22T16:02:20+08:00",
+   "kind": "member_observations",
+   "group": "A股",
+   "options": [],
+   "frames": {
+    "capture-frames/evening-revisions-cn.png": {
+     "id": "evening-revisions-cn",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T16:02:20+08:00"
+    },
+    "capture-frames/evening-revisions-cn-detail.png": {
+     "id": "evening-revisions-cn-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T16:02:20+08:00"
+    }
+   },
+   "payload": {
+    "group": "A股",
+    "observed_at": "2026-12-22T16:02:20+08:00",
+    "page": "class_components",
+    "source": "capture-frames/evening-revisions-cn.png",
+    "page_timestamp": "12/22 16:02",
+    "page_time_iso": "2026-12-22T16:02:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-cn.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "600001.SH",
+      "name": "构造A股",
+      "market": "CN",
+      "instrument_type": "stock",
+      "data_date": "2026-12-22",
+      "temperature": "热",
+      "strength": 94,
+      "signals": [
+       "温转热"
+      ],
+      "removed": false,
+      "currency": "CNY",
+      "source": "capture-frames/evening-revisions-cn.png",
+      "detail_source": "capture-frames/evening-revisions-cn-detail.png",
+      "code": "600001.SH"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-22T17:00:30+08:00",
+   "kind": "board_observations",
+   "group": "金融资产",
+   "options": [
+    "--builtin-calendars"
+   ],
+   "frames": {
+    "capture-frames/evening-revisions-board-17.png": {
+     "id": "evening-revisions-board-17",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T17:00:30+08:00"
+    }
+   },
+   "payload": {
+    "group": "金融资产",
+    "observed_at": "2026-12-22T17:00:30+08:00",
+    "app": "趋势动物Pro",
+    "page": "大类资产",
+    "page_timestamp": "12/22 17:00",
+    "page_time_iso": "2026-12-22T17:00:00+08:00",
+    "source": "capture-frames/evening-revisions-board-17.png",
+    "head_evidence": "capture-frames/evening-revisions-board-17.png",
+    "header_count": 3,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-board-17.png",
+    "rows": [
+     {
+      "name": "A股",
+      "market": "CN",
+      "strength": 89,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-17.png#A股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "港股",
+      "market": "HK",
+      "strength": 88,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-17.png#港股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "香港ETF",
+      "market": "HK",
+      "strength": 87,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-17.png#香港ETF",
+      "indicator": null,
+      "signals": []
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-22T17:02:20+08:00",
+   "kind": "member_observations",
+   "group": "港股",
+   "options": [],
+   "frames": {
+    "capture-frames/evening-revisions-hk.png": {
+     "id": "evening-revisions-hk",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T17:02:20+08:00"
+    },
+    "capture-frames/evening-revisions-hk-detail.png": {
+     "id": "evening-revisions-hk-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T17:02:20+08:00"
+    }
+   },
+   "payload": {
+    "group": "港股",
+    "observed_at": "2026-12-22T17:02:20+08:00",
+    "page": "class_components",
+    "source": "capture-frames/evening-revisions-hk.png",
+    "page_timestamp": "12/22 17:02",
+    "page_time_iso": "2026-12-22T17:02:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-hk.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "0700.HK",
+      "name": "构造港股",
+      "market": "HK",
+      "instrument_type": "stock",
+      "data_date": "2026-12-22",
+      "temperature": "平",
+      "strength": 50,
+      "signals": [],
+      "removed": false,
+      "currency": "HKD",
+      "source": "capture-frames/evening-revisions-hk.png",
+      "detail_source": "capture-frames/evening-revisions-hk-detail.png",
+      "code": "0700.HK"
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-22T18:00:30+08:00",
+   "kind": "board_observations",
+   "group": "金融资产",
+   "options": [
+    "--builtin-calendars"
+   ],
+   "frames": {
+    "capture-frames/evening-revisions-board-18.png": {
+     "id": "evening-revisions-board-18",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T18:00:30+08:00"
+    }
+   },
+   "payload": {
+    "group": "金融资产",
+    "observed_at": "2026-12-22T18:00:30+08:00",
+    "app": "趋势动物Pro",
+    "page": "大类资产",
+    "page_timestamp": "12/22 18:00",
+    "page_time_iso": "2026-12-22T18:00:00+08:00",
+    "source": "capture-frames/evening-revisions-board-18.png",
+    "head_evidence": "capture-frames/evening-revisions-board-18.png",
+    "header_count": 3,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-board-18.png",
+    "rows": [
+     {
+      "name": "A股",
+      "market": "CN",
+      "strength": 89,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-18.png#A股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "港股",
+      "market": "HK",
+      "strength": 88,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-18.png#港股",
+      "indicator": null,
+      "signals": []
+     },
+     {
+      "name": "香港ETF",
+      "market": "HK",
+      "strength": 87,
+      "temperature": "温",
+      "row_date": "2026-12-22",
+      "source": "capture-frames/evening-revisions-board-18.png#香港ETF",
+      "indicator": null,
+      "signals": []
+     }
+    ]
+   }
+  },
+  {
+   "observed_at": "2026-12-22T18:02:20+08:00",
+   "kind": "member_observations",
+   "group": "香港ETF",
+   "options": [],
+   "frames": {
+    "capture-frames/evening-revisions-hk-etf.png": {
+     "id": "evening-revisions-hk-etf",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T18:02:20+08:00"
+    },
+    "capture-frames/evening-revisions-hk-etf-detail.png": {
+     "id": "evening-revisions-hk-etf-detail",
+     "suffix": ".png",
+     "observed_at": "2026-12-22T18:02:20+08:00"
+    }
+   },
+   "payload": {
+    "group": "香港ETF",
+    "observed_at": "2026-12-22T18:02:20+08:00",
+    "page": "class_components",
+    "source": "capture-frames/evening-revisions-hk-etf.png",
+    "page_timestamp": "12/22 18:02",
+    "page_time_iso": "2026-12-22T18:02:00+08:00",
+    "member_count": 1,
+    "tail_seen": true,
+    "tail_evidence": "capture-frames/evening-revisions-hk-etf.png",
+    "subpool_directory": false,
+    "members": [
+     {
+      "instrument_id": "2800.HK",
+      "name": "构造香港ETF",
+      "market": "HK",
+      "instrument_type": "ETF",
+      "data_date": "2026-12-22",
+      "temperature": "平",
+      "strength": 50,
+      "signals": [],
+      "removed": false,
+      "currency": "HKD",
+      "source": "capture-frames/evening-revisions-hk-etf.png",
+      "detail_source": "capture-frames/evening-revisions-hk-etf-detail.png",
+      "code": "2800.HK"
+     }
+    ]
+   }
+  }
+ ]
+}

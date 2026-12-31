@@ -6546,3 +6546,59 @@ def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
         assert card["_freshness"] == "waiting" and card["watch_eligible"] is False
         assert card["trend"] is None and card["strength"] is None
         assert card["signal_events"] == []
+
+
+@pytest.mark.parametrize("offered_before_close", [False, True])
+def test_daily_report_lists_only_openings_first_planned_after_market_close(
+    tmp_path, offered_before_close,
+):
+    from datetime import datetime
+    from shutil import copytree
+    from types import SimpleNamespace
+
+    from test_paper_approval import approval_case
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_entry import DAY, BridgeOpenD, frozen_bridge, save_bridge_fixture
+
+    after = datetime.fromisoformat(f"{DAY}T15:05:00+08:00")
+    before_close = after.replace(hour=14)
+    clock = SimpleNamespace(now=before_close if offered_before_close else after)
+    root, _, _, initial, _ = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")], cutoff_at=clock.now,
+    )
+    service, reader, _ = approval_case(
+        tmp_path, root=root, sdk=BridgeOpenD(), clock=lambda: clock.now,
+    )
+    if offered_before_close:
+        archive = initial / "reader-original.html"
+        archive.write_bytes(reader.read_bytes())
+        archive.chmod(0o600)
+        before = service.inspect_report(DAY)
+        [offered] = before["items"]
+        assert offered["state"] == "actionable"
+        report, selection, info = service.latest_report(DAY, source_only=True)
+        revised = copytree(initial, initial.with_name("v03"))
+        selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+        clock.now = after
+        cutoff = after.isoformat()
+        report["cutoff"] = cutoff
+        selection.update(revision="v03", cutoff=cutoff)
+        selection["daily_bridge"].update(revision="v03", cutoff=cutoff)
+        info = info | {"revision": "v03", "cutoff": cutoff}
+        save_bridge_fixture(revised, report, selection)
+        publish_fixture(tmp_path, (report, selection, info, revised))
+
+    current = service.inspect_report(DAY)
+    plan, _ = service._current(DAY)
+    assert not any("approve_token" in row for row in current["items"])
+    assert not plan["lines"]
+    scope = {"owner": plan["owner"], "id": plan["session"], "date": DAY}
+    paper = service._entry(scope, DAY).status(now=after)
+    assert "holdings" in paper
+    html = render(
+        tmp_path, {"date": DAY, "paper_entry": paper},
+        "after-close", report_revision=current["revision"],
+    )
+    section = html.split('id="simulation"', 1)[1].split('<section id="kelly"', 1)[0]
+    assert ("SH.600001" in section) is not offered_before_close
+    assert ("已错过本次开盘" in section) is not offered_before_close

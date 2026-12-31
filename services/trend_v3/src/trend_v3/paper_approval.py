@@ -43,7 +43,9 @@ from .paper_entry import (
     OPEN_WAKE_SLACK,
     PaperEntry,
     approval_deadline,
+    card_line_key,
     encode,
+    feishu_approval_start,
     late_trade_date,
     plan_identity_matches,
 )
@@ -463,6 +465,7 @@ class ApprovalService:
             verify_reply=None
             if reply is None
             else lambda candidate: candidate == reply,
+            feishu_reply=reply is not None,
             clock=self.live_clock,
             check_plan=lambda plan: self.check_plan(plan, report_date),
             check_opening_lines=lambda plan, lines: self.check_opening_lines(
@@ -811,7 +814,7 @@ class ApprovalService:
     @staticmethod
     def _restrict_wave_items(inspection, readiness):
         for item in inspection["items"]:
-            if item.get("state") not in {"actionable", "night_planning_only"}:
+            if item.get("state") != "actionable":
                 continue
             if not readiness["wave_ready"] or (
                 not item.get("is_exit")
@@ -996,8 +999,8 @@ class ApprovalService:
             or day(report_date) is None
         ):
             raise ApprovalAuthError("互动审批授权无效或已过期")
-        if now.astimezone(TAIPEI).date() < day(report_date):
-            raise ApprovalWindowError("T−1 晚间仅预检，审批于台北时间 00:00 解锁")
+        if now < feishu_approval_start(day(report_date)):
+            raise ApprovalWindowError("互动审批尚未到前一天 16:00")
         return signed
 
     def _retry_planning(self, plan):
@@ -1023,6 +1026,23 @@ class ApprovalService:
             "plan_id": plan["id"],
             "items": self._items(projection, plan, now, database=database),
         }
+
+    def card_plan_items(self, report_date, plan_id, *, now):
+        """Read a delivered plan for display after the current plan changes."""
+        with readonly_store(self.database) as store:
+            row = store.execute(
+                "SELECT body FROM plans WHERE id=?", (plan_id,),
+            ).fetchone() if store is not None else None
+        plan = json.loads(row[0]) if row else {}
+        if not plan_identity_matches(plan, plan_id, report_date):
+            raise ApprovalStaleError("旧卡片模拟盘计划待核")
+        frozen = frozen_report(
+            self.config.data_root, report_date, plan["report_version"],
+            plan["report_context"]["release"],
+        )
+        if not frozen.matches(plan):
+            raise ApprovalStaleError("旧卡片模拟盘计划待核")
+        return self._items(frozen.projection, plan, now)
 
     def _items(self, projection, plan, now, *, database=None):
         report_date = plan["date"]
@@ -1256,8 +1276,11 @@ class ApprovalService:
     def _line_item(self, entry, store, plan, line, approvals, now):
         item_id, opens = line["item"], instant(line["opens_at"])
         inverse = hk_inverse_order(line)
-        result = self._order_fields(plan, line, inverse) | {"is_preopen": now < opens}
-        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
+        result = self._order_fields(plan, line, inverse) | {
+            "is_preopen": now < opens, "card_match_key": card_line_key(line),
+        }
+        cutoff = hk_inverse_window_end(line, max(now, opens)) if inverse else None
+        if cutoff is not None:
             result["execution_window_end"] = cutoff.isoformat()
         approved = approvals.get(item_id)
         decision = entry.decision(store, plan["id"], line)
@@ -1339,21 +1362,20 @@ class ApprovalService:
                 "reason": reason,
                 "reason_text": PAPER_REASONS.get(reason, "报单状态待核"),
             }
-        if now.astimezone(TAIPEI).date() < day(plan["date"]):
-            return result | {
-                "state": "night_planning_only",
-                "state_text": f"T−1 晚间预检 · 待 {plan['date']} 00:00 解锁审批",
-            }
         if proportion and decision is not None:
             reason = decision["reason"]
             result.update(
                 reason=reason,
                 reason_text=PAPER_REASONS.get(reason, "当前交易条件无法核实"),
             )
-        if now < opens or (
-            late_trade_date(line, now) and now < instant(line["closes_at"])
+        if now >= feishu_approval_start(day(plan["date"])) and (
+            now < opens
+            or late_trade_date(line, now) and now < instant(line["closes_at"])
         ):
-            actionable = self._actionable(plan, line, now, result.get("approval_round"))
+            actionable = self._actionable(
+                plan, line, now, cutoff or instant(line["closes_at"]),
+                result.get("approval_round"),
+            )
             if "reason" in result:
                 actionable["state_text"] = "没发出 · 可再次同意"
             return result | actionable
@@ -1363,10 +1385,8 @@ class ApprovalService:
             )
         return result | {"state": "blocked", "state_text": "暂不可下单"}
 
-    def _actionable(self, plan, line, now, round_number=None):
-        opens = instant(line["opens_at"])
-        phase_end = opens if now < opens else instant(line["closes_at"])
-        expiry = min(now + timedelta(seconds=self.config.action_ttl_seconds), phase_end)
+    def _actionable(self, plan, line, now, cutoff, round_number=None):
+        expiry = min(now + timedelta(seconds=self.config.action_ttl_seconds), cutoff)
         return {
             "state": "actionable",
             "state_text": "待确认模拟盘计划",
@@ -2543,7 +2563,6 @@ def wave_readiness(report_date, artifacts, now, paths):
     due_exit, pending = _wave_exits(artifacts, evidence_day)
     if pending:
         result["pending_exit_codes"] = pending
-    due_exit = due_exit and now >= midnight
     result["openings_ready"] = bool(result["ready_classes"])
     result["wave_ready"] = result["openings_ready"] or due_exit
     return result

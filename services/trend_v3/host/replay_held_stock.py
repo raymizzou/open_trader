@@ -380,12 +380,17 @@ def play(saved, pin, output):
         check_holdings_html(CLOSE_DAY, ())
         new_buttons = card_buttons(feishu, inspection)
         replacement = new_buttons[first, "approve"]
-        assert replacement[0] in {mid for mid, _ in feishu.sent[count:]}
-        assert replacement[0] != old_button[0]
+        assert replacement[0] == old_button[0]
+        assert not any(
+            button.get("value", {}).get("action") in {"approve", "deny", "withdraw"}
+            for _, card in feishu.sent[count:]
+            for element in card["elements"]
+            for button in element.get("actions", ())
+        )
         assert replacement[1]["revision"] == revision
-        retired = feishu.messages[old_button[0]]
+        updated_card = feishu.messages[old_button[0]]
         assert old_button[1] not in [
-            button.get("value") for element in retired["elements"]
+            button.get("value") for element in updated_card["elements"]
             for button in element.get("actions", ())
         ]
         assert all(item["state"] == "actionable" for item in inspection["items"]

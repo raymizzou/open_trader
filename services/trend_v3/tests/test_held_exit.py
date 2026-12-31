@@ -1036,16 +1036,9 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     ]
 
 
-@pytest.mark.parametrize(("proof", "outcome"), [
-    ("due", "displayed"), ("due", "unknown"), ("pending", None), ("corrupt", None),
-])
-def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
-    tmp_path, monkeypatch, capsys, delivery_host, proof, outcome,
-):
-    from trend_v3.paper_authority import latest_report, scheduled_launch
-    from trend_v3.paper_exit import retained_exits
+def prepare_evening_held_exit(home, monkeypatch, capsys, delivery_host, proof):
+    from trend_v3.paper_authority import scheduled_launch
 
-    home = tmp_path.resolve()
     root, live, sdk = next_day_held_launch(home, monkeypatch, capsys)
     state = home / ".config/trend-animals/daily-state"
     launch_path = state / f"{DAY}.launch.json"
@@ -1063,6 +1056,23 @@ def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
         updated_at=f"{DATA_DAY}T15:00:00+08:00",
         **({"observed_at": f"{DATA_DAY}T15:59:00+08:00"} if proof == "pending" else {}),
     )
+    return root, live, sdk, boundary
+
+
+@pytest.mark.parametrize(("proof", "outcome"), [
+    ("due", "displayed"), ("due", "unknown"), ("pending", None), ("corrupt", None),
+])
+def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
+    tmp_path, monkeypatch, capsys, delivery_host, proof, outcome,
+):
+    from trend_v3.paper_authority import latest_report
+    from trend_v3.paper_exit import retained_exits
+
+    home = tmp_path.resolve()
+    root, live, sdk, boundary = prepare_evening_held_exit(
+        home, monkeypatch, capsys, delivery_host, proof,
+    )
+    state = home / ".config/trend-animals/daily-state"
     directory = root / "reports/_evidence" / DAY / "v03"
     if proof == "corrupt":
         source = directory / "held-exit-abc-original.json"
@@ -1092,6 +1102,67 @@ def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
         [exit_item] = service.inspect_report(DAY)["items"]
         assert exit_item["is_exit"] and exit_item["approve_token"]
         assert not sdk.writes[len(writes):]
+
+
+@pytest.mark.parametrize("action", ["approve", "deny"])
+def test_evening_exit_only_card_submits_or_denies_immediately(
+    tmp_path, monkeypatch, capsys, delivery_host, action,
+):
+    from dataclasses import replace
+
+    from test_feishu_ws import ack_toast, action_frame
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+    from test_paper_approval import request_for
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.paper_approval import ApprovalStaleError
+    from trend_v3.paper_authority import scheduled_launch
+
+    root, live, sdk, _ = prepare_evening_held_exit(
+        tmp_path, monkeypatch, capsys, delivery_host, "due",
+    )
+    clock = SimpleNamespace(at=datetime.fromisoformat(f"{DATA_DAY}T23:55:00+08:00"))
+    sdk.snapshot_time = f"{DATA_DAY} 15:00:00"
+    assert test_paper_entry.run_daily_plan(
+        tmp_path, sdk, clock.at, live, monkeypatch,
+        command=("--report-date", DAY, "status"),
+    ) == 0
+    capsys.readouterr()
+    owner = scheduled_launch(tmp_path, root, DAY)
+    private_input(
+        root / "reports/_evidence" / DAY,
+        f"visual-evidence-pool-{owner['launch']}.json",
+        {"board_observations": []},
+    )
+    service = held_approval_service(tmp_path, root, clock)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+
+    view = service.inspect_report(DAY)
+    assert view["wave_ready"] and not view["openings_ready"]
+    [item] = view["items"]
+    assert item["is_exit"] and item["state"] == "actionable"
+    assert notifier.notify_if_needed(view, now=clock.at) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+    request = request_for(item, view, action)
+    acknowledgements = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request), acknowledgements.append)
+        assert ack_toast(acknowledgements[-1])["type"] == "info"
+        assert handler.wait_idle(timeout=5)
+    if action == "approve":
+        [receipt] = service.order_receipts(DAY, item_id=item["item_id"])
+        assert receipt["state"] in {"active", "filled"}
+        with pytest.raises(ApprovalStaleError):
+            service.decide(**request)
+    else:
+        [current] = service.inspect_report(DAY)["items"]
+        assert current["state"] == "denied"
+        assert service.decide(**request)["idempotent"]
+    assert [(order["trd_side"], order["qty"]) for order in sdk.writes] == (
+        [("BUY", 100), ("SELL", 100)] if action == "approve" else [("BUY", 100)]
+    )
 
 
 @pytest.mark.parametrize("tag", ["危险信号", "右侧结束", None])

@@ -1383,45 +1383,22 @@ def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_an
         ]
 
 
-def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejects_early_decide(  # noqa: E501
+def test_inspect_report_makes_previous_evening_proportion_actionable_without_reads(
     tmp_path,
 ):
-    from datetime import timedelta
-
-    import pytest
-
-    from trend_v3.paper_approval import ApprovalWindowError
-
     root, _, evening, _, _ = previous_close_bridge(tmp_path)
     sdk = BridgeOpenD()
     service, _, http = approval_case(
         tmp_path, root=root, sdk=sdk, clock=lambda: evening,
     )
-    from trend_v3.paper_futu import FutuPaperBroker
-
-    service.broker_factory = lambda: FutuPaperBroker(
-        {"environment": "SIMULATE", "port": 11111}, sdk=sdk
-    )
     inspection = service.inspect_report(DAY, now=evening)
     [item] = inspection["items"]
-    assert item["state"] == "night_planning_only"
+    assert item["state"] == "actionable"
     assert item["code"] == "SH.600001"
     assert item["approved_fraction"] == "0.02"
     assert item["quantity"] is item["reference_price"] is None
-    assert item["state_text"] == f"T−1 晚间预检 · 待 {DAY} 00:00 解锁审批"
-    assert "approve_token" not in item and "deny_token" not in item
-    valid = {
-        "report_date": DAY,
-        "revision": "v02",
-        "plan_id": inspection["plan_id"],
-        "item_id": item["item_id"],
-        "action": "approve",
-        "issued_at": evening,
-        "expires_at": evening + timedelta(days=1),
-    }
-    signature = service.signer.sign_decision(**valid)
-    with pytest.raises(ApprovalWindowError):
-        service.decide(**valid, signature=signature, now=evening)
+    for action in ("approve", "deny"):
+        service.validate_decision(**request_for(item, inspection, action), now=evening)
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
     assert all(method == "GET" for method, *_ in http.calls)
 

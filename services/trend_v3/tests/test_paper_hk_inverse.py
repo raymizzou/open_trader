@@ -946,8 +946,14 @@ def test_hk_lunch_replan_preserves_denial(tmp_path):
     assert items["HK.07376"]["state"] == "denied"
     assert "approve_token" not in items["HK.07376"]
     assert items["HK.07399"]["state"] == "actionable"
-    result = service.decide(**old_approve, now=now)
-    assert result["idempotent"] and result["status"] == "already_decided"
+    with pytest.raises(ApprovalAuthError):
+        service.decide(**old_approve, now=now)
+    [still_denied] = [
+        item for item in service.inspect_report(REPORT_DAY, now=now)["items"]
+        if item["code"] == "HK.07376"
+    ]
+    assert still_denied["state"] == "denied"
+    assert "approve_token" not in still_denied
     assert sdk.writes == []
     assert lunch_plan["id"] == initial["id"] == afternoon["plan_id"]
 
@@ -1129,15 +1135,22 @@ def test_hk_proxy_session_limits(tmp_path, report_day, clock, day_type, allowed)
     else:
         now = at(clock, report_day)
     sdk.snapshot_time = now.isoformat()
-    with pytest.raises(ApprovalAuthError):
-        service.decide(**request, now=now)
-    assert sdk.writes == []
+    covers_open = allowed and clock != "13:00"
+    if not covers_open:
+        with pytest.raises(ApprovalAuthError):
+            service.decide(**request, now=now)
+        assert sdk.writes == []
     current = service.inspect_report(report_day, now=now)
     if allowed:
         fresh = next(item for item in current["items"] if item["code"] == "HK.07376")
         assert not fresh["is_preopen"]
-        service.decide(**request_for(fresh, current), now=now)
-        assert [order["code"] for order in sdk.writes] == ["HK.07376"]
+        selected = request if covers_open else request_for(fresh, current)
+        service.decide(**selected, now=now)
+        [order] = sdk.writes
+        assert order["code"] == "HK.07376"
+        if covers_open:
+            assert service.decide(**request, now=now)["idempotent"] is True
+            assert sdk.writes == [order]
     else:
         assert not any("approve_token" in item for item in current["items"])
         assert sdk.writes == []
