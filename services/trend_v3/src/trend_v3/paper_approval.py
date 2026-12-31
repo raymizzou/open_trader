@@ -1207,9 +1207,13 @@ class ApprovalService:
             }
             if line is not None:
                 status = self._line_item(entry, store, plan, line, approvals, now)
-                status["position_quantity"] = (
-                    line.get("position_quantity") or item["position_quantity"]
-                )
+                if (
+                    "position_quantity" not in line
+                    or entry.attempt(store, line) is None
+                ):
+                    status["position_quantity"] = (
+                        line.get("position_quantity") or item["position_quantity"]
+                    )
                 yield item | status
             else:
                 reason = row.get("reason") or "exit_origin_or_order_unverified"
@@ -1311,17 +1315,20 @@ class ApprovalService:
                 (attempt["token"],),
             ).fetchone()
             same_item = (attempt["plan"], attempt["item"]) == (plan["id"], item_id)
+            fields = ("quantity", "reference_price", "notional", "position_quantity")
             execution = self._receipt_execution(store, plan, attempt)
             if execution is None:
+                if not same_item:
+                    result.update(dict.fromkeys(fields))
                 return result | {
                     "state": "unknown", "state_text": "结果待核",
-                    "quantity": result["quantity"] if same_item else None,
                     "reason": "approval_evidence_unavailable",
                     "reason_text": PAPER_REASONS["approval_evidence_unavailable"],
                 }
             _, terms = execution
+            receipt_fields = ("quantity",) if proportion else fields
             return result | self._receipt(attempt, terms) | {
-                "quantity": terms.get("quantity"),
+                **{field: terms.get(field) for field in receipt_fields},
                 "submitted_at": stamp[0] if stamp else None,
             }
         scheduled_opening = (

@@ -1144,7 +1144,9 @@ def test_evening_exit_only_card_submits_or_denies_immediately(
     [item] = view["items"]
     assert item["is_exit"] and item["state"] == "actionable"
     assert notifier.notify_if_needed(view, now=clock.at) == "om_1"
-    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+    original_card = json.loads(http.messages[0]["content"])
+    assert len(decision_buttons(original_card)) == 2
+    assert "在仓 100" in json.dumps(original_card, ensure_ascii=False)
     request = request_for(item, view, action)
     acknowledgements = []
     with FeishuCardActionHandler(service, notifier) as handler:
@@ -1154,6 +1156,17 @@ def test_evening_exit_only_card_submits_or_denies_immediately(
     if action == "approve":
         [receipt] = service.order_receipts(DAY, item_id=item["item_id"])
         assert receipt["state"] in {"active", "filled"}
+        plan, _ = service._current(DAY)
+        [line] = plan["lines"]
+        assert "position_quantity" not in line
+        [submitted] = service.card_plan_items(DAY, view["plan_id"], now=clock.at)
+        assert submitted["state"] == receipt["state"]
+        assert notifier.sync_latest_card(
+            view | {"items": [submitted]}, message_id="om_1", now=clock.at,
+        )
+        message_id, card = http.patches[-1]
+        assert message_id == "om_1"
+        assert "在仓 100" in json.dumps(card, ensure_ascii=False)
         with pytest.raises(ApprovalStaleError):
             service.decide(**request)
     else:

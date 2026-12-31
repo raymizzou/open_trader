@@ -2695,3 +2695,108 @@ def test_revised_card_keeps_original_filled_stock_receipt_after_item_changes(tmp
     button_items = {button["value"]["item_id"] for button in decision_buttons(card)}
     assert not button_items & {old["item_id"], stock["item_id"]}
     assert sdk.writes == [order]
+
+
+@pytest.mark.parametrize("original_plan_available", [True, False])
+def test_requoted_crypto_card_uses_only_verified_order_amounts(
+    tmp_path, original_plan_available,
+):
+    from datetime import timedelta
+    from shutil import copytree
+    from types import SimpleNamespace
+
+    from test_paper_approval import approval_case, request_for
+    from test_paper_binance import order_receipt
+    from test_paper_crypto_exec import binance_writes
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_crypto_plan import save_crypto_bridge
+
+    from trend_v3.interactive_notify import build_feishu_card
+
+    clock = SimpleNamespace(now=NOW)
+    service, reader, broker = approval_case(tmp_path, clock=lambda: clock.now)
+    prior = service.evidence / DAY / "v02"
+    archive = prior / "reader-original.html"
+    archive.write_bytes(reader.read_bytes())
+    archive.chmod(0o600)
+    receipts = {}
+
+    def reject(params):
+        token = params["newClientOrderId"]
+        receipts[token] = order_receipt(
+            orderId=62101, clientOrderId=token, origQty=params["quantity"],
+            status="REJECTED", executedQty="0", cumQuote="0", avgPrice="0",
+        )
+        return receipts[token]
+
+    broker.responses["POST", "/fapi/v1/order"] = reject
+    broker.responses["GET", "/fapi/v1/order"] = lambda params: receipts[
+        params["origClientOrderId"]
+    ]
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    first = service.inspect_report(DAY)
+    [old] = first["items"]
+    assert notifier.notify_if_needed(first, now=clock.now) == "om_1"
+    rejected = service.decide(**request_for(old, first))["item"]
+    assert (rejected["state_text"], rejected["order_id"], rejected["filled"]) == (
+        "拒单", "62101", "0",
+    )
+
+    clock.now += timedelta(minutes=1)
+    projection, selection, info = service.latest_report(DAY, source_only=True)
+    revised = copytree(prior, prior.with_name("v03"))
+    selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+    native = json.loads((revised / "bridge-fixture-native.json").read_bytes())
+    cutoff = clock.now.isoformat()
+    projection["cutoff"] = cutoff
+    selection.update(revision="v03", cutoff=cutoff)
+    selection["daily_bridge"].update(revision="v03", cutoff=cutoff)
+    info = info | {"revision": "v03", "cutoff": cutoff}
+    save_crypto_bridge(revised, projection, selection, native)
+    publish_fixture(tmp_path, (projection, selection, info, revised))
+    broker.responses["GET", "/fapi/v1/ticker/price"] = {
+        "symbol": "BTCUSDT", "price": "91000",
+    }
+    broker.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": "BTCUSDT", "markPrice": "91000",
+    }
+
+    latest = service.inspect_report(DAY)
+    plan, _ = service._current(DAY)
+    [line] = plan["lines"]
+    [item] = latest["items"]
+    assert latest["revision"] == "v03" and latest["plan_id"] != first["plan_id"]
+    assert item["item_id"] == line["item"] and item["item_id"] != old["item_id"]
+    assert (line["quantity"], line["reference_price"], line["notional"]) == (
+        "0.0021", "91000", "191.1000",
+    )
+    if original_plan_available:
+        assert notifier.notify_if_needed(latest, now=clock.now) is None
+        [(message, card)] = http.patches
+        assert message == "om_1" and len(http.messages) == 1
+        expected = ("拒单", "数量 0.0022", "参考价 90000", "名义额 198.0000 USDT")
+    else:
+        # Simulate a missing historical plan with the recorded attempt still present.
+        with sqlite3.connect(service.database) as db:
+            db.execute("DELETE FROM plans WHERE id=?", (first["plan_id"],))
+        latest = service.inspect_report(DAY)
+        [item] = latest["items"]
+        assert item["state"] == "unknown"
+        card = build_feishu_card(latest, report_link="", window_stage="execution")
+        expected = ("结果待核",)
+
+    card_text = json.dumps(card, ensure_ascii=False)
+    assert not decision_buttons(card)
+    assert [path for path, _ in binance_writes(broker)].count("/fapi/v1/order") == 1
+    for term in expected:
+        assert term in card_text
+    for new_value in ("数量 0.0021", "参考价 91000", "名义额 191.1000"):
+        assert new_value not in card_text
+    if not original_plan_available:
+        assert all(item[field] is None for field in (
+            "quantity", "position_quantity", "reference_price", "notional",
+        ))
