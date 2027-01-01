@@ -428,6 +428,307 @@ def proportional_stock_case(tmp_path, sdk, codes=("ABC",), *, direction="long"):
     return service, inspection, items
 
 
+def external_stock_order(
+    *, code="US.OLD", currency="USD", side="SELL", qty=100, price="0", **fields,
+):
+    return {
+        "code": code, "currency": currency, "trd_side": side, "qty": qty,
+        "price": price, "dealt_qty": 0, "order_id": "external",
+        "order_status": "SUBMITTED", **fields,
+    }
+
+
+def seed_pending_stock_attempt(
+    service, *, market="US", code="US.OLD", currency="USD",
+    action="entry", qty=100, verified=True, settled=False,
+):
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    alias = f"paper-{market.lower()}"
+    identity = FutuPaperBroker.account_identity({
+        "id": 42 if market == "US" else 43, "trade_market": market,
+    })
+    plan, _ = service._current(DAY)
+    line = plan["lines"][0].copy()
+    line.pop("approved_fraction", None)
+    line.update({
+        "account": alias, "account_identity": identity, "market": market,
+        "code": code, "currency": currency, "action": action, "quantity": qty,
+        "reference_price": "20", "multiplier": "1", "lot": 1,
+    })
+    if settled:
+        line["closes_at"] = "2026-11-23T16:00:00+08:00"
+    scope = {alias: {
+        "market": market, "category": "securities", "currency": currency,
+        "identity": identity if verified else "unverified", "multipliers": {},
+    }}
+    token, order_id = "TV3" + "a" * 25, "existing-program-order"
+    with transaction(service.database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            ("prior", "2026-11-23", json.dumps(plan | {
+                "lines": [line], "account_scope": scope,
+            }), NOW.isoformat()),
+        )
+        store.execute(
+            """INSERT INTO attempts
+               (token, economic_key, plan, item, quantity, number, state,
+                order_id, filled)
+               VALUES (?, ?, 'prior', ?, ?, 1, ?, ?, ?)""",
+            (
+                token, "fixture-prior-order", line["item"], str(qty),
+                "filled" if settled else "active", order_id,
+                str(qty) if settled else None,
+            ),
+        )
+    return {"remark": token, "order_id": order_id}
+
+
+@pytest.mark.parametrize(("sibling", "composite"), [
+    ("manual-sell", False), ("unavailable", True),
+    ("absent", False), ("unverified", False), ("unverified-settled", False),
+])
+def test_stock_approval_reads_only_target_account(tmp_path, sibling, composite):
+    from trend_v3.paper_broker import CompositePaperBroker, futu_route
+
+    class OtherMarketSDK(test_paper_entry.ZeroValueUSOpenD):
+        def get_acc_list(self):
+            status, rows = super().get_acc_list()
+            if sibling in {"absent", "unverified", "unverified-settled"}:
+                return status, rows[:1]
+            return status, [rows[0], rows[1] | {"trdmarket_auth": ["HK"]}]
+
+        def accinfo_query(self, **params):
+            status, rows = super().accinfo_query(**params)
+            if params["acc_id"] == 43:
+                if sibling == "unavailable":
+                    return -1, "synthetic outside account unavailable"
+                rows = [row | {"currency": "HKD"} for row in rows]
+            return status, rows
+
+        def order_list_query(self, **params):
+            rows = [
+                external_stock_order(code="HK.00005", currency="HKD"),
+            ] if params["acc_id"] == 43 else []
+            return self.query("orders", params, rows)
+
+    sdk = OtherMarketSDK()
+    sdk.positions = []
+    root, _, at, _, _ = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")],
+    )
+    service = test_paper_entry.interactive_cash_bridge(tmp_path, root, sdk, lambda: at)
+    if composite:
+        futu_factory = service.broker_factory
+        service.broker_factory = lambda: CompositePaperBroker(
+            [futu_route(futu_factory())],
+        )
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    if sibling in {"absent", "unverified", "unverified-settled"}:
+        seed_pending_stock_attempt(
+            service, market="HK", code="HK.00005", currency="HKD",
+            verified=sibling == "absent", settled=sibling == "unverified-settled",
+        )
+    request = request_for(item, inspection)
+    decided = service.decide(**request)["item"]
+    if sibling == "unverified":
+        assert decided["reason"] == "portfolio_account_unverified"
+        assert decided["state"] == "actionable" and sdk.writes == []
+    else:
+        assert (decided["state"], decided["quantity"]) == ("active", 100)
+        [order] = sdk.writes
+        assert (order["code"], order["qty"], order["acc_id"]) == ("SH.600001", 100, 42)
+        assert service.decide(**request)["idempotent"] and sdk.writes == [order]
+    assert {params["acc_id"] for _, params in sdk.calls} == {42}
+
+
+class ClosingStockSDK(PlanningOpenD):
+    def __init__(self, *, side="LONG", value="98600", cash="1700"):
+        super().__init__()
+        self.cash = cash
+        self.pending = []
+        self.positions = [{
+            "acc_id": 42, "code": "US.OLD", "currency": "USD", "qty": 100,
+            "market_val": value, "position_side": side,
+        }]
+
+    def accinfo_query(self, **params):
+        status, rows = super().accinfo_query(**params)
+        return status, [row | {"available_funds": self.cash} for row in rows]
+
+    def order_list_query(self, **params):
+        return self.query("orders", params, self.pending)
+
+
+@pytest.mark.parametrize(("kind", "position", "side", "price", "cash", "expected"), [
+    ("control", "LONG", "SELL", "10", "1700", 70),
+    ("manual-market", "LONG", "SELL", "0", "1700", 70),
+    ("manual-limit", "LONG", "SELL", "10", "1700", 70),
+    ("program-market", "LONG", "SELL", "0", "1700", 70),
+    ("program-limit", "LONG", "SELL", "10", "1700", 70),
+    ("buy-to-close", "SHORT", "BUY", "10", "1700", 70),
+    ("buy-back", "SHORT", "BUY_BACK", "10", "1700", 70),
+    ("cash-limit", "LONG", "SELL", "10", "600", 30),
+])
+def test_closing_order_does_not_reduce_other_stock_size(
+    tmp_path, kind, position, side, price, cash, expected,
+):
+    sdk = ClosingStockSDK(side=position, cash=cash)
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    if kind != "control":
+        fields = (
+            seed_pending_stock_attempt(service, action="exit-long")
+            if kind.startswith("program") else {"remark": "manual-note"}
+        )
+        sdk.pending = [external_stock_order(side=side, price=price, **fields)]
+    result = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert (result["state"], result.get("quantity")) == ("active", expected)
+    [order] = sdk.writes
+    assert (order["code"], order["qty"], order["trd_side"]) == (
+        "US.ABC", expected, "BUY",
+    )
+
+
+@pytest.mark.parametrize("case", [
+    "manual-total", "manual-and-program-total", "unknown-counts-in-total",
+    "buy-and-buy-back-total",
+    "empty-position", "missing-position-side", "missing-order-side",
+    "unknown-state", "sell-short", "program-quantity", "program-token", "program-id",
+    "program-unmatched",
+])
+def test_unverified_closing_orders_still_block_other_stock(tmp_path, case):
+    sdk = ClosingStockSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    order = external_stock_order(qty=60)
+    if case == "empty-position":
+        sdk.positions = []
+    if case == "missing-position-side":
+        sdk.positions[0].pop("position_side")
+    if case == "missing-order-side":
+        order.pop("trd_side")
+    if case == "unknown-state":
+        order["order_status"] = "TIMEOUT"
+    if case == "sell-short":
+        order["trd_side"] = "SELL_SHORT"
+    sdk.pending = [order]
+    if case in {"manual-total", "manual-and-program-total", "unknown-counts-in-total"}:
+        fields = {"order_id": "larger-other"}
+        if case == "manual-and-program-total":
+            fields = seed_pending_stock_attempt(service, action="exit-long", qty=60)
+        if case == "unknown-counts-in-total":
+            fields["order_status"] = "TIMEOUT"
+        # Classifying only the first order would let this priced order through.
+        sdk.pending.append(external_stock_order(qty=60, price="1", **fields))
+    if case == "buy-and-buy-back-total":
+        sdk.positions[0]["position_side"] = "SHORT"
+        order["trd_side"] = "BUY_BACK"
+        sdk.pending.append(external_stock_order(
+            side="BUY", qty=60, price="1", order_id="other-buy",
+        ))
+    if case.startswith("program-"):
+        order.update(seed_pending_stock_attempt(
+            service, action="exit-long", qty=40 if case == "program-quantity" else 60,
+        ))
+        if case == "program-token":
+            order["remark"] = "wrong-program-token"
+        if case == "program-id":
+            order["order_id"] = "wrong-program-id"
+        if case == "program-unmatched":
+            order.update(remark="TV3" + "b" * 25, order_id="other-program-id")
+    result = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert result["reason"] == "portfolio_exposure_unverified"
+    assert result["state"] == "actionable" and result["approve_token"]
+    assert sdk.writes == []
+
+
+def test_closing_stock_order_still_blocks_reopening_the_same_symbol(tmp_path):
+    sdk = ClosingStockSDK()
+    sdk.pending = [external_stock_order(price="10")]
+    service, inspection, items = proportional_stock_case(tmp_path, sdk, ("OLD",))
+    result = service.decide(**request_for(items["OLD"], inspection))["item"]
+    assert result["reason"] == "instrument_working_order"
+    assert result["state"] == "actionable" and sdk.writes == []
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("holding", "美股账户：US.OLD 的持仓市值读不到"),
+    ("holding-quantity", "美股账户：US.OLD 的持仓市值读不到"),
+    ("price", "美股账户：US.OLD 有未成交委托没有价格，算不出占用金额"),
+    ("quantity", "美股账户：US.OLD 有未成交委托的数量读不到"),
+    ("program", "美股账户：US.OLD 的程序委托记录对不上"),
+    ("placed-exit", "美股账户：程序委托记录对不上"),
+    ("unavailable", "美股账户：模拟账户当前不可用"),
+    ("unsafe-code", "美股账户：有未成交委托没有价格，算不出占用金额"),
+])
+def test_stock_approval_explains_target_account_failure(
+    tmp_path, case, expected,
+):
+    from test_interactive_notify import CardHTTP, make_notifier
+
+    from trend_v3.interactive_notify import _build_feishu_card
+
+    sdk = ClosingStockSDK(value=None if case == "holding" else "98600")
+    if case == "holding-quantity":
+        sdk.positions[0].pop("qty")
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    if case in {"price", "quantity", "program", "unsafe-code"}:
+        fields = (
+            seed_pending_stock_attempt(service, action="exit-long", qty=40)
+            if case == "program" else {}
+        )
+        sdk.pending = [external_stock_order(
+            code="US.<private-sdk-error>" if case == "unsafe-code" else "US.OLD",
+            side="BUY" if case != "program" else "SELL",
+            qty=None if case == "quantity" else 60, **fields,
+        )]
+    elif case == "placed-exit":
+        seed_pending_stock_attempt(service, action="exit-long")
+        with transaction(service.database) as store:
+            store.execute("UPDATE plans SET report_day=? WHERE id='prior'", (DAY,))
+            store.execute(
+                "UPDATE attempts SET item='fixture-missing' WHERE plan='prior'",
+            )
+    elif case == "unavailable":
+        sdk.accinfo_query = lambda **_: (-1, "private-sdk-error")
+    request = request_for(items["ABC"], inspection)
+    result = service.decide(**request)["item"]
+    reason = ("paper_account_unavailable" if case == "unavailable"
+              else "portfolio_exposure_unverified")
+    assert result["reason"] == reason and result["state"] == "actionable"
+    assert result["approve_token"] != request["signature"] and sdk.writes == []
+    message = result["reason_text"]
+    assert message == expected
+    latest = service.inspect_report(DAY)
+    card = _build_feishu_card(latest, report_link="", window_stage="execution")
+    assert message in json.dumps(card, ensure_ascii=False)
+    feishu = CardHTTP()
+    notifier = make_notifier(tmp_path, feishu, request_json=feishu.request)
+    notifier.notify_orders(latest, now=NOW)
+    [notice] = feishu.messages
+    assert "没有下单成功" in notice["content"] and message in notice["content"]
+    assert "US.ABC" in notice["content"]
+
+
+@pytest.mark.parametrize("seam", ["placed_exit_codes", "portfolio"])
+def test_stock_approval_keeps_unexpected_exceptions_visible(
+    tmp_path, monkeypatch, seam,
+):
+    from trend_v3 import paper_entry
+
+    sdk = PlanningOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+
+    def malformed_state(*args, **kwargs):
+        raise KeyError("fixture malformed ledger")
+
+    owner = paper_entry.PaperEntry if seam == "portfolio" else paper_entry
+    monkeypatch.setattr(owner, seam, malformed_state)
+    with pytest.raises(KeyError, match="fixture malformed ledger"):
+        service.decide(**request_for(items["ABC"], inspection))
+    assert sdk.writes == []
+
+
 def test_submit_failed_market_order_does_not_block_next_stock(tmp_path):
     class RejectedOpenD(PlanningOpenD):
         def place_order(self, **order):

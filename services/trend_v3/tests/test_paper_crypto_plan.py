@@ -238,6 +238,43 @@ def test_t1_crypto_long_and_short_produce_formal_perpetual_plan_lines(tmp_path):
     assert sdk.calls == []
 
 
+@pytest.mark.parametrize(("side", "position", "status", "price", "expected"), [
+    (None, "-3.28", "NEW", "0", "0.0016"),
+    ("BUY", "-3.28", "NEW", "0", "0.0016"),
+    ("SELL", "3.28", "NEW", "3000", "0.0016"),
+    ("SELL", "-3.28", "NEW", "3000", None),
+])
+def test_crypto_plan_excludes_confirmed_closing_orders_from_gross(
+    tmp_path, side, position, status, price, expected,
+):
+    fixture = crypto_bridge(tmp_path)
+    sdk, http = PlanningOpenD(), demo_http()
+    http.responses["GET", "/fapi/v2/account"]["positions"] = [{
+        "symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": position,
+        "entryPrice": "3000", "unrealizedProfit": "0",
+    }]
+    http.responses["GET", "/fapi/v2/positionRisk"] = [{
+        "symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": position,
+        "markPrice": "3000",
+        "notional": "-9850" if position.startswith("-") else "9850",
+    }]
+    if side:
+        http.responses["GET", "/fapi/v1/openOrders"] = [{
+            "symbol": "ETHUSDT", "orderId": 1, "clientOrderId": "external",
+            "side": side, "origQty": "0.1", "executedQty": "0", "price": price,
+            "status": status,
+        }]
+    plan = bridge_plan(fixture, composite(sdk, http), tmp_path / "paper.sqlite")
+    if expected is None:
+        assert plan["lines"] == []
+        [skipped] = plan["skipped"]
+        assert skipped["reason"] == "account_or_size_unverified"
+    else:
+        [line] = plan["lines"]
+        assert (line["code"], str(line["quantity"])) == ("CC.BTCUSDT", expected)
+    assert sdk.writes == [] and all(method == "GET" for method, *_ in http.calls)
+
+
 def test_short_crypto_bridge_plans_with_opening_label_and_no_temperatures(tmp_path):
     fixture = crypto_bridge(tmp_path, btc=False, eth=True)
     _, _, revision, report, selection, native = fixture

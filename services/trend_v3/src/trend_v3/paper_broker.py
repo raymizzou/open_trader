@@ -113,10 +113,14 @@ def _within_route(values, allowed):
     )
 
 
-def _snapshots(routes):
+def _snapshots(routes, *, approval_accounts=None):
     owners, identities, merged = {}, set(), {}
     for route in routes:
-        accounts = route.broker.snapshot()
+        narrow = getattr(route.broker, "snapshot_for_approval", None)
+        accounts = (
+            narrow(approval_accounts[route.name])
+            if approval_accounts is not None and narrow else route.broker.snapshot()
+        )
         _index_accounts(accounts, route, owners, identities)
         for account in accounts.values():
             if (
@@ -506,6 +510,11 @@ class CompositePaperBroker:
         groups = self.route_groups(account_names)
         routes = [route for route in self._routes if route.name in groups]
         return _snapshots(routes)[0]
+
+    def snapshot_for_approval(self, account_names):
+        groups = self.route_groups(account_names)
+        routes = [route for route in self._routes if route.name in groups]
+        return _snapshots(routes, approval_accounts=groups)[0]
 
     def attempt_route_name(self, plan, line):
         return _attempt_route_name(self._routes, plan, line)

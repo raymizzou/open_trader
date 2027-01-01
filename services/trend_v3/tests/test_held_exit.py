@@ -2731,6 +2731,8 @@ def _current_exit_case(
     capsys,
     delivery_host,
     reason,
+    *,
+    other_buy=False,
 ):
     sdk = BridgeOpenD()
     root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
@@ -2761,6 +2763,18 @@ def _current_exit_case(
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     assert len(plan["lines"]) == 1 and plan["lines"][0]["quantity"] == 100
+    if other_buy:
+        from test_paper_approval import external_stock_order
+
+        read_orders = sdk.order_list_query
+
+        def with_other_buy(**params):
+            status, rows = read_orders(**params)
+            return status, [*rows, external_stock_order(
+                code="SH.600002", currency="CNH", side="BUY",
+            )]
+
+        monkeypatch.setattr(sdk, "order_list_query", with_other_buy)
     for _ in range(2):
         approve_current_held_exits(held_approval_service(tmp_path, root, clock))
         out = capsys.readouterr().out
@@ -2775,6 +2789,14 @@ def test_each_verified_exit_reason_sells_once(
     tmp_path, monkeypatch, capsys, delivery_host, reason
 ):
     _current_exit_case(tmp_path, monkeypatch, capsys, delivery_host, reason)
+
+
+def test_other_working_buy_does_not_block_stock_exit(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    _current_exit_case(
+        tmp_path, monkeypatch, capsys, delivery_host, "危险信号", other_buy=True,
+    )
 
 
 def test_multiple_verified_exit_reasons_share_one_order(
