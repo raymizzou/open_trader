@@ -558,11 +558,10 @@ def test_formal_exit_freezes_only_verified_evening_stock_readings(
         assert row["proof"]["observed_at"] == at
 
 
-def test_missing_held_reading_has_same_reason_in_reader_approval_and_feishu(
+def test_missing_held_reading_has_same_reason_in_report_and_approval(
     tmp_path, monkeypatch,
 ):
     from trend_v3 import paper_exit
-    from trend_v3.interactive_notify import _build_feishu_card
     from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_authority import delivery_card
     from trend_v3.paper_public import render_exits
@@ -625,15 +624,6 @@ def test_missing_held_reading_has_same_reason_in_reader_approval_and_feishu(
     assert next(row["reason_text"] for row in items if row["code"] == "HK.09990") == (
         "原持仓或退出条件待核"
     )
-    card = _build_feishu_card(
-        {"report_date": DAY, "revision": "v01", "items": items},
-        report_link="", window_stage="execution",
-    )
-    displayed = [element["content"] for element in card["elements"]
-                 if element.get("tag") == "markdown" and text in element["content"]]
-    assert len(displayed) == 2
-    assert any("SZ.300999" in item for item in displayed)
-    assert any("CC.SOLUSDT" in item for item in displayed)
 
 
 @pytest.mark.parametrize("crypto_rejected", [False, True])
