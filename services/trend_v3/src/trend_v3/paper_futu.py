@@ -507,11 +507,14 @@ class FutuPaperBroker:
             return "CNY"
         return currency
 
-    def snapshot(self):
+    def snapshot_for_approval(self, account_names):
+        return self.snapshot(account_names=account_names)
+
+    def snapshot(self, *, account_names=None):
         result = {}
         self.snapshot_accounts.clear()
         verified_accounts = {}
-        for name in self.settings:
+        for name in self.settings if account_names is None else account_names:
             verified = self.verified_account(name)
             ctx, account, markets, products, _ = verified
             parameters = self.parameters(account)
@@ -582,6 +585,7 @@ class FutuPaperBroker:
             "code": row.get("code"),
             "currency": cls.exposure_currency(row, account),
             "quantity": amount,
+            "position_side": row.get("position_side"),
             "mark": row.get("nominal_price"),
             "average_entry": row.get("cost_price")
             if row.get("cost_price_valid") is True
@@ -615,6 +619,7 @@ class FutuPaperBroker:
             "code": row.get("code"),
             "currency": cls.exposure_currency(row, account),
             "quantity": outstanding,
+            "side": row.get("trd_side"),
             "notional": price * outstanding * multiplier
             if price and outstanding and multiplier
             else None,

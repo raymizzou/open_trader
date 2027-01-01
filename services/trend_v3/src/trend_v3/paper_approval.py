@@ -1373,10 +1373,19 @@ class ApprovalService:
             }
         if proportion and decision is not None:
             reason = decision["reason"]
-            result.update(
-                reason=reason,
-                reason_text=PAPER_REASONS.get(reason, "当前交易条件无法核实"),
-            )
+            detail = decision.get("exposure_detail")
+            message = detail or PAPER_REASONS.get(reason, "当前交易条件无法核实")
+            if detail or reason in {
+                "paper_account_unavailable", "simulate_account_unavailable",
+                "account_or_size_unverified", "portfolio_account_unverified",
+                "portfolio_currency_unverified", "approval_read_timeout",
+            }:
+                market = {"SH": "A股", "SZ": "A股", "HK": "港股", "US": "美股"}.get(
+                    line["code"].split(".", 1)[0],
+                )
+                if market:
+                    message = f"{market}账户：{message}"
+            result.update(reason=reason, reason_text=message)
         if now >= feishu_approval_start(day(plan["date"])) and (
             now < opens
             or late_trade_date(line, now) and now < instant(line["closes_at"])
@@ -1687,7 +1696,10 @@ class ApprovalService:
                     account_scope = broker.account_scope().get(alias)
                     if not account_scope:
                         raise FactsMissing("simulate_account_unavailable")
-                    snapshot = getattr(broker, "snapshot_for", None)
+                    snapshot = (
+                        getattr(broker, "snapshot_for_approval", None)
+                        or getattr(broker, "snapshot_for", None)
+                    )
                     accounts = snapshot({alias}) if snapshot else broker.snapshot()
                     identity = account_scope["identity"]
                     if accounts.get(alias, {}).get("identity") != identity:

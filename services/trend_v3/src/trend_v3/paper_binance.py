@@ -314,6 +314,7 @@ def _open_order(row):
     found = _binance_order_id(row.get("orderId"))
     price = decimal(row.get("price"))
     status = row.get("status")
+    side = row.get("side")
     working = (
         found is not None
         and outstanding is not None
@@ -329,6 +330,7 @@ def _open_order(row):
         "code": code,
         "currency": currency,
         "quantity": outstanding,
+        "side": side if side in ("BUY", "SELL") else None,
         "notional": decimal_product(price, outstanding)
         if price is not None
         and price > 0

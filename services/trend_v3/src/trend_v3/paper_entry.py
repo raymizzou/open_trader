@@ -54,6 +54,8 @@ from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_hk_inverse import window_end as hk_inverse_window_end
 from .paper_public import PAPER_REASONS, WAVE_REASON
 from .paper_risk import (
+    EXPOSURE_CODE,
+    EXPOSURE_DETAILS,
     Portfolio,
     PortfolioUnknown,
     decimal_difference,
@@ -1173,15 +1175,21 @@ class PaperEntry:
         except (OSError, RuntimeError) as error:
             raise PortfolioUnknown("paper_account_unavailable") from error
 
-    def portfolio(self, store, now, accounts=None, *, route=None):
+    def portfolio(self, store, now, accounts=None, *, route=None, target_identity=None):
         result = Portfolio(self.account_snapshot() if accounts is None else accounts)
         name_for_attempt = attempt_route_reader(self.broker)
         if route is None or name_for_attempt is None:
             existing_reservations(store, result, now)
         else:
             def belongs_to_other_route(plan, line):
+                if target_identity is None and line["account"] in result.accounts:
+                    return False
                 name = name_for_attempt(plan, line)
-                return name is not None and name != route
+                if target_identity is not None:
+                    return (
+                        name is not None and line["account_identity"] != target_identity
+                    )
+                return name not in (None, route)
 
             existing_reservations(
                 store, result, now, ignore_attempt=belongs_to_other_route,
@@ -1584,10 +1592,16 @@ class PaperEntry:
             route = self.frozen_route_key(plan | {"account_scope": scope}, sized)
             if route is None:
                 return "account_or_size_unverified"
-            portfolio = self.portfolio(store, now, accounts, route=route)
+            portfolio = self.portfolio(
+                store, now, accounts, route=route,
+                target_identity=sized["account_identity"],
+            )
             amount, reason = portfolio.quantity(sized)
         except PortfolioUnknown as error:
-            return str(error)
+            reason = str(error)
+            if reason == "portfolio_exposure_unverified":
+                return f"{reason}:{error.detail or 'reservation'}:{error.code}"
+            return reason
         if not amount:
             return reason
         token = "TV3" + fingerprint([self.economic_key(line), 1])[:25]
@@ -1896,7 +1910,23 @@ class PaperEntry:
             "SELECT state, reason FROM decisions WHERE plan = ? AND item = ?",
             (plan_id, line["item"]),
         ).fetchone()
-        return self.outcome(line, row["state"], reason=row["reason"]) if row else None
+        if row is None:
+            return None
+        reason = row["reason"]
+        base, sep, detail = (reason or "").partition(":")
+        if base == "portfolio_exposure_unverified" and sep:
+            kind, _, code = detail.partition(":")
+            detail = EXPOSURE_DETAILS.get(kind)
+            reason = base
+            if detail:
+                code = code if EXPOSURE_CODE.fullmatch(code) else ""
+                return self.outcome(line, row["state"], reason=reason) | {
+                    "exposure_detail": detail.format(
+                        subject=f"{code} " if code else "",
+                        owner=f"{code} 的" if code else "",
+                    ),
+                }
+        return self.outcome(line, row["state"], reason=reason)
 
     def finalize(self, store, plan_id, line, reason, *, state="skipped"):
         store.execute(

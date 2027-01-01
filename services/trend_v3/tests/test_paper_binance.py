@@ -415,6 +415,7 @@ def test_snapshot_one_way_usdt_passes_portfolio_validation():
             "executedQty": "0.001",
             "price": "46000",
             "status": "PARTIALLY_FILLED",
+            "side": "BUY",
         }
     ]
     broker = demo_broker(http)
@@ -445,6 +446,7 @@ def test_snapshot_one_way_usdt_passes_portfolio_validation():
                     "code": "CC.BTCUSDT",
                     "currency": "USDT",
                     "quantity": Decimal("0.002"),
+                    "side": "BUY",
                     "notional": Decimal("92"),
                     "id": "28715401763",
                     "token": TOKEN,

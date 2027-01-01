@@ -2945,7 +2945,7 @@ def test_daily_cli_uses_native_cash_and_never_guesses_fx(
     [order] = sdk.writes
     assert (order["acc_id"], order["qty"], order["trd_env"]) == (42, 50, "SIMULATE")
     funds_accounts = [params["acc_id"] for kind, params in sdk.calls if kind == "funds"]
-    assert sorted(funds_accounts) == ([42, 43] if mixed_currency else [42])
+    assert funds_accounts == [42]
     assert not any(kind == "capacity" for kind, _ in sdk.calls)
     assert not any(
         code.startswith("FX.")
@@ -7619,7 +7619,7 @@ def test_daily_cn_plan_and_execution_with_zero_value_us_position(
     [item] = inspection["items"]
     request = request_for(item, inspection)
     result = service.decide(**request)["item"]
-    assert sdk.positions in sdk.position_reads
+    assert sdk.positions not in sdk.position_reads
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
         "SH.600001", 100, "SIMULATE", 42,
