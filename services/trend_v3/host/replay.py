@@ -60,6 +60,7 @@ HK_STOCK_CHECKPOINTS = (
     *(("2027-01-05", checkpoint) for checkpoint in (
         "hk-only-card", "hk-preopen-once", "hk-flat-one-kelly-round",
     )),
+    ("2027-01-06", "cn-evening-card"), ("2027-01-06", "cn-evening-card-settled"),
 )
 
 

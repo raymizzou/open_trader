@@ -3,7 +3,7 @@
 import base64
 import json
 import sys
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -41,6 +41,7 @@ REASONS = dict(zip(
 ))
 QUANTITY = 2000
 MIXED_OPEN_DAY, CN_ONLY_DAY, HK_ONLY_DAY = "2026-12-31", "2027-01-04", "2027-01-05"
+EVENING_EXIT_DAY = "2027-01-06"
 MIXED_CN, MIXED_HK = "SH.699998", "HK.09990"
 
 
@@ -51,6 +52,13 @@ class StockSDK(FakeSDK):
         super().__init__(clock)
         self.sellable = True
         self.prices = {}
+
+    def request_trading_days(self, *, code, start, end):
+        tomorrow = (self.clock().date() + timedelta(days=1)).isoformat()
+        if start == end == tomorrow:
+            self.stock(code)
+            return 0, [{"time": start, "trade_date_type": "WHOLE"}]
+        return super().request_trading_days(code=code, start=start, end=end)
 
     def get_market_snapshot(self, *, code_list):
         result, [row] = super().get_market_snapshot(code_list=code_list)
@@ -581,6 +589,21 @@ def play_hk(saved, pin, output):
             "frame_sha256": digest,
         }]})["status"] == "updated"
 
+    def capture_close_board(inbox, command, basis):
+        board = scene["submissions"][0]
+        at = now.isoformat()
+        board_rows = [
+            row | {"row_date": basis, "strength": 55, "temperature": "温"}
+            for row in board["payload"]["rows"] if row["name"] in replacements
+        ]
+        board = board | {"payload": board["payload"] | {
+            "observed_at": at, "page_time_iso": at, "page_timestamp": f"{now:%m/%d %H:%M}",
+            "header_count": len(board_rows), "rows": board_rows,
+        }}
+        status = replay_submission(board, None, inbox, now, now.replace(minute=0), command,
+                                   {"frame_time_replacements": 0})
+        assert status in {"baseline", "current"}, status
+
     with output.open("x") as stream:
         def check(day, checkpoint):
             print(json.dumps({"day": day, "checkpoint": checkpoint}), file=stream, flush=True)
@@ -617,17 +640,7 @@ def play_hk(saved, pin, output):
             now = datetime.fromisoformat(f"{day}T08:05:00+08:00")
             cn.prior_close = hk.prior_close = f"{basis} {close}"
             owner, inbox, command = capture_day(home, day, clock)
-            board = scene["submissions"][0]
-            at = now.isoformat()
-            board_rows = [row | {"row_date": basis, "strength": 55, "temperature": "温"}
-                          for row in board["payload"]["rows"] if row["name"] in replacements]
-            board = board | {"payload": board["payload"] | {
-                "observed_at": at, "page_time_iso": at, "page_timestamp": f"{now:%m/%d %H:%M}",
-                "header_count": len(board_rows), "rows": board_rows,
-            }}
-            status = replay_submission(board, None, inbox, now, now.replace(minute=0), command,
-                                       {"frame_time_replacements": 0})
-            assert status in {"baseline", "current"}, status
+            capture_close_board(inbox, command, basis)
             targets = command("held-watch")
             assert targets == {"status": "ready", "targets": [
                 {"market": "CN", "search": "699998", "data_date": basis},
@@ -693,4 +706,44 @@ def play_hk(saved, pin, output):
         assert sale_orders() == [sale]
         assert kelly_stats() == ["1", "1", "100.00%", "20.00%"]
         check(HK_ONLY_DAY, "hk-flat-one-kelly-round")
+
+        now = datetime.fromisoformat(f"{HK_ONLY_DAY}T18:05:00+08:00")
+        cn.prior_close = f"{HK_ONLY_DAY} 15:00:00"
+        owner, inbox, command = capture_day(home, EVENING_EXIT_DAY, clock)
+        capture_close_board(inbox, command, HK_ONLY_DAY)
+        assert command("held-watch") == {"status": "ready", "targets": [
+            {"market": "CN", "search": "699998", "data_date": HK_ONLY_DAY},
+        ]}
+        capture_detail(inbox, command, "CN", MIXED_CN, HK_ONLY_DAY, "15:00:00", ["危险信号"])
+        frozen = publish(EVENING_EXIT_DAY, owner)
+        [exit_row] = frozen.selection["held_exits"]["rows"]
+        assert (exit_row["code"], exit_row["state"]) == (MIXED_CN, "due")
+        maintenance_tick(supervisor)
+        evening_buttons = card_buttons(feishu, supervisor.service.inspect_report(EVENING_EXIT_DAY))
+        evening = evening_buttons[MIXED_CN, "approve"]
+        assert "危险信号" in evening[2] and sale_orders() == [sale]
+        check(EVENING_EXIT_DAY, "cn-evening-card")
+
+        now = datetime.fromisoformat(f"{EVENING_EXIT_DAY}T08:05:00+08:00")
+        assert command("held-watch") == {"status": "skip", "reason": "already_collected"}
+        assert sale_orders() == [sale]
+        now = now.replace(hour=9, minute=31)
+        maintenance_tick(supervisor)
+        day_buttons = card_buttons(feishu, supervisor.service.inspect_report(EVENING_EXIT_DAY))
+        current = day_buttons[MIXED_CN, "approve"]
+        assert current[0] == evening[0]
+        for field in ("plan_id", "item_id", "revision"):
+            assert current[1][field] == evening[1][field], field
+        assert callback(current)["type"] == "info"
+        closed_orders = sale_orders()
+        assert len(closed_orders) == 2, closed_orders
+        by_code = {order["code"]: order for order in closed_orders}
+        assert by_code[MIXED_HK] == sale
+        cn_sale = by_code[MIXED_CN]
+        assert (cn_sale["code"], cn_sale["qty"], cn_sale["order_type"], cn_sale["trd_env"]) == (
+            MIXED_CN, QUANTITY, "MARKET", "SIMULATE",
+        )
+        maintenance_tick(supervisor)
+        assert watch_codes() == set()
+        check(EVENING_EXIT_DAY, "cn-evening-card-settled")
         print(json.dumps({"complete": True}), file=stream, flush=True)

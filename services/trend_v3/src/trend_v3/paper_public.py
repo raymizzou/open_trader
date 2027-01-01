@@ -27,6 +27,7 @@ PAPER_REASONS = {
     "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
     "exit_order_pending": "同标的已有未结或待核委托",
     "exit_origin_or_order_unverified": "原开仓归属或未结委托待核",
+    "exit_reading_missing": "持仓详情还没读到，每小时自动重试；收到登录二维码请扫码",
     "exit_trim_below_minimum_size": (
         "1/3 止盈数量或余仓低于最小下单量，已跳过（碎单保护）"
     ),
@@ -556,6 +557,14 @@ def reason_label(reason):
     return PAPER_REASONS.get(reason) if isinstance(reason, str) else None
 
 
+def pending_exit_reason(reason, *, approval=False):
+    if approval or reason == "exit_reading_missing":
+        return reason_label(reason)
+    if reason == "exit_market_calendar_unverified":
+        return "缺市场日历"
+    return None
+
+
 def render_exits(rows, *, modern=True):
     states = {
         "due": "待平多", "pending": "退出待核", "active": "已受理",
@@ -619,8 +628,8 @@ def render_exits(rows, *, modern=True):
         ):
             label = "已跳过（碎单保护）"
         details = [code, label, "、".join(reasons)]
-        if row.get("reason") == "exit_market_calendar_unverified":
-            details.append("缺市场日历")
+        if reason := pending_exit_reason(row.get("reason")):
+            details.append(reason)
         quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
         if state == "due" and crypto:
             inventory = (

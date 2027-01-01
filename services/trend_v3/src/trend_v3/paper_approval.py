@@ -82,7 +82,7 @@ from .paper_facts import (
 from .paper_futu import BrokerUnavailable
 from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_hk_inverse import window_end as hk_inverse_window_end
-from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
+from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING, pending_exit_reason
 from .paper_report import refresh_report
 from .paper_store import (
     approval_round,
@@ -1221,7 +1221,8 @@ class ApprovalService:
                     "state": "blocked",
                     "state_text": "暂不可下单",
                     "reason": reason,
-                    "reason_text": PAPER_REASONS.get(reason, "原持仓或退出条件待核"),
+                    "reason_text": pending_exit_reason(reason, approval=True)
+                    or "原持仓或退出条件待核",
                 }
 
     @staticmethod

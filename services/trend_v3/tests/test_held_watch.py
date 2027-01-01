@@ -3,7 +3,12 @@ from datetime import datetime, timedelta
 
 import pytest
 from test_collection_recovery import private
-from test_daily_class_json import crypto_held_row, hk_held_row, stock_held_row
+from test_daily_class_json import (
+    crypto_held_row,
+    hk_held_row,
+    hourly_command,
+    stock_held_row,
+)
 from test_daily_tab_schedule import (
     capture_command,
     run_capture_command,
@@ -135,6 +140,48 @@ def test_watch_waits_until_the_data_day_ends_at_taipei_midnight(host):  # noqa: 
 STOCK = {"market": "CN", "product_type": "stock", "code": "SZ.300999", "name": "测试股"}
 STOCK_TARGET = {"search": "300999", "market": "CN", "data_date": BASIS}
 SOL_TARGET = {"search": "SOL", "data_date": BASIS}
+
+
+def test_evening_watch_opens_stock_collection_at_1600(tmp_path):
+    from trend_v3.held_watch import read_held_watch
+
+    reports, run = hourly_command(tmp_path / "evening", DAY, BASIS)
+    root = reports.parent
+    private(root / "held-watch.json", watch_document([SOL, STOCK, HK_STOCK]))
+
+    def watch(when):
+        return read_held_watch(root, DAY, datetime.fromisoformat(when))
+
+    assert watch(f"{BASIS}T15:59:00+08:00") == {"status": "skip", "reason": "not_due"}
+    assert watch(f"{BASIS}T16:00:00+08:00") == {
+        "status": "ready", "targets": [STOCK_TARGET, HK_TARGET],
+    }
+    at = f"{BASIS}T18:05:00+08:00"
+    for row in (stock_held_row(at), hk_held_row(at)):
+        assert run("held", {"observed_at": at, "observations": [row]}, hour="18")[
+            "status"
+        ] == "updated"
+    assert watch(at) == {"status": "skip", "reason": "not_due"}
+    assert watch(f"{DAY}T00:00:00+08:00") == {
+        "status": "ready", "targets": [SOL_TARGET],
+    }
+
+
+@pytest.mark.parametrize(("day", "evening", "cn_date", "hk_date"), [
+    ("2026-12-28", "2026-12-27", "2026-12-25", "2026-12-24"),
+    ("2026-10-08", "2026-10-07", "2026-09-30", "2026-10-07"),
+])
+def test_evening_watch_uses_each_stocks_last_session(
+    tmp_path, day, evening, cn_date, hk_date,
+):
+    from trend_v3.held_watch import read_held_watch
+
+    private(tmp_path / "held-watch.json", watch_document([SOL, STOCK, HK_STOCK]))
+    assert read_held_watch(tmp_path, day, datetime.fromisoformat(
+        f"{evening}T16:00:00+08:00",
+    )) == {"status": "ready", "targets": [
+        STOCK_TARGET | {"data_date": cn_date}, HK_TARGET | {"data_date": hk_date},
+    ]}
 
 
 @pytest.mark.parametrize(("day", "expected"), [

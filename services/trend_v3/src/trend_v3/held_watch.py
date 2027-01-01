@@ -9,7 +9,13 @@ from .daily_class_store import DailyJsonMissingError, read_capture_watermark
 from .favorite_heat import instrument_key, nonzero_position
 from .market_calendars import builtin_market_calendars, target_dates
 from .paper_authority import private_bytes, strict_json
-from .paper_evidence import TAIPEI, a_share_symbol, hk_symbol, instant
+from .paper_evidence import (
+    TAIPEI,
+    a_share_symbol,
+    hk_symbol,
+    instant,
+    report_window_start,
+)
 from .paper_facts import FactsMissing, crypto_query_code
 from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
 from .paper_report import atomic_private
@@ -88,8 +94,9 @@ def read_held_watch(root, day, now):
         return {"status": "skip", "reason": reason}
 
     report_day = date.fromisoformat(day)
-    if now.astimezone(TAIPEI).date() < report_day:
+    if now < report_window_start(report_day):
         return skip("not_due")
+    crypto_due = now.astimezone(TAIPEI).date() >= report_day
 
     try:
         rows = _watch_symbols(root / WATCH_FILE)
@@ -136,7 +143,7 @@ def read_held_watch(root, day, now):
     }
     basis = (report_day - timedelta(days=1)).isoformat()
     targets = [{"search": crypto[code], "data_date": basis}
-               for code in sorted(crypto.keys() - collected)]
+               for code in sorted(crypto.keys() - collected)] if crypto_due else []
     calendar_missing = False
     for market, symbols in stocks.items():
         if not symbols:
@@ -155,6 +162,8 @@ def read_held_watch(root, day, now):
             for code in sorted(symbols.keys() - stock_collected)
         )
     if not targets:
+        if not crypto_due and crypto and not calendar_missing:
+            return skip("not_due")
         return skip(
             "calendar_unavailable" if calendar_missing else "already_collected",
         )

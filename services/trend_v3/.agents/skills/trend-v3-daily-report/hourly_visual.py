@@ -103,6 +103,7 @@ from trend_v3.paper_evidence import (  # noqa: E402
     parent_temperature_direction_ok,
     parse_row_signals,
     product_for,
+    report_window_start,
     section_index_matches,
     sections_read_to_threshold,
     strength_meets_direction,
@@ -6945,8 +6946,10 @@ def held_command(home, root, args, slot, launched, payload, observed):
                 raise ValueError("invalid crypto held observation frame time")
             if record["market"] in {"CN", "HK"} and record["instrument_type"] == "stock":
                 frame_at = instant(frame["observed_at"])
+                report_day = date.fromisoformat(args.day)
                 if not (
-                    frame_at.date().isoformat() == args.day
+                    report_window_start(report_day) <= frame_at
+                    and frame_at.date() <= report_day
                     and instant(record["updated_at"]) <= frame_at
                     <= instant(record["observed_at"])
                 ):

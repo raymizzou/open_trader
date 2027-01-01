@@ -2,7 +2,7 @@
 
 import re
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -354,6 +354,10 @@ def day(value):
     except (TypeError, ValueError):
         return None
     return result if result.isoformat() == value else None
+
+
+def report_window_start(report_day):
+    return datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
 
 
 def text(value):

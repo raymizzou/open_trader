@@ -19,7 +19,7 @@ from .paper_evidence import (
     quantity_decimal,
     quantity_value,
 )
-from .paper_public import reason_label
+from .paper_public import pending_exit_reason, reason_label
 
 HEX_SHA = re.compile(r"[0-9a-f]{40}")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -384,8 +384,8 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             if row["state"] == "pending":
                 code = " ".join(row["code"].split())
                 labels = "、".join(row["labels"])
-                if row.get("reason") == "exit_market_calendar_unverified":
-                    labels = "、".join(filter(None, (labels, "缺市场日历")))
+                if reason := pending_exit_reason(row.get("reason")):
+                    labels = "、".join(filter(None, (labels, reason)))
                 rows.append(f"{code} | 退出待核" + (f" | {labels}" if labels else ""))
             elif row["state"] == "skipped" and row.get("reason") == TRIM_BELOW_MINIMUM:
                 code = " ".join(row["code"].split())

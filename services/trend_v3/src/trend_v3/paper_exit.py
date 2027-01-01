@@ -9,7 +9,7 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
-from .market_calendars import builtin_market_calendars
+from .market_calendars import builtin_market_calendars, market_component_floor
 from .paper_authority import HEX_DIGEST, HEX_SHA, private_bytes, read_json, strict_json
 from .paper_calendar import frozen_calendars
 from .paper_evidence import (
@@ -29,6 +29,7 @@ from .paper_evidence import (
     product_for,
     quantity_decimal,
     quantity_value,
+    report_window_start,
     step_size_for,
     target,
     text,
@@ -234,6 +235,18 @@ def _observations(
                             window_start is not None
                             and window_start <= timestamp
                             and calendar is not None
+                        )
+                        or (
+                            window_start is None
+                            and calendar_market in {"CN", "HK"}
+                            and instrument_type == "stock"
+                            and report_window_start(report_day) <= timestamp
+                            and timestamp.astimezone(TAIPEI).date() < report_day
+                            and "updated_at" in row
+                            and updated >= market_component_floor(
+                                calendar_market, actual.isoformat(),
+                                proof=target_evidence.get(calendar_market),
+                            )
                         )
                     )
                     and (
@@ -986,7 +999,8 @@ def _verified_builtin_calendar(collection, market, report_date, cutoff):
 
 def freeze_exits(root, directory, projection, revision, release, *, capture=None):
     path = directory / OBSERVATIONS
-    if not path.exists() and capture is None:
+    has_readings = path.exists()
+    if not has_readings and capture is None:
         return None
     cutoff = instant(projection["cutoff"])
     formal_capture = capture is not None
@@ -999,7 +1013,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     complete = False
     unverified = set()
     references = []
-    if path.exists():
+    if has_readings:
         try:
             document = read_json(path)
             if (
@@ -1016,7 +1030,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         except (KeyError, OSError, TypeError, ValueError):
             observations = {}
     rows = stock_origins(root, cutoff)
-    if not rows and not path.exists():
+    if not rows and not has_readings:
         return None
     for row in rows:
         crypto = row.get("product") == "crypto"
@@ -1039,6 +1053,14 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         row.pop("right_side", None)
         key = (row["code"], row["market"], row.get("instrument_id"))
         values = observations.get(key, ())
+        if (
+            formal_capture and (crypto or (
+                market in {"CN", "HK"} and row.get("product", "stock") == "stock"
+            ))
+            and "origin" in row and "reason" not in row
+            and not values and key not in unverified and (not has_readings or complete)
+        ):
+            row["reason"] = "exit_reading_missing"
         if (
             len(values) == 1
             and values[0] is not None

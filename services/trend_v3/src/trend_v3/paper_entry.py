@@ -33,6 +33,7 @@ from .paper_evidence import (
     step_size_for,
     text,
 )
+from .paper_evidence import report_window_start as feishu_approval_start
 from .paper_exit import (
     EXIT_ACTIONS,
     TRIM_BELOW_MINIMUM,
@@ -235,10 +236,6 @@ def late_deadline(line, at):
     if line.get("action") in EXIT_ACTIONS or line["product"] == "crypto":
         deadline = min(deadline, instant(line["closes_at"]))
     return deadline
-
-
-def feishu_approval_start(report_day):
-    return datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
 
 
 def card_line_key(line):

@@ -434,7 +434,10 @@ minutes. The result is retained in the day's publisher state.
 
 After its main hourly collection, the tab uses `held-watch` to find automatic
 crypto, A-share stock and Hong Kong stock holdings that need an official detail
-observation.
+observation. Stock collection starts at 16:00 Taipei time before the report day.
+Crypto collection starts at 00:00 on the report day. If the detail date is
+earlier than the target date, wait for the next hourly check before submitting.
+Hong Kong stock details usually update around 18:00.
 For A-shares, search the six-digit code and open the unique A-share result.
 Capture the search code, name, data date, temperature, tags, and footer update
 time. Use the six-digit code as `platform_id`, `<code>.<SH|SZ>` as
