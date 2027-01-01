@@ -440,13 +440,14 @@ def external_stock_order(
 
 def seed_pending_stock_attempt(
     service, *, market="US", code="US.OLD", currency="USD",
-    action="entry", qty=100, verified=True, settled=False,
+    action="entry", qty=100, verified=True, settled=False, unknown=False,
+    alias=None, account_id=None,
 ):
     from trend_v3.paper_futu import FutuPaperBroker
 
-    alias = f"paper-{market.lower()}"
+    alias = alias or f"paper-{market.lower()}"
     identity = FutuPaperBroker.account_identity({
-        "id": 42 if market == "US" else 43, "trade_market": market,
+        "id": account_id or (42 if market == "US" else 43), "trade_market": market,
     })
     plan, _ = service._current(DAY)
     line = plan["lines"][0].copy()
@@ -463,6 +464,7 @@ def seed_pending_stock_attempt(
         "identity": identity if verified else "unverified", "multipliers": {},
     }}
     token, order_id = "TV3" + "a" * 25, "existing-program-order"
+    state = "filled" if settled else "unknown" if unknown else "active"
     with transaction(service.database) as store:
         store.execute(
             "INSERT INTO plans VALUES (?, ?, ?, ?)",
@@ -477,7 +479,7 @@ def seed_pending_stock_attempt(
                VALUES (?, ?, 'prior', ?, ?, 1, ?, ?, ?)""",
             (
                 token, "fixture-prior-order", line["item"], str(qty),
-                "filled" if settled else "active", order_id,
+                state, None if unknown else order_id,
                 str(qty) if settled else None,
             ),
         )
@@ -543,6 +545,28 @@ def test_stock_approval_reads_only_target_account(tmp_path, sibling, composite):
     assert {params["acc_id"] for _, params in sdk.calls} == {42}
 
 
+@pytest.mark.parametrize(
+    "same_identity", [True, False], ids=["renamed", "reused-alias"],
+)
+def test_stock_approval_classifies_historical_order_by_account_identity(
+    tmp_path, same_identity,
+):
+    sdk = PlanningOpenD()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    if same_identity:
+        seed_pending_stock_attempt(service, alias="previous-paper-us", unknown=True)
+    else:
+        seed_pending_stock_attempt(service, account_id=43, unknown=True)
+    item = service.decide(**request_for(items["ABC"], inspection))["item"]
+    if same_identity:
+        assert item["reason"] == "portfolio_account_unverified"
+        assert item["state"] == "actionable" and sdk.writes == []
+    else:
+        assert (item["state"], item["quantity"]) == ("active", 100)
+        [order] = sdk.writes
+        assert (order["code"], order["qty"], order["acc_id"]) == ("US.ABC", 100, 42)
+
+
 class ClosingStockSDK(PlanningOpenD):
     def __init__(self, *, side="LONG", value="98600", cash="1700"):
         super().__init__()
@@ -588,6 +612,56 @@ def test_closing_order_does_not_reduce_other_stock_size(
     assert (order["code"], order["qty"], order["trd_side"]) == (
         "US.ABC", expected, "BUY",
     )
+
+
+@pytest.mark.parametrize(("program_qty", "manual_qty", "blocked"), [
+    (100, 60, True), (40, 60, False), (100, None, False),
+])
+def test_closing_budget_includes_program_order_missing_from_snapshot(
+    tmp_path, program_qty, manual_qty, blocked,
+):
+    sdk = ClosingStockSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    seed_pending_stock_attempt(
+        service, action="exit-long", qty=program_qty, unknown=True,
+    )
+    if manual_qty is not None:
+        sdk.pending = [external_stock_order(qty=manual_qty)]
+    item = service.decide(**request_for(items["ABC"], inspection))["item"]
+    if blocked:
+        assert item["reason"] == "portfolio_exposure_unverified"
+        assert item["reason_text"] == "美股账户：US.OLD 的程序委托记录对不上"
+        assert item["state"] == "actionable" and sdk.writes == []
+    else:
+        assert (item["state"], item["quantity"]) == ("active", 70)
+        [order] = sdk.writes
+        assert (order["code"], order["qty"]) == ("US.ABC", 70)
+
+
+@pytest.mark.parametrize(
+    "reverse", [False, True], ids=["unknown-first", "active-first"],
+)
+@pytest.mark.parametrize(("unknown_price", "active_price"), [
+    ("0", "0"), ("0", "1"), ("1", "0"),
+], ids=["market", "priced-active", "priced-unknown"])
+def test_duplicate_closing_order_in_snapshot_blocks_stock(
+    tmp_path, unknown_price, active_price, reverse,
+):
+    sdk = ClosingStockSDK()
+    service, inspection, items = proportional_stock_case(tmp_path, sdk)
+    fields = seed_pending_stock_attempt(service, action="exit-long")
+    sdk.pending = [
+        external_stock_order(
+            qty=60, price=unknown_price, order_status="TIMEOUT", **fields,
+        ),
+        external_stock_order(qty=40, price=active_price, **fields),
+    ]
+    if reverse:
+        sdk.pending.reverse()
+    item = service.decide(**request_for(items["ABC"], inspection))["item"]
+    assert item["reason"] == "portfolio_exposure_unverified"
+    assert item["reason_text"] == "美股账户：US.OLD 的程序委托记录对不上"
+    assert sdk.writes == []
 
 
 @pytest.mark.parametrize("case", [

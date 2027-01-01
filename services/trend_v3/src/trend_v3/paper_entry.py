@@ -1175,18 +1175,21 @@ class PaperEntry:
         except (OSError, RuntimeError) as error:
             raise PortfolioUnknown("paper_account_unavailable") from error
 
-    def portfolio(self, store, now, accounts=None, *, route=None, target_account=None):
+    def portfolio(self, store, now, accounts=None, *, route=None, target_identity=None):
         result = Portfolio(self.account_snapshot() if accounts is None else accounts)
         name_for_attempt = attempt_route_reader(self.broker)
         if route is None or name_for_attempt is None:
             existing_reservations(store, result, now)
         else:
             def belongs_to_other_route(plan, line):
+                if target_identity is None and line["account"] in result.accounts:
+                    return False
                 name = name_for_attempt(plan, line)
-                return name is not None and (
-                    name != route
-                    or target_account is not None and line["account"] != target_account
-                )
+                if target_identity is not None:
+                    return (
+                        name is not None and line["account_identity"] != target_identity
+                    )
+                return name not in (None, route)
 
             existing_reservations(
                 store, result, now, ignore_attempt=belongs_to_other_route,
@@ -1590,7 +1593,8 @@ class PaperEntry:
             if route is None:
                 return "account_or_size_unverified"
             portfolio = self.portfolio(
-                store, now, accounts, route=route, target_account=sized["account"],
+                store, now, accounts, route=route,
+                target_identity=sized["account_identity"],
             )
             amount, reason = portfolio.quantity(sized)
         except PortfolioUnknown as error:

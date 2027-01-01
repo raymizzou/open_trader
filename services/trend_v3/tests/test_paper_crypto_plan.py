@@ -275,6 +275,60 @@ def test_crypto_plan_excludes_confirmed_closing_orders_from_gross(
     assert sdk.writes == [] and all(method == "GET" for method, *_ in http.calls)
 
 
+@pytest.mark.parametrize("same_token", [False, True], ids=["same-id", "same-token"])
+def test_crypto_closing_order_id_conflicts_only_with_same_symbol(tmp_path, same_token):
+    fixture = crypto_bridge(tmp_path)
+    sdk, http = PlanningOpenD(), demo_http()
+    broker = composite(sdk, http)
+    alias = "paper-binance-usdm"
+    frozen = broker.account_scope()[alias]
+    token = "historical-btc-token"
+    yesterday = (NOW - timedelta(days=1)).date().isoformat()
+    line = {
+        "item": "past-bitcoin", "account": alias,
+        "account_identity": frozen["identity"], "direction": "long", "multiplier": "1",
+        "code": "CC.BTCUSDT", "market": "CC", "product": "crypto", "currency": "USDT",
+        "closes_at": (NOW - timedelta(seconds=1)).isoformat(),
+    }
+    database = tmp_path / "paper.sqlite"
+    with transaction(database) as store:
+        prior = {"lines": [line], "account_scope": {alias: frozen}}
+        store.execute(
+            "INSERT INTO plans VALUES ('past', ?, ?, ?)",
+            (yesterday, json.dumps(prior), line["closes_at"]),
+        )
+        store.execute(
+            """INSERT INTO attempts
+               (token, economic_key, plan, item, quantity, number, state,
+                order_id, filled)
+               VALUES (?, 'earlier-btc', 'past', ?, '0.001', 1, 'filled', '1', ?)""",
+            (token, line["item"], "0.001"),
+        )
+    http.responses["GET", "/fapi/v2/account"]["positions"] = [{
+        "symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": "3.28",
+        "entryPrice": "3000", "unrealizedProfit": "0",
+    }]
+    http.responses["GET", "/fapi/v2/positionRisk"] = [{
+        "symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": "3.28",
+        "markPrice": "3000", "notional": "9850",
+    }]
+    http.responses["GET", "/fapi/v1/openOrders"] = [{
+        "symbol": "ETHUSDT", "orderId": 2 if same_token else 1,
+        "clientOrderId": token if same_token else "manual-eth-token",
+        "side": "SELL", "origQty": "0.1", "executedQty": "0", "price": "0",
+        "status": "NEW",
+    }]
+    plan = bridge_plan(fixture, broker, database)
+    if same_token:
+        assert plan["lines"] == []
+        [skipped] = plan["skipped"]
+        assert skipped["reason"] == "portfolio_exposure_unverified"
+    else:
+        [opening] = plan["lines"]
+        assert (opening["code"], opening["quantity"]) == ("CC.BTCUSDT", "0.0016")
+    assert sdk.writes == [] and all(method == "GET" for method, *_ in http.calls)
+
+
 def test_short_crypto_bridge_plans_with_opening_label_and_no_temperatures(tmp_path):
     fixture = crypto_bridge(tmp_path, btc=False, eth=True)
     _, _, revision, report, selection, native = fixture
