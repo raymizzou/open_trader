@@ -346,9 +346,14 @@ def hourly_prompt(
         "只打开唯一且属于 A 股的结果。画面须显示搜索框代码、名称、数据日、温度、标签"
         "和页脚更新时间。A 股的 platform_id、instrument_id、code 分别填"
         " 6 位代码、代码.SH/SZ、SH/SZ.代码，market 填 CN，instrument_type 填 stock。"
+        "港股股票按 5 位代码搜索，只打开标着「港股」的唯一结果，别打开同名 A 股。"
+        "核对详情页面包屑是港股，下滚到本品种行核对 NNNN.HK，代码对不上不提交。"
+        "登记名称、数据日、温度、标签和页脚更新时间。代码可同屏就登记一张，否则也登记代码画面。"
+        "source 填有温度和页脚的画面。港股的 platform_id、instrument_id、code 分别填"
+        " 5 位代码、页面实见的 NNNN.HK、HK.加 5 位代码，market 填 HK，instrument_type 填 stock。"
         "用 capture-frames 登记实际画面，再用 held 逐品种提交。"
         "一个被拒收继续下一个，登录或安全暂停按原规则停手。"
-        "港股、美股和反向 ETF 持仓取证仍暂停。"
+        "美股和反向 ETF 持仓取证仍暂停。"
         "只用本轮已授权视觉来源，零 API、零核价，不修改收藏。"
     )
 

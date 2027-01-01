@@ -433,15 +433,28 @@ alert channel reports blocked publication and failures lasting over ten
 minutes. The result is retained in the day's publisher state.
 
 After its main hourly collection, the tab uses `held-watch` to find automatic
-crypto and A-share stock holdings that need an official detail observation.
+crypto, A-share stock and Hong Kong stock holdings that need an official detail
+observation.
 For A-shares, search the six-digit code and open the unique A-share result.
 Capture the search code, name, data date, temperature, tags, and footer update
 time. Use the six-digit code as `platform_id`, `<code>.<SH|SZ>` as
-`instrument_id`, and `<SH|SZ>.<code>` as `code`. Submit each instrument in a
-separate `held` call. Continue after an observation rejection, subject to the
-existing login and security stop rules. Publisher compares verified readings
-with the last published facts. Hong Kong and US stocks and inverse ETF holdings
-remain pending.
+`instrument_id`, and `<SH|SZ>.<code>` as `code`.
+
+For Hong Kong stocks, search the five-digit code and open only the unique
+result labeled 「港股」. Skip any A-share result with the same name. Verify the
+Hong Kong breadcrumb, then scroll to the instrument row below the chart and
+match its `NNNN.HK` code to the target before submitting. Register a frame with
+the name, data date, temperature, tags, and footer update time. When the code
+is offscreen, register its frame too with `capture-frames`. Set `source` to the
+frame with the temperature and footer. Set `platform_id` to the five digits,
+`instrument_id` to the observed `NNNN.HK`, and `code` to `HK.<five digits>`.
+Use the Hong Kong session date returned by `held-watch`. The footer time must
+be at least 16:10 for a full session or 12:10 for a half day.
+
+Submit each instrument in a separate `held` call. Continue after an observation
+rejection, subject to the existing login and security stop rules. Publisher
+compares verified readings with the last published facts. US stocks and inverse
+ETF holdings remain pending.
 
 For authorized Mini activation, confirm the Mac's launchd local calendar zone
 is Asia/Taipei, the job is loaded in the expected user GUI domain and the

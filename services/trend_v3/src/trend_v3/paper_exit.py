@@ -929,7 +929,10 @@ def scheduled_policy(row):
         or row.get("recorded_policy") == CRYPTO_RECORDED_POLICY
     ):
         return None
-    if row["market"] in {"CN", "SH", "SZ"} and not row["proof"].get("calendar_sha256"):
+    calendar_required = row["market"] in {"CN", "SH", "SZ"} or (
+        row["market"] == "HK" and row.get("recorded_policy") == RECORDED_POLICY
+    )
+    if calendar_required and not row["proof"].get("calendar_sha256"):
         return None
     if row.get("recorded_policy") == RECORDED_POLICY:
         if (
@@ -966,13 +969,13 @@ def flat_candidates(observations, collection, complete, unverified):
     }
 
 
-def _verified_builtin_cn_calendar(collection, report_date, cutoff):
-    proof = collection.get("target_evidence", {}).get("CN")
-    if not isinstance(proof, dict) or not target(collection, "CN", day(report_date)):
+def _verified_builtin_calendar(collection, market, report_date, cutoff):
+    proof = collection.get("target_evidence", {}).get(market)
+    if not isinstance(proof, dict) or not target(collection, market, day(report_date)):
         return False
     content = {key: value for key, value in proof.items()
                if key not in {"acquired_at", "observed_at"}}
-    builtin = builtin_market_calendars(report_date, markets=("CN",))["CN"]
+    builtin = builtin_market_calendars(report_date, markets=(market,))[market]
     if content != builtin:
         return False
     if "acquired_at" not in proof:
@@ -1026,8 +1029,11 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         elif calendar_ref:
             if not calendar or calendar != target_evidence.get(market):
                 row["reason"] = "exit_market_calendar_unverified"
-        elif formal_capture and market == "CN" and not _verified_builtin_cn_calendar(
-            collection, projection["date"], cutoff,
+        elif (
+            formal_capture and market in {"CN", "HK"} and not inverse
+            and not _verified_builtin_calendar(
+                collection, market, projection["date"], cutoff,
+            )
         ):
             row["reason"] = "exit_market_calendar_unverified"
         row.pop("right_side", None)
@@ -1642,11 +1648,12 @@ def _security_exit_line(broker, row, report_day, now):
             now < instant(session["opens_at"])
             and (
                 scheduled_policy(row) is not None
-                or (row.get("recorded_policy") == RECORDED_POLICY
-                    and row["market"] in {"CN", "SH", "SZ"} and product == "stock")
+                or (
+                    row.get("recorded_policy") == RECORDED_POLICY and product == "stock"
+                )
             )
         ):
-            # Dispatch rechecks the full inventory when the market opens.
+            # Dispatch rechecks the full inventory before submitting an order.
             return line
         return None
     except (BrokerUnavailable, FactsMissing, KeyError, OSError, TypeError, ValueError):

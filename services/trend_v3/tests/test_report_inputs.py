@@ -23,6 +23,7 @@ from test_crypto_page_tree import (
 from test_daily_class_json import (
     SERVICE,
     crypto_held_row,
+    hk_held_row,
     hourly_command,
     stock_held_row,
     submit_boards,
@@ -400,6 +401,91 @@ def test_committed_crypto_held_maps_detail_and_real_frame_time(capture_builder):
     frame = edition / proof["frame"]["path"]
     assert frame.read_bytes() == b"fixture/held-crypto"
     assert proof["frame"]["sha256"] == sha256(frame.read_bytes()).hexdigest()
+
+
+def test_committed_hk_etf_held_stays_out_of_formal_exit_inputs(capture_builder):
+    from trend_v3.daily_class_store import read_committed_capture
+    from trend_v3.paper_exit import OBSERVATIONS
+
+    reports, evidence, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    at = f"{DAY}T08:05:00+08:00"
+    etf = hk_held_row(at) | {
+        "platform_id": "02800", "instrument_id": "2800.HK", "code": "HK.02800",
+        "instrument_type": "etf",
+    }
+    result = run("held", {"observed_at": at, "observations": [etf]}, hour="08",
+                 slot_day=DAY)
+    assert result["status"] == "updated"
+    capture = read_committed_capture(reports, evidence, DAY)
+    [record] = capture["pool"]["held_observations"]
+    assert (record["code"], record["instrument_id"], record["instrument_type"]) == (
+        "HK.02800", "2800.HK", "etf",
+    )
+    assert "surface" not in record
+    edition = build("after-hk-etf-hold", cutoff=f"{DAY}T08:06:00+08:00")
+    assert not (edition / OBSERVATIONS).exists()
+
+
+@pytest.mark.parametrize(("temperature", "labels", "reason", "hk_calendar"), [
+    ("温", ["右侧结束"], "右侧结束", "verified"),
+    ("温", ["危险信号"], "危险信号", "verified"),
+    ("平", [], "当期个股温度为平", "verified"),
+    ("凉", [], None, "verified"),
+    ("平", [], None, "missing"),
+    ("平", [], None, "changed"),
+], ids=["right-side-end", "danger", "flat", "jumps-to-cool", "missing-hk-calendar",
+        "non-builtin-hk-calendar"])
+def test_hk_held_capture_freezes_stock_exits_independently(
+    capture_builder, monkeypatch, temperature, labels, reason, hk_calendar,
+):
+    from trend_v3 import paper_exit
+
+    _, _, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    at = f"{DAY}T08:05:00+08:00"
+    stock = stock_held_row(at)
+    hk = hk_held_row(at) | {"temperature": temperature, "signals": labels}
+    for row in (stock, hk):
+        run("held", {"observed_at": at, "observations": [row]}, hour="08", slot_day=DAY)
+    edition = build("mixed-stock-holdings", cutoff=f"{DAY}T08:06:00+08:00")
+    manifest = json.loads((edition / paper_exit.OBSERVATIONS).read_bytes())
+    records = {}
+    for entry in manifest["records"]:
+        raw = (edition / entry["path"]).read_bytes()
+        assert sha256(raw).hexdigest() == entry["sha256"]
+        row = json.loads(raw)
+        records[row["market"]] = row
+    assert set(records) == {"CN", "HK"}
+    assert records["HK"]["instrument_id"] == "9990.HK"
+    assert records["HK"]["observed_at"] == at
+    assert (edition / records["HK"]["frame"]["path"]).read_text() == hk["source"]
+
+    origins = [{
+        "code": row["code"], "instrument_id": row["instrument_id"],
+        "market": row["market"], "state": "pending", "quantity": "100",
+        "origin": {"opened_at": f"{BASIS}T09:30:00+08:00", "temperature": "温"},
+    } for row in (stock, hk)]
+    monkeypatch.setattr(paper_exit, "stock_origins", lambda *_: origins)
+    projection = json.loads((edition / "reader-projection.json").read_bytes())
+    calendars = projection["collection"]["target_evidence"]
+    if hk_calendar == "missing":
+        del calendars["HK"]
+    elif hk_calendar == "changed":
+        calendars["HK"]["source"] = "different-calendar"
+    frozen = paper_exit.freeze_exits(
+        edition, edition, projection, manifest["revision"], manifest["source_release"],
+        capture={key: manifest[key] for key in ("revision", "source_release")},
+    )
+    cn_row, hk_row = frozen["rows"]
+    assert cn_row["state"] == "due"
+    if hk_calendar != "verified":
+        assert hk_row["state"] == "pending"
+        assert hk_row["reason"] == "exit_market_calendar_unverified"
+        assert "proof" not in hk_row
+    else:
+        assert hk_row["state"] == ("due" if reason else "clear")
+        assert paper_exit.exit_reasons(hk_row) == ([reason] if reason else [])
 
 
 @pytest.mark.parametrize("crypto_rejected", [False, True])

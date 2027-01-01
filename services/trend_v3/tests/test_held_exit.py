@@ -2828,6 +2828,15 @@ def test_recorded_policy_does_not_require_historical_right_side(reason):
     )
 
 
+def test_formal_hk_stock_exit_without_broker_calendar_requires_approval():
+    row = {
+        "market": "HK", "state": "due",
+        "recorded_policy": paper_exit.RECORDED_POLICY,
+        "proof": {"labels": ["危险信号"], "temperature": "温"},
+    }
+    assert paper_exit.scheduled_policy(row) is None
+
+
 def cn_builtin_calendar():
     calendar = builtin_applicability(DAY)
     return calendar["targets"]["CN"], calendar["target_evidence"]["CN"]

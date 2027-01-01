@@ -9,8 +9,9 @@ from .daily_class_store import DailyJsonMissingError, read_capture_watermark
 from .favorite_heat import instrument_key, nonzero_position
 from .market_calendars import builtin_market_calendars, target_dates
 from .paper_authority import private_bytes, strict_json
-from .paper_evidence import TAIPEI, a_share_symbol, instant
+from .paper_evidence import TAIPEI, a_share_symbol, hk_symbol, instant
 from .paper_facts import FactsMissing, crypto_query_code
+from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
 from .paper_report import atomic_private
 from .paper_store import readonly_store
 
@@ -67,8 +68,19 @@ def write_held_watch(root, database, now):
     atomic_private(path, json.dumps(watch, sort_keys=True).encode())
 
 
-def cn_held_data_date(day):
-    return target_dates(day, builtin_market_calendars(day, markets=("CN",)))["CN"]
+def held_stock_session(day, market):
+    calendars = builtin_market_calendars(day, markets=(market,))
+    return target_dates(day, calendars).get(market), calendars.get(market)
+
+
+def hk_held_symbol(code):
+    symbol = hk_symbol(code)
+    if (
+        len(symbol) == 5 and code == f"HK.{symbol}"
+        and code not in HK_INVERSE_CODES
+    ):
+        return symbol
+    return None
 
 
 def read_held_watch(root, day, now):
@@ -81,7 +93,7 @@ def read_held_watch(root, day, now):
 
     try:
         rows = _watch_symbols(root / WATCH_FILE)
-        crypto, stocks = {}, {}
+        crypto, stocks = {}, {"CN": {}, "HK": {}}
         for row in rows:
             if not isinstance(row, dict) or row.keys() != FIELDS or not all(
                 isinstance(value, str) and value for value in row.values()
@@ -98,14 +110,19 @@ def read_held_watch(root, day, now):
                 exchange, symbol = a_share_symbol(row["market"], number)
                 if exchange is None or prefix != exchange or number != symbol:
                     raise ValueError("invalid stock held watch row")
-                stocks[row["code"]] = symbol
+                stocks["CN"][row["code"]] = symbol
+            elif row["market"] == "HK" and row["product_type"] == "stock":
+                symbol = hk_held_symbol(row["code"])
+                if symbol is None:
+                    raise ValueError("invalid stock held watch row")
+                stocks["HK"][row["code"]] = symbol
     except FileNotFoundError:
         return skip("missing")
     except (FactsMissing, OSError, ValueError):
         return skip("corrupt")
     if not rows:
         return skip("empty")
-    if not (crypto or stocks):
+    if not (crypto or any(stocks.values())):
         return skip("unsupported_market")
 
     reports = root / "reports"
@@ -120,19 +137,25 @@ def read_held_watch(root, day, now):
     basis = (report_day - timedelta(days=1)).isoformat()
     targets = [{"search": crypto[code], "data_date": basis}
                for code in sorted(crypto.keys() - collected)]
-    stock_day = cn_held_data_date(day) if stocks else None
-    if stock_day:
+    calendar_missing = False
+    for market, symbols in stocks.items():
+        if not symbols:
+            continue
+        stock_day, _ = held_stock_session(day, market)
+        if not stock_day:
+            calendar_missing = True
+            continue
         stock_collected = {
             row["code"] for row in observations
-            if row["market"] == "CN" and row["instrument_type"] == "stock"
+            if row["market"] == market and row["instrument_type"] == "stock"
             and row["data_date"] == stock_day
         }
         targets.extend(
-            {"search": stocks[code], "market": "CN", "data_date": stock_day}
-            for code in sorted(stocks.keys() - stock_collected)
+            {"search": symbols[code], "market": market, "data_date": stock_day}
+            for code in sorted(symbols.keys() - stock_collected)
         )
     if not targets:
         return skip(
-            "calendar_unavailable" if stocks and not stock_day else "already_collected",
+            "calendar_unavailable" if calendar_missing else "already_collected",
         )
     return {"status": "ready", "targets": targets}
