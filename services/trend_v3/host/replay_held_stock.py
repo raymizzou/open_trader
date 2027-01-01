@@ -637,7 +637,8 @@ def play_hk(saved, pin, output):
             (CN_ONLY_DAY, "CN", MIXED_CN, MIXED_HK, MIXED_OPEN_DAY, "15:00:00"),
             (HK_ONLY_DAY, "HK", MIXED_HK, MIXED_CN, CN_ONLY_DAY, "16:10:00"),
         ):
-            now = datetime.fromisoformat(f"{day}T08:05:00+08:00")
+            capture_at = f"{basis}T18:05:00" if market == "HK" else f"{day}T08:05:00"
+            now = datetime.fromisoformat(f"{capture_at}+08:00")
             cn.prior_close = hk.prior_close = f"{basis} {close}"
             owner, inbox, command = capture_day(home, day, clock)
             capture_close_board(inbox, command, basis)
@@ -652,15 +653,29 @@ def play_hk(saved, pin, output):
             assert {row["code"]: row["state"] for row in exits} == {
                 missing: "pending", code: "due",
             }, exits
+            sent_before = len(feishu.sent)
             maintenance_tick(supervisor)
             buttons = card_buttons(feishu, supervisor.service.inspect_report(day))
             assert set(buttons) == {(code, "approve"), (code, "deny")}, buttons
+            assert buttons[code, "approve"][0] in dict(feishu.sent[sent_before:])
             assert not sale_orders()
-            check(day, f"{market.lower()}-only-card")
+            check(day, "hk-evening-card" if market == "HK" else "cn-only-card")
+
+        evening_button = buttons[MIXED_HK, "approve"]
+        now = datetime.fromisoformat(f"{HK_ONLY_DAY}T08:05:00+08:00")
+        assert command("held-watch") == {"status": "ready", "targets": [
+            {"market": "CN", "search": "699998", "data_date": CN_ONLY_DAY},
+        ]}
+        maintenance_tick(supervisor)
+        buttons = card_buttons(feishu, supervisor.service.inspect_report(HK_ONLY_DAY))
+        old_button = buttons[MIXED_HK, "approve"]
+        assert old_button[0] == evening_button[0]
+        for field in ("plan_id", "item_id", "revision"):
+            assert old_button[1][field] == evening_button[1][field], field
+        assert not sale_orders()
 
         before = kelly_stats()
         assert before[1] == "0", before
-        old_button = buttons[MIXED_HK, "approve"]
         assert "危险信号" in old_button[2] and f"数量 {QUANTITY}" in old_button[2]
         assert callback(old_button)["type"] == "info"
         [blocked] = [item for item in supervisor.service.inspect_report(HK_ONLY_DAY)["items"]
