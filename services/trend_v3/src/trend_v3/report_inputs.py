@@ -111,7 +111,7 @@ def _held_exit_files(capture, reports, evidence, day, cutoff, revision, source_r
     for row in capture["pool"].get("held_observations", ()):
         if (
             (row["market"] in {"CRYPTO", "CC"}
-             or (row["market"] == "CN" and row["instrument_type"] == "stock"))
+             or (row["market"] in {"CN", "HK"} and row["instrument_type"] == "stock"))
             and row.get("surface") == "official-detail"
             and instant(row["observed_at"]) <= cutoff
         ):

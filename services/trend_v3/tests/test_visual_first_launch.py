@@ -434,6 +434,15 @@ def test_scheduled_prompt_runs_held_watch_independently_of_board(launch_prompt):
     assert "官方详情页" in watch[1]
 
 
+def test_scheduled_prompt_distinguishes_hk_result_and_reads_detail_code(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+    assert "按 5 位代码搜索" in prompt
+    assert "标着「港股」的唯一结果" in prompt
+    assert "同名 A 股" in prompt
+    assert "下滚到本品种行" in prompt and "NNNN.HK" in prompt
+    assert "有温度和页脚的画面" in prompt
+
+
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     prompt = launch_prompt(smoke=True)
 
@@ -454,9 +463,11 @@ def test_scheduled_skill_documents_crypto_held_identity_and_availability():
     assert "`code` 填 `CC.<裸代码>USDT`" in step
     assert "`SOL`、`SOL`、`CC.SOLUSDT`" in step
     assert (
-        "定时采集核实加密和 A 股股票持仓，"
-        "港股、美股和反向 ETF 持仓取证仍暂停"
+        "定时采集核实加密、A 股和港股股票持仓，"
+        "美股和反向 ETF 持仓取证仍暂停"
     ) in text
+    assert "标着「港股」的唯一结果" in step
+    assert "`source` 填有温度和页脚的画面" in step
 
 
 def test_scheduled_skill_limits_linked_visual_workflow():

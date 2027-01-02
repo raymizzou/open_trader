@@ -9,7 +9,7 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
-from .market_calendars import builtin_market_calendars
+from .market_calendars import builtin_market_calendars, market_component_floor
 from .paper_authority import HEX_DIGEST, HEX_SHA, private_bytes, read_json, strict_json
 from .paper_calendar import frozen_calendars
 from .paper_evidence import (
@@ -29,6 +29,7 @@ from .paper_evidence import (
     product_for,
     quantity_decimal,
     quantity_value,
+    report_window_start,
     step_size_for,
     target,
     text,
@@ -234,6 +235,18 @@ def _observations(
                             window_start is not None
                             and window_start <= timestamp
                             and calendar is not None
+                        )
+                        or (
+                            window_start is None
+                            and calendar_market in {"CN", "HK"}
+                            and instrument_type == "stock"
+                            and report_window_start(report_day) <= timestamp
+                            and timestamp.astimezone(TAIPEI).date() < report_day
+                            and "updated_at" in row
+                            and updated >= market_component_floor(
+                                calendar_market, actual.isoformat(),
+                                proof=target_evidence.get(calendar_market),
+                            )
                         )
                     )
                     and (
@@ -929,7 +942,10 @@ def scheduled_policy(row):
         or row.get("recorded_policy") == CRYPTO_RECORDED_POLICY
     ):
         return None
-    if row["market"] in {"CN", "SH", "SZ"} and not row["proof"].get("calendar_sha256"):
+    calendar_required = row["market"] in {"CN", "SH", "SZ"} or (
+        row["market"] == "HK" and row.get("recorded_policy") == RECORDED_POLICY
+    )
+    if calendar_required and not row["proof"].get("calendar_sha256"):
         return None
     if row.get("recorded_policy") == RECORDED_POLICY:
         if (
@@ -966,13 +982,13 @@ def flat_candidates(observations, collection, complete, unverified):
     }
 
 
-def _verified_builtin_cn_calendar(collection, report_date, cutoff):
-    proof = collection.get("target_evidence", {}).get("CN")
-    if not isinstance(proof, dict) or not target(collection, "CN", day(report_date)):
+def _verified_builtin_calendar(collection, market, report_date, cutoff):
+    proof = collection.get("target_evidence", {}).get(market)
+    if not isinstance(proof, dict) or not target(collection, market, day(report_date)):
         return False
     content = {key: value for key, value in proof.items()
                if key not in {"acquired_at", "observed_at"}}
-    builtin = builtin_market_calendars(report_date, markets=("CN",))["CN"]
+    builtin = builtin_market_calendars(report_date, markets=(market,))[market]
     if content != builtin:
         return False
     if "acquired_at" not in proof:
@@ -983,7 +999,8 @@ def _verified_builtin_cn_calendar(collection, report_date, cutoff):
 
 def freeze_exits(root, directory, projection, revision, release, *, capture=None):
     path = directory / OBSERVATIONS
-    if not path.exists() and capture is None:
+    has_readings = path.exists()
+    if not has_readings and capture is None:
         return None
     cutoff = instant(projection["cutoff"])
     formal_capture = capture is not None
@@ -996,7 +1013,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     complete = False
     unverified = set()
     references = []
-    if path.exists():
+    if has_readings:
         try:
             document = read_json(path)
             if (
@@ -1013,7 +1030,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         except (KeyError, OSError, TypeError, ValueError):
             observations = {}
     rows = stock_origins(root, cutoff)
-    if not rows and not path.exists():
+    if not rows and not has_readings:
         return None
     for row in rows:
         crypto = row.get("product") == "crypto"
@@ -1026,13 +1043,24 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         elif calendar_ref:
             if not calendar or calendar != target_evidence.get(market):
                 row["reason"] = "exit_market_calendar_unverified"
-        elif formal_capture and market == "CN" and not _verified_builtin_cn_calendar(
-            collection, projection["date"], cutoff,
+        elif (
+            formal_capture and market in {"CN", "HK"} and not inverse
+            and not _verified_builtin_calendar(
+                collection, market, projection["date"], cutoff,
+            )
         ):
             row["reason"] = "exit_market_calendar_unverified"
         row.pop("right_side", None)
         key = (row["code"], row["market"], row.get("instrument_id"))
         values = observations.get(key, ())
+        if (
+            formal_capture and (crypto or (
+                market in {"CN", "HK"} and row.get("product", "stock") == "stock"
+            ))
+            and "origin" in row and "reason" not in row
+            and not values and key not in unverified and (not has_readings or complete)
+        ):
+            row["reason"] = "exit_reading_missing"
         if (
             len(values) == 1
             and values[0] is not None
@@ -1642,11 +1670,12 @@ def _security_exit_line(broker, row, report_day, now):
             now < instant(session["opens_at"])
             and (
                 scheduled_policy(row) is not None
-                or (row.get("recorded_policy") == RECORDED_POLICY
-                    and row["market"] in {"CN", "SH", "SZ"} and product == "stock")
+                or (
+                    row.get("recorded_policy") == RECORDED_POLICY and product == "stock"
+                )
             )
         ):
-            # Dispatch rechecks the full inventory when the market opens.
+            # Dispatch rechecks the full inventory before submitting an order.
             return line
         return None
     except (BrokerUnavailable, FactsMissing, KeyError, OSError, TypeError, ValueError):

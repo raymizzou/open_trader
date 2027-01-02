@@ -23,6 +23,7 @@ from test_crypto_page_tree import (
 from test_daily_class_json import (
     SERVICE,
     crypto_held_row,
+    hk_held_row,
     hourly_command,
     stock_held_row,
     submit_boards,
@@ -400,6 +401,229 @@ def test_committed_crypto_held_maps_detail_and_real_frame_time(capture_builder):
     frame = edition / proof["frame"]["path"]
     assert frame.read_bytes() == b"fixture/held-crypto"
     assert proof["frame"]["sha256"] == sha256(frame.read_bytes()).hexdigest()
+
+
+def test_committed_hk_etf_held_stays_out_of_formal_exit_inputs(capture_builder):
+    from trend_v3.daily_class_store import read_committed_capture
+    from trend_v3.paper_exit import OBSERVATIONS
+
+    reports, evidence, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    at = f"{DAY}T08:05:00+08:00"
+    etf = hk_held_row(at) | {
+        "platform_id": "02800", "instrument_id": "2800.HK", "code": "HK.02800",
+        "instrument_type": "etf",
+    }
+    result = run("held", {"observed_at": at, "observations": [etf]}, hour="08",
+                 slot_day=DAY)
+    assert result["status"] == "updated"
+    capture = read_committed_capture(reports, evidence, DAY)
+    [record] = capture["pool"]["held_observations"]
+    assert (record["code"], record["instrument_id"], record["instrument_type"]) == (
+        "HK.02800", "2800.HK", "etf",
+    )
+    assert "surface" not in record
+    edition = build("after-hk-etf-hold", cutoff=f"{DAY}T08:06:00+08:00")
+    assert not (edition / OBSERVATIONS).exists()
+
+
+@pytest.mark.parametrize(("temperature", "labels", "reason", "hk_calendar"), [
+    ("温", ["右侧结束"], "右侧结束", "verified"),
+    ("温", ["危险信号"], "危险信号", "verified"),
+    ("平", [], "当期个股温度为平", "verified"),
+    ("凉", [], None, "verified"),
+    ("平", [], None, "missing"),
+    ("平", [], None, "changed"),
+], ids=["right-side-end", "danger", "flat", "jumps-to-cool", "missing-hk-calendar",
+        "non-builtin-hk-calendar"])
+def test_hk_held_capture_freezes_stock_exits_independently(
+    capture_builder, monkeypatch, temperature, labels, reason, hk_calendar,
+):
+    from trend_v3 import paper_exit
+
+    _, _, run, build = capture_builder
+    submit_boards(run, group("测试股票", market="CN", data_date=BASIS))
+    at = f"{DAY}T08:05:00+08:00"
+    stock = stock_held_row(at)
+    hk = hk_held_row(at) | {"temperature": temperature, "signals": labels}
+    for row in (stock, hk):
+        run("held", {"observed_at": at, "observations": [row]}, hour="08", slot_day=DAY)
+    edition = build("mixed-stock-holdings", cutoff=f"{DAY}T08:06:00+08:00")
+    manifest = json.loads((edition / paper_exit.OBSERVATIONS).read_bytes())
+    records = {}
+    for entry in manifest["records"]:
+        raw = (edition / entry["path"]).read_bytes()
+        assert sha256(raw).hexdigest() == entry["sha256"]
+        row = json.loads(raw)
+        records[row["market"]] = row
+    assert set(records) == {"CN", "HK"}
+    assert records["HK"]["instrument_id"] == "9990.HK"
+    assert records["HK"]["observed_at"] == at
+    assert (edition / records["HK"]["frame"]["path"]).read_text() == hk["source"]
+
+    origins = [{
+        "code": row["code"], "instrument_id": row["instrument_id"],
+        "market": row["market"], "state": "pending", "quantity": "100",
+        "origin": {"opened_at": f"{BASIS}T09:30:00+08:00", "temperature": "温"},
+    } for row in (stock, hk)]
+    monkeypatch.setattr(paper_exit, "stock_origins", lambda *_: origins)
+    projection = json.loads((edition / "reader-projection.json").read_bytes())
+    calendars = projection["collection"]["target_evidence"]
+    if hk_calendar == "missing":
+        del calendars["HK"]
+    elif hk_calendar == "changed":
+        calendars["HK"]["source"] = "different-calendar"
+    frozen = paper_exit.freeze_exits(
+        edition, edition, projection, manifest["revision"], manifest["source_release"],
+        capture={key: manifest[key] for key in ("revision", "source_release")},
+    )
+    cn_row, hk_row = frozen["rows"]
+    assert cn_row["state"] == "due"
+    if hk_calendar != "verified":
+        assert hk_row["state"] == "pending"
+        assert hk_row["reason"] == "exit_market_calendar_unverified"
+        assert "proof" not in hk_row
+    else:
+        assert hk_row["state"] == ("due" if reason else "clear")
+        assert paper_exit.exit_reasons(hk_row) == ([reason] if reason else [])
+
+
+@pytest.mark.parametrize(("case", "want_state"), [
+    ("cn-start", "due"), ("hk-half-day-clear", "clear"),
+    ("before-start", "pending"), ("no-update", "pending"),
+    ("before-half-day-close", "pending"), ("inverse", "pending"), ("us", "pending"),
+])
+def test_formal_exit_freezes_only_verified_evening_stock_readings(
+    tmp_path, monkeypatch, case, want_state,
+):
+    from test_collection_recovery import private
+
+    from trend_v3 import paper_exit
+
+    report_day, basis = "2026-12-25", "2026-12-24"
+    cutoff = f"{basis}T18:08:00+08:00"
+    release = "a" * 40
+    holding = {"code": "HK.09990", "market": "HK", "instrument_id": "9990.HK"}
+    at = f"{basis}T18:05:00+08:00"
+    updated = f"{basis}T12:10:00+08:00"
+    if case == "cn-start":
+        holding = {"code": "SZ.300999", "market": "CN", "instrument_id": "300999.SZ"}
+        at, updated = f"{basis}T16:00:00+08:00", f"{basis}T15:00:00+08:00"
+    elif case == "inverse":
+        holding.update(code="HK.07376", instrument_id="7376.HK", product="etf",
+                       inverse_factor=-1, currency="HKD", direction="long")
+    elif case == "us":
+        holding.update(code="US.ABC", market="US", instrument_id="ABC")
+    elif case == "before-start":
+        at = f"{basis}T15:59:59+08:00"
+    elif case == "before-half-day-close":
+        updated = f"{basis}T12:09:59+08:00"
+    origin = {"opened_at": f"{basis}T09:30:00+08:00"}
+    monkeypatch.setattr(paper_exit, "stock_origins", lambda *_: [
+        holding | {"origin": origin, "state": "pending"},
+    ])
+    frame = tmp_path / "held-exit-evening.png"
+    frame.write_bytes(b"synthetic evening detail")
+    frame.chmod(0o600)
+    observation = {
+        "code": holding["code"], "market": holding["market"],
+        "instrument_id": holding["instrument_id"],
+        "instrument_type": holding.get("product", "stock"),
+        "data_date": basis, "surface": "official-detail", "observed_at": at,
+        "temperature": "温",
+        "labels": [] if case == "hk-half-day-clear" else ["危险信号"],
+        "frame": {"path": frame.name, "sha256": sha256(frame.read_bytes()).hexdigest()},
+        **({} if case == "no-update" else {"updated_at": updated}),
+    }
+    name = "held-exit-evening.json"
+    private(tmp_path / name, observation)
+    proof_digest = sha256((tmp_path / name).read_bytes()).hexdigest()
+    private(tmp_path / paper_exit.OBSERVATIONS, {
+        "schema": paper_exit.OBSERVATION_SCHEMA, "report_date": report_day,
+        "cutoff": cutoff, "revision": "v01", "source_release": release, "records": [
+            {"path": name, "sha256": proof_digest},
+        ],
+    })
+    projection = {"date": report_day, "cutoff": cutoff,
+                  "collection": builtin_applicability(report_day)}
+    frozen = paper_exit.freeze_exits(
+        tmp_path, tmp_path, projection, "v01", release,
+        capture={"revision": "v01", "source_release": release},
+    )
+    [row] = frozen["rows"]
+    assert row["state"] == want_state
+    if want_state == "pending":
+        assert "proof" not in row and "reason" not in row
+    else:
+        assert row["proof"]["observed_at"] == at
+
+
+def test_missing_held_reading_has_same_reason_in_report_and_approval(
+    tmp_path, monkeypatch,
+):
+    from trend_v3 import paper_exit
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_authority import delivery_card
+    from trend_v3.paper_public import render_exits
+
+    cutoff = f"{DAY}T08:05:00+08:00"
+    text = "持仓详情还没读到，每小时自动重试；收到登录二维码请扫码"
+    release = "a" * 40
+    reason = "exit_reading_missing"
+    holdings = [
+        ("SZ.300999", "CN", "300999.SZ", {}),
+        ("HK.09990", "HK", "9990.HK", {}),
+        ("CC.SOLUSDT", "CRYPTO", "SOL", {"product": "crypto", "direction": "short"}),
+        ("SZ.300998", "CN", "300998.SZ", {"origin": None}),
+        ("US.ABC", "US", "ABC", {}),
+        ("HK.07376", "HK", "7376.HK", {"product": "etf", "inverse_factor": -1,
+                                     "direction": "long", "currency": "HKD"}),
+    ]
+
+    def origins(*_):
+        return [{
+            "code": code, "market": market, "instrument_id": instrument,
+            "position": code, "state": "pending",
+            **({"origin": {"opened_at": f"{BASIS}T09:30:00+08:00"}}
+               if extra.get("origin", True) else {}),
+            **{key: value for key, value in extra.items() if key != "origin"},
+        } for code, market, instrument, extra in holdings]
+
+    def freeze(collection):
+        projection = {"date": DAY, "cutoff": cutoff, "collection": collection}
+        return paper_exit.freeze_exits(
+            tmp_path, tmp_path, projection,
+            "v01", release, capture={"revision": "v01", "source_release": release},
+        )["rows"]
+
+    monkeypatch.setattr(paper_exit, "stock_origins", origins)
+    collection = builtin_applicability(DAY)
+    reasons = {row["code"]: row.get("reason") for row in freeze(collection)}
+    assert reasons == {
+        "SZ.300999": reason, "HK.09990": reason, "CC.SOLUSDT": reason,
+        "SZ.300998": None, "US.ABC": None, "HK.07376": None,
+    }
+    del collection["target_evidence"]["HK"]
+    public = paper_exit.public_exits(freeze(collection), include_position=True)
+    assert render_exits(public) == (
+        '<ul class="paper-exits">'
+        f'<li>SZ.300999 · 退出待核 · {text}</li>'
+        '<li>HK.09990 · 退出待核 · 缺市场日历</li>'
+        f'<li>CC.SOLUSDT · 退出待核 · {text}</li>'
+        '<li>SZ.300998 · 退出待核</li>'
+        '<li>US.ABC · 退出待核</li><li>HK.07376 · 退出待核</li></ul>'
+    )
+    plan = {"id": "plan", "lines": [], "report_version": "v01", "held_exits": public}
+    printed = delivery_card(plan, historical=True, include_observations=True)
+    assert f"SZ.300999 | 退出待核 | {text}" in printed
+    assert "HK.09990 | 退出待核 | 缺市场日历" in printed
+    items = list(ApprovalService._exit_items(None, None, None, plan, {}, None))
+    assert {row["code"] for row in items if row["reason_text"] == text} == {
+        "SZ.300999", "CC.SOLUSDT",
+    }
+    assert next(row["reason_text"] for row in items if row["code"] == "HK.09990") == (
+        "原持仓或退出条件待核"
+    )
 
 
 @pytest.mark.parametrize("crypto_rejected", [False, True])

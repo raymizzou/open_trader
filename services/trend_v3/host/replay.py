@@ -55,6 +55,13 @@ STOCK_CHECKPOINTS = (
         "reapproved-preopen", "opened-session", "intraday", "settled", "no-replay",
     )),
 )
+HK_STOCK_CHECKPOINTS = (
+    ("2026-12-31", "mixed-opened"), ("2027-01-04", "cn-only-card"),
+    *(("2027-01-05", checkpoint) for checkpoint in (
+        "hk-evening-card", "hk-preopen-once", "hk-flat-one-kelly-round",
+    )),
+    ("2027-01-06", "cn-evening-card"), ("2027-01-06", "cn-evening-card-settled"),
+)
 
 
 def window(day):
@@ -1514,7 +1521,9 @@ def sandbox_profile(work):
 
 
 def held_replay_problems(points, code, *, kind="crypto"):
-    checkpoints = STOCK_CHECKPOINTS if kind == "stock" else HELD_CHECKPOINTS
+    checkpoints = {
+        "crypto": HELD_CHECKPOINTS, "stock": STOCK_CHECKPOINTS, "stock-hk": HK_STOCK_CHECKPOINTS,
+    }[kind]
     expected = [
         {"day": day, "checkpoint": checkpoint} for day, checkpoint in checkpoints
     ] + [{"complete": True}]
@@ -1530,6 +1539,8 @@ def held_replay_worker(saved, pin, day, _cases, output):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if day == "held-stock":
         from replay_held_stock import play
+    elif day == "held-stock-hk":
+        from replay_held_stock import play_hk as play
     else:
         from replay_held import play
 
@@ -1637,6 +1648,8 @@ def run_batch(repo, root, run, source, days, sides, cases, private_pin,
             )
             for kind, name, fixture in (
                 ("crypto", "held", held_input), ("stock", "held-stock", stock_input),
+                ("stock-hk", "held-stock-hk",
+                 stock_input.parent / "replay_days/2026-12-31.json" if stock_input else None),
             )
             if fixture is not None
         }
