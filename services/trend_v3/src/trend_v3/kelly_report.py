@@ -703,7 +703,7 @@ def _position_attempts(db, positions, as_of, *, include_unreconciled_reductions=
         "SELECT attempts.*, plans.body, plans.created FROM attempts "
         "JOIN plans ON attempts.plan = plans.id"
     ):
-        filled = quantity_decimal(row["filled"]) or Decimal(0)
+        filled = quantity_decimal(row["filled"])
         unreconciled_terminal = (
             include_unreconciled_reductions
             and row["state"] in {"cancelled", "rejected"}
@@ -726,8 +726,13 @@ def _position_attempts(db, positions, as_of, *, include_unreconciled_reductions=
         if execution is None:
             continue
         _, line = execution
-        if (not filled and unreconciled_terminal and line["product"] != "crypto"
-                and line.get("exit_kind") != "trim-third"):
+        if not filled and unreconciled_terminal and line["product"] != "crypto" and (
+            line.get("exit_kind") != "trim-third"
+            or (
+                line["product"] == "stock" and row["state"] == "rejected"
+                and filled == 0
+            )
+        ):
             continue
         key = fingerprint([line["account_identity"]] + [
             line[field] for field in (*_POSITION_FIELDS, "multiplier")

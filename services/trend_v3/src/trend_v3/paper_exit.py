@@ -1975,6 +1975,13 @@ def same_round_available(store, line, *, reservation=None):
         )
         if key != line["position_key"]:
             continue
+        if (
+            other["product"] == "stock"
+            and other.get("exit_kind") == "trim-third"
+            and attempt["state"] == "rejected"
+            and quantity_decimal(attempt["filled"]) == 0
+        ):
+            continue
         if attempt["state"] in {"active", "unknown"} or (
             (crypto or other.get("exit_kind") == "trim-third")
             and _unresolved_crypto_attempt(attempt)

@@ -24,10 +24,11 @@ from test_paper_crypto_exec import (
     configure_tab,
     demo_execution_http,
     fill_orders,
+    position_bodies,
     positions_on_fill,
     tab_command,
 )
-from test_paper_crypto_plan import NOW, crypto_bridge, save_crypto_bridge
+from test_paper_crypto_plan import NOW, crypto_bridge, market_rules, save_crypto_bridge
 from test_paper_entry import (
     DAY,
     NATIVE_SESSION,
@@ -621,6 +622,64 @@ def kelly_for(opened, at, *, gross=True):
     report = frozen_report(opened.root, day, "v02", RELEASE)
     directory = opened.root / "reports/_evidence" / day / "v02"
     return report_kelly(opened.root, directory, report, at, gross=gross)
+
+
+@pytest.mark.parametrize(
+    ("direction", "price", "close_fee", "net_pnl"),
+    [
+        pytest.param("long", "51000", "0.0408", "1.9192", id="long"),
+        pytest.param("short", "49000", "0.0392", "1.9208", id="short"),
+    ],
+)
+def test_two_step_take_profit_settles_one_kelly_round(
+    tmp_path, monkeypatch, capsys, direction, price, close_fee, net_pnl,
+):
+    short = direction == "short"
+    http = demo_execution_http()
+    http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"][0] = market_rules(
+        "BTC", "0.001", "0.001", "50",
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(globals(), "demo_execution_http", lambda: http)
+        opened, entry = open_btc(
+            tmp_path, monkeypatch, capsys, now=NOW.replace(microsecond=120000),
+            order_id=62231, quantity="0.002", short=short,
+        )
+    assert entry["avgPrice"] == "50000"
+    ledger = opened.root / "kelly-paper/paper-kelly.sqlite"
+    ledger.parent.mkdir(mode=0o700)
+    audit(opened, capsys, "init", "--ledger", ledger)
+    package = tmp_path / "receipts"
+    package.mkdir(mode=0o700)
+    fills = [(entry, opened.clock.at, "0.04")]
+    opening = collect_and_sync(opened, monkeypatch, capsys, package, ledger, fills)
+    assert (opening["open_rounds"], opening["confirmed_samples"]) == (1, 0)
+
+    opened.clock.at += timedelta(minutes=3)
+    close, _ = exit_at_price(
+        tmp_path, opened, monkeypatch, capsys, "v03",
+        btc_observation(opened, short=short),
+        order_id=62232, remaining="0", price=price,
+    )
+    assert close["side"] == ("BUY" if short else "SELL")
+    assert (close["origQty"], close["executedQty"]) == ("0.002", "0.002")
+    assert position_bodies(opened.database)["CC.BTCUSDT"]["quantity"] == "0"
+
+    fills.append((close, opened.clock.at, close_fee))
+    settled = collect_and_sync(opened, monkeypatch, capsys, package, ledger, fills)
+    assert (settled["open_rounds"], settled["confirmed_samples"]) == (0, 1)
+    # Each close grosses 2 USDT on 100 USDT before the two commissions.
+    assert sql(ledger, "SELECT direction, return_base, net_pnl FROM rounds") == [
+        (direction, "100", net_pnl),
+    ]
+    rounds = sql(ledger, "SELECT * FROM rounds")
+    held = sql(ledger, "SELECT * FROM held_exit_rounds")
+    assert len(held) == 1
+
+    repeated = sync_package(opened, capsys, ledger, package)
+    assert (repeated["open_rounds"], repeated["confirmed_samples"]) == (0, 1)
+    assert sql(ledger, "SELECT * FROM rounds") == rounds
+    assert sql(ledger, "SELECT * FROM held_exit_rounds") == held
 
 
 def test_hand_calculated_long_and_short_rounds_with_trim_commissions_and_funding(

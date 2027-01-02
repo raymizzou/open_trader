@@ -3082,6 +3082,122 @@ def test_stock_champagne_uses_full_close_when_three_lots_are_unavailable(
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
 
+@pytest.mark.parametrize(
+    ("receipt_status", "followup"),
+    [
+        ("SUBMIT_FAILED", "next-trim"),
+        ("FAILED", "next-trim"),
+        ("SUBMIT_FAILED", "next-full"),
+        ("FAILED", "next-full"),
+        ("SUBMIT_FAILED", "same-day"),
+        ("FAILED", "same-day"),
+        ("CANCELLED_ALL", "next-trim"),
+    ],
+)
+def test_stock_trim_first_terminal_receipt_controls_later_sales(
+    tmp_path, monkeypatch, capsys, receipt_status, followup,
+):
+    from test_paper_crypto_exit import next_day_tab, prepare_exits, publish_fixture
+
+    sdk = BridgeOpenD()
+    sdk.lot = 10
+    root, _, _, clock, _ = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    clock.at += timedelta(seconds=4)
+    service = held_approval_service(tmp_path, root, clock)
+    observation = {
+        "code": "SH.699998", "market": "CN", "instrument_type": "stock",
+        "instrument_id": "exact-CN-699998.SH", "temperature": "温",
+    }
+
+    def calendar(**query):
+        return 0, [{"time": query["end"], "trade_date_type": "WHOLE"}]
+
+    monkeypatch.setattr(sdk, "request_trading_days", calendar)
+
+    def publish(revision, label, expected_data_day):
+        report_day = clock.at.date().isoformat()
+        start = clock.at.replace(hour=0, minute=0, second=0)
+        broker = FutuPaperBroker({"port": 11111}, sdk=sdk)
+        try:
+            capture = acquire_calendar(
+                broker, report_day, revision, RELEASE, [observation],
+                clock=lambda: clock.at - timedelta(seconds=2),
+            )
+        finally:
+            broker.close()
+        edition = prepare_exits(
+            root, clock.at, revision,
+            [observation | {"labels": [label], "data_date": expected_data_day}],
+            calendar_capture=(capture, start),
+        )
+        publish_fixture(tmp_path, edition)
+        [row] = edition[1]["held_exits"]["rows"]
+        return row
+
+    frozen = publish("v03", "开香槟", DATA_DAY)
+    assert (frozen["state"], frozen["exit_kind"]) == ("due", "trim-third")
+
+    def submit(**order):
+        sdk.writes.append(order)
+        status = receipt_status if len(sdk.writes) == 2 else "SUBMITTED"
+        receipt = order | {
+            "order_id": f"first-terminal-{len(sdk.writes)}",
+            "order_status": status,
+            "dealt_qty": 0,
+            "dealt_avg_price": "0",
+        }
+        sdk.history.append(receipt)
+        return 0, [receipt]
+
+    monkeypatch.setattr(sdk, "place_order", submit)
+    monkeypatch.setattr(
+        sdk, "order_list_query",
+        lambda **params: sdk.query("orders", params, sdk.history[1:]),
+    )
+    [first] = approve_current_held_exits(service)
+    assert first["state"] == "failed"
+    state = "cancelled" if receipt_status == "CANCELLED_ALL" else "rejected"
+    assert [(order["trd_side"], order["qty"]) for order in sdk.writes] == [
+        ("BUY", 100), ("SELL", 30),
+    ]
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute(
+            "SELECT state, filled, reconciled FROM attempts WHERE order_id=?",
+            ("first-terminal-2",),
+        ).fetchall() == [(state, "0", None)]
+
+    clock.at += timedelta(seconds=2)
+    if followup == "same-day":
+        publish("v04", "开香槟", DATA_DAY)
+        approve_current_held_exits(service)
+        assert len(sdk.writes) == 2
+        return
+
+    clock.at += timedelta(days=1)
+    report_day = clock.at.date().isoformat()
+    sdk.snapshot_time = f"{report_day} 09:30:00"
+    next_day_tab(tmp_path, SimpleNamespace(root=root, clock=clock), monkeypatch)
+    full = followup == "next-full"
+    frozen = publish("v01", "右侧结束" if full else "开香槟", DAY)
+    if state == "cancelled":
+        assert frozen["state"] == "pending"
+        assert approve_current_held_exits(service, report_day) == []
+        assert len(sdk.writes) == 2
+        return
+
+    assert frozen["state"] == "due"
+    assert frozen["exit_kind"] == ("full-close" if full else "trim-third")
+    assert int(frozen["quantity"]) == 100
+    approvals = approve_current_held_exits(service, report_day)
+    assert len(approvals) == 1
+    [second] = approvals
+    assert second["state"] == "active"
+    assert [(order["trd_side"], order["qty"]) for order in sdk.writes] == [
+        ("BUY", 100), ("SELL", 30), ("SELL", 100 if full else 30),
+    ]
+
+
 @pytest.mark.parametrize("outcome", [
     "zero", "rejected", "partial", "mismatch", "unknown", "cost",
     "complete", "unverified", "manual",
