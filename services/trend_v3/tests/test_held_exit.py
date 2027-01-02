@@ -380,7 +380,8 @@ def expand_opening_report(home, root, now):
 
 
 def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
-               shares=100, entry_price="20", expansion=None, cn_currency="CNY"):
+               shares=100, entry_price="20", expansion=None, cn_currency="CNY",
+               filled_shares=None):
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     release_dir.mkdir(parents=True)
     discipline = release_dir / "纪律.md"
@@ -420,12 +421,15 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
         test_paper_entry.approve_fixture_security(service, DAY, code, shares)
     (opening,) = sdk.writes
     assert (opening["code"], opening["qty"]) == (code, shares)
+    filled_shares = shares if filled_shares is None else filled_shares
     sdk.history = [
         {
             **opening,
             "order_id": "paper-a",
-            "order_status": "FILLED_ALL",
-            "dealt_qty": shares,
+            "order_status": (
+                "FILLED_ALL" if filled_shares == shares else "CANCELLED_PART"
+            ),
+            "dealt_qty": filled_shares,
             "dealt_avg_price": entry_price,
         }
     ]
@@ -434,8 +438,8 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
             "acc_id": 42,
             "code": code,
             "currency": currency,
-            "qty": shares,
-            "can_sell_qty": shares,
+            "qty": filled_shares,
+            "can_sell_qty": filled_shares,
             "market_val": "2100",
             "nominal_price": "21",
             "cost_price": entry_price,
@@ -498,7 +502,9 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
     clock.at += timedelta(seconds=1)
     assert call("reconcile", plan["id"]) == 0
     (receipt,) = json.loads(capsys.readouterr().out)["results"]
-    assert (receipt["state"], receipt["filled"]) == ("filled", shares)
+    assert (receipt["state"], receipt["filled"]) == (
+        "filled" if filled_shares == shares else "cancelled", filled_shares,
+    )
     return root, live, sdk, clock, call
 
 
@@ -528,6 +534,7 @@ def publish_exit_edition(
     revision="v03",
     boundary=None,
     conflicts=False,
+    unreadable_record=False,
     legacy_origin=False,
     evening_owner=None,
     prepare_only=False,
@@ -679,7 +686,10 @@ def publish_exit_edition(
                     "sha256": sha256(source.read_bytes()).hexdigest(),
                 }
                 for source in sources
-            ],
+            ] + (
+                [{"path": "held-exit-unidentified.json", "sha256": "a" * 64}]
+                if unreadable_record else []
+            ),
         },
     )
     (edition / "selection-evidence.json").unlink()
@@ -2840,6 +2850,457 @@ def test_formal_hk_stock_exit_without_broker_calendar_requires_approval():
 def cn_builtin_calendar():
     calendar = builtin_applicability(DAY)
     return calendar["targets"]["CN"], calendar["target_evidence"]["CN"]
+
+
+@pytest.mark.parametrize(("temperature", "labels", "kind", "flat"), [
+    ("温", ["开香槟", "右侧结束"], "full-close", None),
+    ("温", ["开香槟", "危险信号"], "full-close", None),
+    ("平", ["开香槟"], "full-close", True),
+    ("凉", ["开香槟"], "trim-third", None),
+    ("寒", ["开香槟"], "trim-third", None),
+    ("冻", ["开香槟"], "trim-third", None),
+    ("冻", [], None, None),
+])
+def test_stock_champagne_selection_prioritizes_full_exit(
+    tmp_path, monkeypatch, capsys, delivery_host, temperature, labels, kind, flat,
+):
+    sdk = BridgeOpenD()
+    sdk.lot = 10
+    root, live, _, clock, _ = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    clock.at += timedelta(seconds=4)
+    publish_exit_edition(
+        tmp_path, root, live, clock.at, labels, delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=cn_builtin_calendar(),
+        code="SH.699998", market="CN", instrument_id="exact-CN-699998.SH",
+        temperature=temperature,
+    )
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    directory = root / "reports/_evidence" / DAY / "v03"
+    [frozen] = report.selection["held_exits"]["rows"]
+    [row] = paper_exit.retained_exits(
+        report.projection, report.selection, report.info, directory,
+    )
+    assert row == frozen
+    assert row["state"] == ("due" if kind else "clear")
+    assert row.get("exit_kind") == kind
+    assert row.get("flat_exit") is flat
+    assert ("开香槟" in row["proof"]["labels"]) == ("开香槟" in labels)
+    missing_evidence = report.selection | {
+        "held_exits": report.selection["held_exits"] | {"records": []},
+    }
+    [pending] = paper_exit.retained_exits(
+        report.projection, missing_evidence, report.info, directory,
+    )
+    assert pending["state"] == "pending"
+    if kind == "trim-third":
+        assert paper_exit.scheduled_policy(row) is None
+        assert paper_exit.danger_authorization(
+            {}, {"action": "exit-long", "exit_kind": kind}, row, {}, None,
+        ) is None
+        for field, value in (("state", "clear"), ("exit_kind", "full-close"),
+                             ("flat_exit", True)):
+            document = report.selection["held_exits"]
+            selection = report.selection | {
+                "held_exits": document | {"rows": [frozen | {field: value}]},
+            }
+            [unverified] = paper_exit.retained_exits(
+                report.projection, selection, report.info, directory,
+            )
+            assert unverified["state"] == "pending"
+
+    if labels in (["开香槟"], ["开香槟", "危险信号"]) and temperature in {"温", "凉"}:
+        # The v1 provenance used this same original observation but only
+        # retained the full-close labels in the proof.
+        legacy = {key: value for key, value in frozen.items() if key != "exit_kind"}
+        legacy.update(
+            recorded_policy="trend-v3-held-stock-recorded/v1",
+            state="due" if "危险信号" in labels else "clear",
+            proof=frozen["proof"] | {
+                "labels": [tag for tag in labels if tag != "开香槟"],
+            },
+        )
+        document = report.selection["held_exits"]
+        selection = report.selection | {"held_exits": document | {"rows": [legacy]}}
+        assert paper_exit.retained_exits(
+            report.projection, selection, report.info, directory,
+        ) == [legacy]
+
+
+def test_stock_readback_isolates_unidentified_observation(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    root, live, _, clock, _ = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=BridgeOpenD(),
+    )
+    clock.at += timedelta(seconds=4)
+    publish_exit_edition(
+        tmp_path, root, live, clock.at, ["右侧结束"], delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=cn_builtin_calendar(),
+        unreadable_record=True, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH", temperature="温",
+    )
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    directory = root / "reports/_evidence" / DAY / "v03"
+    [row] = report.selection["held_exits"]["rows"]
+    assert (row["code"], row["state"]) == ("SH.699998", "due")
+    assert paper_exit.retained_exits(
+        report.projection, report.selection, report.info, directory,
+    ) == [row]
+
+
+@pytest.mark.parametrize(("shares", "sellable"), [(300, 100), (900, 300)])
+def test_stock_champagne_approval_uses_separate_position_and_order_sizes(
+    tmp_path, monkeypatch, capsys, delivery_host, shares, sellable,
+):
+    class LargeStockAccount(BridgeOpenD):
+        def accinfo_query(self, **params):
+            status, [balance] = super().accinfo_query(**params)
+            return status, [balance | {
+                "total_assets": str(shares * 1000),
+                "available_funds": str(shares * 1000),
+            }]
+
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=LargeStockAccount(), shares=shares,
+    )
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["开香槟"], delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=cn_builtin_calendar(),
+        code="SH.699998", market="CN", instrument_id="exact-CN-699998.SH",
+        temperature="温",
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    [exit_row] = plan["held_exits"]
+    service = held_approval_service(tmp_path, root, clock)
+    [item] = service.inspect_report(DAY)["items"]
+    assert int(item["position_quantity"]) == shares
+    assert (exit_row["state"], exit_row["quantity"], exit_row["position_quantity"]) == (
+        "due", sellable, shares,
+    )
+    assert item["direction_label"] == "1/3 止盈（平多）"
+    assert item["unit"] == "股"
+    assert item["quantity"] == sellable
+    assert "1/3 止盈（平多）" in plan["display"]
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    [frozen] = report.selection["held_exits"]["rows"]
+    [bound] = service._current(DAY)[0]["lines"]
+    from trend_v3.paper_entry import PaperEntry, card_line_key
+
+    assert PaperEntry.economic_key(bound) == PaperEntry.economic_key(
+        bound | {"session_date": "2026-11-25"},
+    )
+    next_reading = bound | {"signal_date": "2026-11-24"}
+    assert PaperEntry.economic_key(bound) != PaperEntry.economic_key(next_reading)
+    assert card_line_key(bound) != card_line_key(next_reading)
+    legacy = {key: value for key, value in bound.items() if key != "exit_kind"}
+    full = legacy | {"exit_kind": "full-close"}
+    assert PaperEntry.economic_key(legacy) == PaperEntry.economic_key(full)
+    assert card_line_key(legacy) == card_line_key(full)
+    # The whole holding can contain odd shares without sizing an odd-lot sale.
+    lot_row = frozen | {"quantity": str(shares + 99)}
+    assert paper_exit.matches_frozen_exit(
+        lot_row, bound | {"position_quantity": shares + 99},
+    )
+    assert not paper_exit.matches_frozen_exit(
+        lot_row, bound | {"position_quantity": shares + 99, "quantity": sellable + 1},
+    )
+
+    if shares == 300:
+        sdk.positions[0]["qty"] = sellable
+    elif shares == 900:
+        sdk.positions[0]["can_sell_qty"] = sellable
+    [result] = approve_current_held_exits(service)
+    assert result["reason"] == "exit_inventory_unverified"
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
+
+
+@pytest.mark.parametrize(("shares", "held", "kind", "sell"), [
+    (100, 100, "full-close", 100), (200, 200, "full-close", 200),
+    (300, 250, "full-close", 250), (300, 300, "trim-third", 100),
+])
+def test_stock_champagne_uses_full_close_when_three_lots_are_unavailable(
+    tmp_path, monkeypatch, capsys, delivery_host, shares, held, kind, sell,
+):
+    class LargeStockAccount(BridgeOpenD):
+        def accinfo_query(self, **params):
+            status, [balance] = super().accinfo_query(**params)
+            capital = str(shares * 1000)
+            return status, [
+                balance | {"total_assets": capital, "available_funds": capital},
+            ]
+
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=LargeStockAccount(),
+        shares=shares, filled_shares=held,
+    )
+    use_calendar_response(sdk, monkeypatch)
+    clock.at += timedelta(seconds=4)
+    handoff, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["开香槟"], delivery_host, monkeypatch,
+        formal_calendar_required=True, cn_calendar=cn_builtin_calendar(),
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH", temperature="温",
+    )
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    directory = root / "reports/_evidence" / DAY / "v03"
+    document = report.selection["held_exits"]
+    [row] = document["rows"]
+    assert (row["state"], row["exit_kind"], int(row["quantity"])) == ("due", kind, held)
+    assert row["proof"].get("calendar_sha256")
+    assert paper_exit.exit_reasons(row) == ["开香槟"]
+    assert paper_exit.scheduled_policy(row) is None
+    assert paper_exit.retained_exits(
+        report.projection, report.selection, report.info, directory,
+    ) == [row]
+    other_kind = "trim-third" if kind == "full-close" else "full-close"
+    for changed in ({"quantity": str(held - 1)}, {"exit_kind": other_kind}):
+        selection = report.selection | {
+            "held_exits": document | {"rows": [row | changed]},
+        }
+        [unverified] = paper_exit.retained_exits(
+            report.projection, selection, report.info, directory,
+        )
+        assert unverified["state"] == "pending"
+    assert call("plan", "--handoff", handoff) == 0
+    [line] = json.loads(capsys.readouterr().out)["lines"]
+    assert (line["exit_kind"], line["quantity"], line["signal"]) == (
+        kind, sell, "开香槟",
+    )
+    service = held_approval_service(tmp_path, root, clock)
+    current, _ = service._current(DAY)
+    [bound] = current["lines"]
+    assert paper_exit.danger_authorization(
+        current, bound, row, report.info, "test",
+    ) is None
+    [item] = service.inspect_report(DAY)["items"]
+    assert item["approve_token"]
+    expected_label = "股票平多" if kind == "full-close" else "1/3 止盈（平多）"
+    assert item["direction_label"] == expected_label
+    assert item["exit_trigger"] == "开香槟" and item["quantity"] == sell
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
+
+
+@pytest.mark.parametrize("outcome", [
+    "zero", "rejected", "partial", "mismatch", "unknown", "cost",
+    "complete", "unverified", "manual",
+])
+def test_stock_trim_origin_requires_verified_net_shares(
+    tmp_path, monkeypatch, capsys, delivery_host, outcome,
+):
+    class SmallLotAccount(BridgeOpenD):
+        def __init__(self):
+            super().__init__()
+            self.lot = 10
+
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=SmallLotAccount(),
+    )
+    clock.at += timedelta(seconds=4)
+    args = {
+        "formal_calendar_required": True, "cn_calendar": cn_builtin_calendar(),
+        "code": "SH.699998", "market": "CN",
+        "instrument_id": "exact-CN-699998.SH", "temperature": "温",
+    }
+    token, boundary = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["开香槟"], delivery_host, monkeypatch, **args,
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    service = held_approval_service(tmp_path, root, clock)
+    trim_at = clock.at.isoformat()
+
+    def submit(**order):
+        sdk.writes.append(order)
+        if outcome == "unknown":
+            raise TimeoutError("synthetic lost acknowledgement")
+        receipt = order | {
+            "order_id": f"synthetic-stock-sale-{len(sdk.writes)}",
+            "order_status": "SUBMITTED", "dealt_qty": 0,
+        }
+        sdk.history.append(receipt)
+        return 0, [receipt]
+
+    monkeypatch.setattr(sdk, "place_order", submit)
+    if outcome != "cost":
+        [first] = approve_current_held_exits(service)
+        assert first["state"] == ("unknown" if outcome == "unknown" else "active")
+        assert [(order["trd_side"], order["qty"]) for order in sdk.writes] == [
+            ("BUY", 100), ("SELL", 30),
+        ]
+        if outcome != "unknown":
+            filled = 0 if outcome in {"zero", "rejected"} else 10
+            state = "CANCELLED_PART" if filled else (
+                "SUBMIT_FAILED" if outcome == "rejected" else "CANCELLED_ALL"
+            )
+            sdk.history[-1].update(
+                order_status=state,
+                dealt_qty=filled, dealt_avg_price="22" if filled else "0",
+            )
+            if outcome == "rejected":
+                monkeypatch.setattr(
+                    sdk, "order_list_query",
+                    lambda **params: sdk.query("orders", params, [sdk.history[-1]]),
+                )
+            sdk.positions[0].update(qty=100 - filled, can_sell_qty=100 - filled)
+            if outcome == "mismatch":
+                sdk.positions[0].update(qty=91, can_sell_qty=91)
+    if outcome not in {"unknown", "zero", "rejected"}:
+        sdk.positions[0]["cost_price"] = "18"
+    clock.at += timedelta(seconds=1)
+    assert call("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    clock.at += timedelta(seconds=1)
+    if outcome == "cost":
+        assert paper_exit.stock_origins(root, clock.at) == []
+        return
+
+    # A different trigger still cannot cause a second submission while the
+    # trim is unresolved, and the full-close quantity must be the net holding.
+    revised, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["右侧结束"], delivery_host, monkeypatch,
+        revision="v04", boundary=boundary, **args,
+    )
+    report = frozen_report(root, DAY, "v04", RELEASE)
+    exits = report.selection.get("held_exits", {}).get("rows", ())
+    if outcome in {"mismatch", "unknown"}:
+        [held] = exits
+        assert held["state"] == "pending"
+        assert len(sdk.writes) == 2
+        return
+    [held] = exits
+    assert held["state"] == "due"
+    remaining = 100 if outcome in {"zero", "rejected"} else 90
+    assert int(held["quantity"]) == remaining
+    reductions = held["origin"].get("prior_exits", {})
+    if remaining == 90:
+        [reduction] = reductions.values()
+        assert (reduction["quantity"], reduction["notional"]) == (10, "220")
+        assert held["origin"]["average_entry"] == "20"
+    else:
+        assert not reductions
+    assert call("plan", "--handoff", revised) == 0
+    revised_plan = json.loads(capsys.readouterr().out)
+    [line] = revised_plan["lines"]
+    assert line["quantity"] == remaining
+    assert line["exit_kind"] == "full-close"
+    if outcome in {"zero", "rejected", "partial"}:
+        return
+    from trend_v3.kelly_report import (
+        _gross_held_exits,
+        completed_held_exits,
+        standalone_completed_exits,
+    )
+
+    assert _gross_held_exits(root, clock.at) == []
+    clock.at += timedelta(seconds=1)
+    close_at = clock.at.isoformat()
+    if outcome != "manual":
+        [final_sale] = approve_current_held_exits(service)
+        assert final_sale["state"] == "active"
+        assert (sdk.writes[-1]["trd_side"], sdk.writes[-1]["qty"]) == ("SELL", 90)
+        sdk.history[-1].update(
+            order_status="FILLED_ALL", dealt_qty=90, dealt_avg_price="21",
+        )
+    sdk.positions.clear()
+    clock.at += timedelta(seconds=1)
+    assert call("reconcile", revised_plan["id"]) == 0
+    if outcome == "manual":
+        assert paper_exit.stock_origins(root, clock.at) == []
+        assert _gross_held_exits(root, clock.at) == []
+        return
+
+    def verified_round():
+        [sample] = _gross_held_exits(root, clock.at)
+        assert (sample["quantity"], sample["base"], sample["net"]) == (100, 2000, 110)
+        [closed] = completed_held_exits(root, report.selection, clock.at).values()
+        [standalone] = standalone_completed_exits(root, DAY, clock.at).values()
+        assert (closed["filled"], standalone["filled"]) == (90, 90)
+
+    verified_round()
+    if outcome == "complete":
+        receipts = tmp_path / "stock-trim-receipts"
+        receipts.mkdir(mode=0o700)
+        export = private_input(
+            receipts, "original.json", {"fixture": "synthetic broker"},
+        )
+        ledger = root / "kelly-paper/paper-kelly.sqlite"
+        ledger.parent.mkdir(mode=0o700)
+        cli_args = [
+            "--root", str(root), "--date", DAY, "--revision", "v02",
+            "--release", RELEASE, "--execution-db", str(service.database),
+            "--ledger", str(ledger),
+        ]
+        kelly_paper.main(["init", *cli_args])
+        assert ledger.is_file()
+        identity = {"account_id": "42", "account_market": "CN",
+                    "currency": "CNY", "code": "SH.699998"}
+        opening = order("paper-a", "buy", 100, 100, 2000, [
+            deal("buy-fill", f"{DAY}T09:30:01+08:00", 100, 20),
+        ], **identity)
+        trim = order("synthetic-stock-sale-2", "sell", 30, 10, 220, [
+            deal("trim-fill", trim_at, 10, 22),
+        ], **(identity | {"state": "cancelled"}))
+        close_order = order("synthetic-stock-sale-3", "sell", 90, 90, 1890, [
+            deal("close-fill", close_at, 90, 21),
+        ], **identity)
+
+        def reference(path):
+            return {"file": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+
+        for closing_round in (False, True):
+            orders = [opening, trim, close_order] if closing_round else [opening, trim]
+            settlements = [{
+                "opening_order_id": "paper-a", "broker": "Futu",
+                "environment": "SIMULATE", "account_id": "42", "account_market": "CN",
+                "currency": "CNY", "confirmed_at": clock.at.isoformat(),
+                "fees": {row["order_id"]: "1" for row in orders},
+            }] if closing_round else []
+            document = private_input(receipts, "normalized.json", {
+                "schema": "trend-v3-kelly-document-v1", "source": "broker_export",
+                "original": reference(export), "orders": orders,
+                "settlements": settlements,
+            })
+            proof = reference(document)
+            bindings = [{
+                "order_id": row["order_id"], "proof": proof,
+                "attempt": write["remark"],
+                **({"opening_order_id": "paper-a"} if row["side"] == "sell" else {}),
+            } for row, write in zip(orders, sdk.writes[:len(orders)], strict=True)]
+            manifest = private_input(receipts, "manifest.json", {
+                "schema": "trend-v3-kelly-receipts-v1", "orders": bindings,
+                "settlements": [
+                    {"opening_order_id": "paper-a", "proof": proof} for _ in settlements
+                ],
+            })
+            capsys.readouterr()
+            kelly_paper.main(["sync", *cli_args, "--receipts", str(manifest)])
+            stats = json.loads(capsys.readouterr().out)["kelly"]
+            assert stats["confirmed_samples"] == int(closing_round)
+            if not closing_round:
+                assert stats["open_rounds"] == 1
+                with closing(sqlite3.connect(ledger)) as db:
+                    assert not db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='held_exit_rounds'",
+                    ).fetchone()
+        with closing(sqlite3.connect(ledger)) as db:
+            bindings = db.execute(
+                "SELECT exit_attempt FROM held_exit_rounds",
+            ).fetchall()
+            assert bindings == [
+                (sdk.writes[-1]["remark"],),
+            ]
+            assert db.execute("SELECT net_pnl, return_base FROM rounds").fetchall() == [
+                ("107", "2000"),
+            ]
+    if outcome == "unverified":
+        token, = reductions
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM exit_receipts WHERE token=?", (token,))
+        assert _gross_held_exits(root, clock.at) == []
+        assert standalone_completed_exits(root, DAY, clock.at) == {}
 
 
 @pytest.mark.parametrize("case", [

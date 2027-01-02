@@ -323,9 +323,15 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             continue
         if line.get("action") == "exit-long":
             sellable = "待核" if line["sellable"] is None else f'{line["sellable"]} 股'
+            operation = (
+                f'1/3 止盈（平多） | 数量 {line["quantity"]} 股 | '
+                f'在仓 {line["position_quantity"]} 股'
+                if line.get("exit_kind") == "trim-third"
+                else f'平多 | 全量 {line["quantity"]} 股'
+            )
             approvals[line["item"]] = (
                 f"第{number}项 | {line['item']} | {line['code']} | "
-                f"{line['signal']} 平多 | 全量 {line['quantity']} 股 | "
+                f"{line['signal']} {operation} | "
                 f"可卖 {sellable} | 市价卖出 "
                 f"{line['opens_at']} {line['timezone']}"
             )

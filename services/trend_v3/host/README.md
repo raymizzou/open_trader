@@ -456,7 +456,12 @@ be at least 16:10 for a full session or 12:10 for a half day.
 
 Submit each instrument in a separate `held` call. Continue after an observation
 rejection, subject to the existing login and security stop rules. Publisher
-compares verified readings with the last published facts. US stocks and inverse
+compares verified readings with the last published facts. For an attributed
+A-share or Hong Kong stock long, 「开香槟」 creates an exit item for approval
+when no full-close signal is present. Holdings of at least three lots take
+profit on one third, rounded down to whole lots. Smaller holdings close in
+full. The take-profit signal can lead to one order per data date. Kelly counts
+the cumulative sales when the program closes the round. US stocks and inverse
 ETF holdings remain pending.
 
 For authorized Mini activation, confirm the Mac's launchd local calendar zone

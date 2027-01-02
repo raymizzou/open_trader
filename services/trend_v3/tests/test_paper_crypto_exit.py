@@ -95,6 +95,7 @@ def open_crypto(
     btc=True,
     eth=True,
     partial=None,
+    eth_partial_rules=True,
     sdk=None,
     start_at=None,
 ):
@@ -124,7 +125,7 @@ def open_crypto(
     if partial is not None:
         symbol, quantity, cost = partial
         fills[symbol] = (fills[symbol][0], quantity, cost)
-        if symbol == "ETHUSDT":
+        if symbol == "ETHUSDT" and eth_partial_rules:
             http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"][1] = market_rules(
                 "ETH",
                 "0.0001",
@@ -1965,9 +1966,9 @@ def test_dust_guard_skips_one_third_trim_below_min_qty_without_closing_round(
     monkeypatch,
     capsys,
 ):
-    for short, symbol, raw, quantity, cost, trim, full, temp in (
-        (False, "BTCUSDT", "BTC-USD", "0.0002", "20.4", "开香槟", "危险信号", "热"),
-        (True, "ETHUSDT", "ETH", "0.002", "6", "上天台", "反抽警报", "寒"),
+    for short, symbol, raw, quantity, cost, trim, temp in (
+        (False, "BTCUSDT", "BTC-USD", "0.0002", "20.4", "开香槟", "热"),
+        (True, "ETHUSDT", "ETH", "0.002", "6", "上天台", "寒"),
     ):
         home = tmp_path / symbol
         home.mkdir()
@@ -1978,6 +1979,7 @@ def test_dust_guard_skips_one_third_trim_below_min_qty_without_closing_round(
             btc=not short,
             eth=short,
             partial=(symbol, quantity, cost),
+            eth_partial_rules=False,
         )
         code = f"CC.{symbol}"
         opened.clock.at = NOW + timedelta(minutes=3)
@@ -1988,37 +1990,64 @@ def test_dust_guard_skips_one_third_trim_below_min_qty_without_closing_round(
             "labels": [trim],
             "temperature": temp,
         }
-        skipped, info, _ = plan_exit_edition(home, opened, capsys, "v03", [observation])
-        assert skipped["lines"] == []
-        assert binance_writes(opened.http) == []
-        [row] = skipped["held_exits"]
-        assert (row["state"], row["reason"], row["position_quantity"]) == (
-            "skipped",
-            "exit_trim_below_minimum_size",
-            quantity,
+        closing, info, cli = plan_exit_edition(
+            home, opened, capsys, "v03", [observation],
         )
-        assert {"code": code, "reason": "exit_trim_below_minimum_size"} in skipped[
-            "skipped"
-        ]
-        assert skipped["execution"] == "no_actionable_candidates"
-        assert f"{code} | 已跳过（碎单保护） | {trim}" in skipped["display"]
+        [line] = closing["lines"]
+        assert (line["exit_kind"], line["quantity"], line["signal"]) == (
+            "full-close", quantity, trim,
+        )
+        assert binance_writes(opened.http) == []
+        [row] = closing["held_exits"]
+        assert (row["state"], row["exit_kind"], row["position_quantity"]) == (
+            "due", "full-close", quantity,
+        )
         html = verified_display(opened.root, info).decode()
-        assert "已跳过（碎单保护）" in html
+        assert trim in html and "已跳过（碎单保护）" not in html
         assert "已平仓" not in html
         position = position_bodies(opened.database)[code]
         assert position["quantity"] == ("-" if short else "") + quantity
         assert position["flat_attempts"] == {}
 
-        opened.clock.at += timedelta(minutes=1)
-        closing, _, cli = plan_exit_edition(
-            home, opened, capsys, "v04", [observation | {"labels": [full]}]
-        )
+        report_day, revision = info["report_date"], info["revision"]
+        report = frozen_report(opened.root, report_day, revision, RELEASE)
+        directory = opened.root / "reports/_evidence" / report_day / revision
+        document = report.selection["held_exits"]
+        [frozen] = document["rows"]
+        assert frozen["exit_kind"] == "full-close" and scheduled_policy(frozen) is None
+        prior = frozen | {
+            "recorded_policy": "trend-v3-held-crypto-recorded/v1",
+            "exit_kind": "trim-third",
+        }
+        selected = report.selection | {"held_exits": document | {"rows": [prior]}}
+        assert retained_exits(
+            report.projection, selected, report.info, directory,
+        ) == [prior]
         order = approve_exit_edition(
             home, opened, capsys, closing, cli, order_id=62108, remaining="0"
         )
         assert order["quantity"] == quantity
         position = position_bodies(opened.database)[code]
         assert (position["quantity"], position["attribution_verified"]) == ("0", True)
+
+
+def test_crypto_planning_keeps_skip_for_minimum_above_the_step(
+    tmp_path, monkeypatch, capsys,
+):
+    opened = open_crypto(
+        tmp_path, monkeypatch, capsys, btc=False, partial=("ETHUSDT", "0.002", "6"),
+    )
+    opened.clock.at = NOW + timedelta(minutes=3)
+    opened.http.calls.clear()
+    plan, _, _ = plan_exit_edition(tmp_path, opened, capsys, "v03", [{
+        "code": "CC.ETHUSDT", "instrument_id": opened.instruments["ETH"],
+        "labels": ["上天台"], "temperature": "寒",
+    }])
+    assert plan["lines"] == [] and binance_writes(opened.http) == []
+    [row] = plan["held_exits"]
+    assert (row["state"], row["reason"], row["position_quantity"]) == (
+        "skipped", "exit_trim_below_minimum_size", "0.002",
+    )
 
 
 def btc_exit_observation(opened, label="开香槟"):

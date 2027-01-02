@@ -47,7 +47,9 @@ SCHEMA = "trend-v3-held-exits/v1"
 CAPTURED_SCHEMA = "trend-v3-held-exits/v2"
 RECORDED_SCHEMA = "trend-v3-held-exits/v3"
 RECORDED_POLICY = "trend-v3-held-stock-recorded/v1"
+STOCK_TRIM_POLICY = "trend-v3-held-stock-recorded/v2"
 CRYPTO_RECORDED_POLICY = "trend-v3-held-crypto-recorded/v1"
+CRYPTO_SMALL_CLOSE_POLICY = "trend-v3-held-crypto-recorded/v2"
 HK_INVERSE_RECORDED_POLICY = "trend-v3-held-hk-inverse-recorded/v1"
 EXIT_ACTIONS = ("exit-long", "exit-short")
 RECORDED_FLAT_REASON = "当期个股温度为平"
@@ -264,7 +266,12 @@ def _observations(
                     "observed_at": timestamp.isoformat(),
                     "labels": [
                         tag
-                        for tag in (CRYPTO_LABELS if crypto else LABELS)
+                        for tag in (
+                            CRYPTO_LABELS if crypto else
+                            (*LABELS, CRYPTO_LONG_TRIM_LABEL) if (
+                                not inverse_capture and calendar_market in {"CN", "HK"}
+                            ) else LABELS
+                        )
                         if tag in labels
                     ],
                     "source": path,
@@ -316,7 +323,7 @@ def _plan_report(root, evidence, plan):
     return frozen_report(root, date, revision, info["source"]["commit"])
 
 
-def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff):
+def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff, store):
     from .kelly_paper_source import authorized_attempt
 
     attempt, line, scope, earliest = authorized_attempt(token, snapshot)
@@ -327,13 +334,14 @@ def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff):
     kind = line.get("exit_kind")
     valid_reduction = (
         kind == "trim-third" and attempt["state"] in {"filled", "cancelled"}
-        or kind == "full-close" and attempt["state"] == "cancelled"
+        or kind == "full-close" and line.get("product") == "crypto"
+        and attempt["state"] == "cancelled"
         and filled is not None and requested is not None and filled < requested
     )
     if (
-        line.get("action") != f"exit-{row['direction']}"
+        line.get("action") != f"exit-{row.get('direction', 'long')}"
         or not valid_reduction
-        or line["position_key"] != row["position"]
+        or line["position_key"] != row.get("position", row.get("position_key"))
         or line["origin"]["attempt"] != opening_token
         or scope != line["origin"]["account_scope"]
         or settled is None or not earliest <= settled <= cutoff
@@ -344,6 +352,21 @@ def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff):
         )
     ):
         raise ValueError("prior exit attribution is unverified")
+    if line["product"] == "stock":
+        from .paper_store import exit_receipt
+
+        receipt = exit_receipt(store, token, cutoff)
+        if (
+            requested is None or requested != quantity_decimal(line["quantity"])
+            or filled > requested
+            or (filled == requested) != (attempt["state"] == "filled")
+            or not receipt
+        ) or (
+            receipt["order_id"], receipt["state"],
+            quantity_decimal(receipt["quantity"]),
+            quantity_decimal(receipt["filled"]), decimal(receipt["filled_notional"]),
+        ) != (attempt["order_id"], attempt["state"], requested, filled, notional):
+            raise ValueError("prior stock exit receipt is unverified")
     return {
         "plan": attempt["plan"], "order": attempt["order_id"],
         "quantity": quantity_value(filled), "notional": str(notional),
@@ -385,7 +408,7 @@ def _opening_fill_chain(openings, load_plan):
     return True
 
 
-def stock_origins(root, cutoff, *, flat_candidates=()):
+def stock_origins(root, cutoff, *, flat_candidates=(), execution=None):
     """Recover only single attributed economic origins from official execution."""
     from .kelly_paper_source import (
         authorized_attempt,
@@ -402,12 +425,15 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
     if not database.exists():
         return []
     results = []
-    with read_execution(database) as (db, schema):
+    reader = (
+        nullcontext(execution) if execution is not None else read_execution(database)
+    )
+    with reader as (db, schema):
         if not has_position_history(schema):
             return []
         positions = _open_positions(db, cutoff, include_unvalued=True)
         attempts_by_position = _position_attempts(
-            db, positions, cutoff, include_unreconciled_crypto=True,
+            db, positions, cutoff, include_unreconciled_reductions=True,
         )
         for key, attempts in attempts_by_position.items():
             position_at, position = positions[key]
@@ -425,6 +451,10 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             ):
                 continue
             direction = "long" if quantity > 0 else "short"
+            stock = (
+                position["product"] == "stock"
+                and position["market"] in {"CN", "SH", "SZ", "HK"}
+            )
             row = {
                 "position": key,
                 "code": position["code"],
@@ -438,11 +468,12 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             if inverse:
                 row.update(product="etf", direction=direction, currency="HKD")
             results.append(row)
-            if (crypto or inverse) and position.get("attribution_verified") is not True:
+            if ((crypto or inverse or stock and position.get("take_profit_attempts"))
+                    and position.get("attribution_verified") is not True):
                 continue
             try:
                 opening_attempts, exit_attempts = attempts, []
-                if crypto:
+                if crypto or stock:
                     opening_attempts = []
                     for token, plan in attempts:
                         attempt = db.execute(
@@ -527,7 +558,7 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                     )
                 average = decimal(position["average_entry"])
                 prior_exits = {}
-                if crypto:
+                if crypto or exit_attempts:
                     for token, exit_plan in exit_attempts:
                         prior_report = _plan_report(root, evidence, exit_plan)
                         prior_snapshot = report_execution(db, schema, prior_report)
@@ -538,6 +569,7 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                             row,
                             opening["token"],
                             position_at,
+                            db,
                         )
                     open_total = decimal_sum(
                         quantity_decimal(fill["quantity"])
@@ -552,8 +584,11 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                         remaining <= 0
                         or remaining != quantity.copy_abs()
                         or average is None
-                        or not _average_entry_matches(
-                            total_cost / open_total, average, line
+                        or (
+                            not _average_entry_matches(
+                                total_cost / open_total, average, line,
+                            )
+                            if crypto else total_cost / open_total != average
                         )
                     ):
                         continue
@@ -760,7 +795,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
         )
         with reader as (db, schema):
             snapshot = report_execution(db, schema, report)
-            if crypto:
+            if crypto or origin.get("prior_exits"):
                 for token, trim in origin.get("prior_exits", {}).items():
                     (raw,) = db.execute(
                         "SELECT body FROM plans WHERE id=?", (trim["plan"],)
@@ -774,6 +809,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
                         row,
                         origin["attempt"],
                         cutoff,
+                        db,
                     ):
                         return False
         first, line, scope, _ = authorized_attempt(origin["attempt"], snapshot)
@@ -839,12 +875,21 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
             ):
                 return False
             opening_times.append(settled)
-        if crypto:
+        recorded_stock = row.get("recorded_policy") == STOCK_TRIM_POLICY
+        if recorded_stock and (
+            instant(row["proof"]["observed_at"]) < max(opening_times)
+            or origin["lot"] != line["lot"]
+        ):
+            return False
+        if crypto or recorded_stock or origin.get("prior_exits"):
             from .paper_risk import decimal_difference, decimal_sum
 
             trims = origin.get("prior_exits", {})
             if (
-                instant(origin["opened_at"]) != max(opening_times)
+                (
+                    (crypto or trims or "opened_at" in origin)
+                    and instant(origin.get("opened_at")) != max(opening_times)
+                )
                 or _has_trim(trims) != (origin.get("take_profit_triggered") is True)
                 or (
                     trims
@@ -862,6 +907,11 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
                     decimal_sum(
                         quantity_decimal(trim["quantity"]) for trim in trims.values()
                     ),
+                )
+                or not crypto and (
+                    decimal(origin["average_entry"])
+                    != sum(decimal(fill["notional"]) for fill in fills.values())
+                    / sum(quantity_decimal(fill["quantity"]) for fill in fills.values())
                 )
             ):
                 return False
@@ -890,8 +940,9 @@ def exit_reasons(row):
     labels = row["proof"]["labels"]
     if row.get("product") == "crypto":
         long = row["direction"] == "long"
+        trim = CRYPTO_LONG_TRIM_LABEL if long else CRYPTO_SHORT_TRIM_LABEL
         if row.get("exit_kind") == "trim-third":
-            return [CRYPTO_LONG_TRIM_LABEL if long else CRYPTO_SHORT_TRIM_LABEL]
+            return [trim]
         if row.get("exit_kind") == "full-close":
             triggers = CRYPTO_LONG_FULL_LABELS if long else CRYPTO_SHORT_FULL_LABELS
             reasons = [tag for tag in triggers if tag in labels]
@@ -900,8 +951,18 @@ def exit_reasons(row):
                     "当期温度为平" if row["proof"].get("temperature") == "平"
                     else "当期温度离开右侧" if long else "当期温度离开左侧"
                 )
+            if not reasons and row.get("recorded_policy") == CRYPTO_SMALL_CLOSE_POLICY:
+                return [trim] if trim in labels else []
             return reasons
         return labels
+    if row.get("recorded_policy") == STOCK_TRIM_POLICY:
+        full_reasons = [label for label in labels if label in LABELS]
+        if (
+            not full_reasons and not row.get("flat_exit")
+            and CRYPTO_LONG_TRIM_LABEL in labels
+        ):
+            return [CRYPTO_LONG_TRIM_LABEL]
+        labels = full_reasons
     if row.get("flat_exit"):
         if row.get("product") == "etf":
             return [*labels, "当期标的温度为平"]
@@ -910,6 +971,23 @@ def exit_reasons(row):
             RECORDED_FLAT_REASON if row.get("recorded_policy") else FLAT_REASON,
         ]
     return labels
+
+
+def _trimmed_on_data_day(row):
+    return any(
+        previous["exit_kind"] == "trim-third"
+        and previous["signal_date"] == row["proof"]["data_date"]
+        for previous in row["origin"].get("prior_exits", {}).values()
+    )
+
+
+def _take_profit_kind(row, step):
+    position = quantity_decimal(row.get("quantity"))
+    step = quantity_decimal(step)
+    if position is None or position <= 0 or step is None or step <= 0:
+        return None
+    quantity = _exit_order_quantity(position, step, "trim-third")
+    return "trim-third" if quantity else "full-close"
 
 
 def _crypto_exit_state(row):
@@ -927,32 +1005,49 @@ def _crypto_exit_state(row):
             "exit_kind": "full-close",
             **({"flat_exit": True} if temp_exit else {}),
         }
-    if trim in proof["labels"] and not any(
-        previous["exit_kind"] == "trim-third"
-        and previous["signal_date"] == proof["data_date"]
-        for previous in row["origin"].get("prior_exits", {}).values()
-    ):
-        return {"state": "due", "action": action, "exit_kind": "trim-third"}
+    if trim in proof["labels"] and not _trimmed_on_data_day(row):
+        kind = (
+            _take_profit_kind(row, row["origin"].get("step_size"))
+            if row.get("recorded_policy") == CRYPTO_SMALL_CLOSE_POLICY else "trim-third"
+        )
+        if kind is None:
+            return {"state": "pending"}
+        return {"state": "due", "action": action, "exit_kind": kind}
+    return {"state": "clear"}
+
+
+def _stock_exit_state(row):
+    proof = row["proof"]
+    if proof.get("temperature") == "平":
+        return {"state": "due", "exit_kind": "full-close", "flat_exit": True}
+    if any(label in LABELS for label in proof["labels"]):
+        return {"state": "due", "exit_kind": "full-close"}
+    if CRYPTO_LONG_TRIM_LABEL in proof["labels"] and not _trimmed_on_data_day(row):
+        if kind := _take_profit_kind(row, row["origin"].get("lot")):
+            return {"state": "due", "exit_kind": kind}
+        return {"state": "pending"}
     return {"state": "clear"}
 
 
 def scheduled_policy(row):
+    policy = row.get("recorded_policy")
     if (
         row.get("product") in {"crypto", "etf"}
-        or row.get("recorded_policy") == CRYPTO_RECORDED_POLICY
+        or policy in {CRYPTO_RECORDED_POLICY, CRYPTO_SMALL_CLOSE_POLICY}
+        or row.get("exit_kind") == "trim-third"
     ):
         return None
     calendar_required = row["market"] in {"CN", "SH", "SZ"} or (
-        row["market"] == "HK" and row.get("recorded_policy") == RECORDED_POLICY
+        row["market"] == "HK" and policy in {RECORDED_POLICY, STOCK_TRIM_POLICY}
     )
     if calendar_required and not row["proof"].get("calendar_sha256"):
         return None
-    if row.get("recorded_policy") == RECORDED_POLICY:
+    if policy in {RECORDED_POLICY, STOCK_TRIM_POLICY}:
         if (
             any(label in LABELS for label in row["proof"]["labels"])
             or row["proof"].get("temperature") == "平"
         ):
-            return RECORDED_POLICY
+            return policy
         return None
     if "危险信号" in row["proof"]["labels"]:
         return "trend-v3-held-stock-danger/v1"
@@ -1073,9 +1168,11 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         ):
             row["proof"] = values[0]
             if crypto:
-                row.update(
-                    recorded_policy=CRYPTO_RECORDED_POLICY, **_crypto_exit_state(row)
-                )
+                row["recorded_policy"] = CRYPTO_SMALL_CLOSE_POLICY
+                row.update(_crypto_exit_state(row))
+                continue
+            if not inverse and market in {"CN", "HK"}:
+                row.update(recorded_policy=STOCK_TRIM_POLICY, **_stock_exit_state(row))
                 continue
             row["recorded_policy"] = (
                 HK_INVERSE_RECORDED_POLICY if inverse else RECORDED_POLICY
@@ -1124,7 +1221,10 @@ def retained_exits(report, selection, info, directory, *, execution=None):
     if not references:
         return [
             row | {"state": "pending"}
-            if recorded and (row["state"] == "due" or row.get("product") == "crypto")
+            if recorded and (
+                row["state"] == "due" or row.get("product") == "crypto"
+                or row.get("recorded_policy") == STOCK_TRIM_POLICY
+            )
             else row
             for row in rows
         ]
@@ -1149,7 +1249,9 @@ def retained_exits(report, selection, info, directory, *, execution=None):
                     not recorded
                     or not complete
                     or key in unverified
-                    or row.get("recorded_policy") != CRYPTO_RECORDED_POLICY
+                    or row.get("recorded_policy") not in {
+                        CRYPTO_RECORDED_POLICY, CRYPTO_SMALL_CLOSE_POLICY,
+                    }
                     or not isinstance(proof, dict)
                     or observed.get(key) != [proof]
                     or not retained_right_side(
@@ -1198,7 +1300,32 @@ def retained_exits(report, selection, info, directory, *, execution=None):
                     row = row | {"state": "pending"}
             result.append(row)
             continue
-        if row["state"] == "due" and observed.get(key) != [row["proof"]]:
+        readings = observed.get(key, ())
+        if row.get("recorded_policy") == STOCK_TRIM_POLICY:
+            if row["state"] != "pending" and (
+                not recorded or key in unverified
+                or row["market"] not in {"CN", "SH", "SZ", "HK"}
+                or readings != [row.get("proof")]
+                or not _usable_exit_proof(row.get("proof"))
+                or not retained_right_side(
+                    directory.parents[3], row, cutoff,
+                    recorded=True, execution=execution,
+                )
+            ):
+                row = row | {"state": "pending"}
+            elif row["state"] != "pending":
+                expected = _stock_exit_state(row)
+                if any(row.get(field) != expected.get(field)
+                       for field in ("state", "exit_kind", "flat_exit")):
+                    row = row | {"state": "pending"}
+            result.append(row)
+            continue
+        legacy_readings = [
+            value | {"labels": [label for label in value["labels"] if label in LABELS]}
+            if value is not None else None
+            for value in readings
+        ]
+        if row["state"] == "due" and legacy_readings != [row["proof"]]:
             row = row | {"state": "pending"}
         elif recorded:
             if (
@@ -1248,13 +1375,32 @@ def matches_frozen_exit(row, line):
             )
         ):
             return False
-        expected = _crypto_order_quantity(position, step, row["exit_kind"])
+        expected = _exit_order_quantity(position, step, row["exit_kind"])
         size_matches = (
             expected >= minimum
             and expected == quantity_decimal(line["quantity"])
             and not trim_below_minimum(row["exit_kind"], position, expected, minimum)
         )
+    elif row.get("recorded_policy") == STOCK_TRIM_POLICY:
+        position = quantity_decimal(row["quantity"])
+        lot = row["origin"]["lot"]
+        kind = row.get("exit_kind")
+        if (
+            line.get("product") != "stock" or line.get("direction") != "long"
+            or line.get("action") != "exit-long" or line.get("order_type") != "MARKET"
+            or kind not in {"full-close", "trim-third"} or line.get("exit_kind") != kind
+            or position is None or not 0 < position == int(position)
+            or type(lot) is not int or lot <= 0 or line.get("lot") != lot
+            or quantity_decimal(line.get("position_quantity", line["quantity"]))
+            != position
+            or kind == "trim-third" and "position_quantity" not in line
+        ):
+            return False
+        expected = _exit_order_quantity(position, Decimal(lot), kind)
+        size_matches = 0 < expected == line["quantity"]
     else:
+        if line.get("exit_kind") == "trim-third":
+            return False
         size_matches = decimal(row["quantity"]) == line["quantity"]
         if row.get("product") == "etf":
             inverse = hk_inverse_order(row)
@@ -1282,6 +1428,7 @@ def danger_authorization(plan, line, row, info, launch):
     """Identity of the policy decision, derived solely from frozen evidence."""
     if (
         row["state"] != "due"
+        or line.get("exit_kind") == "trim-third"
         or line.get("action") != "exit-long"
         or line["direction"] != "long"
         or line["product"] != "stock"
@@ -1404,10 +1551,20 @@ def public_exits(rows, *, include_position=False):
                 ) else []
             ),
             "quantity": (
-                row.get("order_quantity") if row.get("product") == "crypto"
+                row.get("order_quantity") if (
+                    row.get("product") == "crypto"
+                    or row.get("exit_kind") == "trim-third"
+                )
                 else row.get("quantity")
             ) if row["state"] == "due" else None,
             **({"reason": row["reason"]} if "reason" in row else {}),
+            **({
+                "exit_kind": "trim-third",
+                "position_quantity": quantity_value(position),
+            } if row.get("recorded_policy") == STOCK_TRIM_POLICY
+                 and row.get("exit_kind") == "trim-third"
+                 and (position := quantity_decimal(row.get("quantity"))) is not None
+                 else {}),
             **({
                 "product": "crypto", "currency": "USDT", "direction": row["direction"],
                 "position_quantity": row.get("quantity"),
@@ -1432,7 +1589,7 @@ def plan_exit_line(broker, row, report_day, now, *, report_version=None):
     return _security_exit_line(broker, row, report_day, now), None
 
 
-def _crypto_order_quantity(position, step, kind):
+def _exit_order_quantity(position, step, kind):
     from .paper_risk import decimal_product, step_count
 
     if kind == "trim-third":
@@ -1515,7 +1672,7 @@ def _crypto_exit_line(broker, row, report_day, now, *, report_version=None):
             or not is_step_multiple(position, step)
         ):
             return None, None
-        quantity = _crypto_order_quantity(position, step, kind)
+        quantity = _exit_order_quantity(position, step, kind)
         if trim_below_minimum(kind, position, quantity, minimum):
             return None, TRIM_BELOW_MINIMUM
         if quantity < minimum or (maximum and quantity > maximum):
@@ -1623,13 +1780,18 @@ def _security_exit_line(broker, row, report_day, now):
             now,
             bridge=True,
         )
-        quantity = decimal(row["quantity"])
+        position = decimal(row["quantity"])
         if (
-            quantity is None
-            or not 0 < quantity == int(quantity)
+            position is None
+            or not 0 < position == int(position)
             or lot != origin["lot"]
         ):
             return None
+        kind = (
+            row.get("exit_kind") if row.get("recorded_policy") == STOCK_TRIM_POLICY
+            else None
+        )
+        quantity = _exit_order_quantity(position, Decimal(lot), kind)
         line = {
             "item": fingerprint(
                 ["exit-long", row["position"], origin["attempt"], report_day]
@@ -1659,19 +1821,22 @@ def _security_exit_line(broker, row, report_day, now):
             "origin": origin,
             "position_key": row["position"],
             **({"flat_exit": True} if row.get("flat_exit") else {}),
+            **({"exit_kind": kind} if kind else {}),
+            **({"position_quantity": int(position)} if kind == "trim-third" else {}),
         }
         if inverse:
             line.update(inverse_factor=inverse.factor, group=origin["group"])
         available, _ = broker.exit_inventory(line)
         line["sellable"] = available
-        if available == quantity:
+        if available == position:
             return line
         if (
             now < instant(session["opens_at"])
             and (
                 scheduled_policy(row) is not None
                 or (
-                    row.get("recorded_policy") == RECORDED_POLICY and product == "stock"
+                    row.get("recorded_policy") in {RECORDED_POLICY, STOCK_TRIM_POLICY}
+                    and product == "stock"
                 )
             )
         ):
@@ -1733,7 +1898,7 @@ def same_round_available(store, line, *, reservation=None):
     if not position:
         return False
     position = strict_json(position["body"])
-    expected = line["quantity"]
+    expected = line.get("position_quantity", line["quantity"])
     crypto = line.get("product") == "crypto"
     if crypto:
         expected = quantity_decimal(line["position_quantity"])
@@ -1751,11 +1916,7 @@ def same_round_available(store, line, *, reservation=None):
         or decimal(position["average_entry"]) != decimal(origin["average_entry"])
     ):
         return False
-    fills = (
-        origin["open_fills"] | origin.get("prior_exits", {})
-        if crypto
-        else origin["open_fills"]
-    )
+    fills = origin["open_fills"] | origin.get("prior_exits", {})
     openings = []
     for token, fill in fills.items():
         attempt = store.execute(
@@ -1770,7 +1931,7 @@ def same_round_available(store, line, *, reservation=None):
             or decimal(attempt["filled_notional"]) != decimal(fill["notional"])
             or position["flat_attempts"].get(token, 0)
             or (
-                crypto and "reconciled" in fill
+                "reconciled" in fill
                 and instant(attempt["reconciled"]) != instant(fill["reconciled"])
             )
         ):
@@ -1792,7 +1953,7 @@ def same_round_available(store, line, *, reservation=None):
                           OR (state IN ('cancelled', 'rejected')
                               AND reconciled IS NULL)))
            )""",
-        (reservation or "", crypto),
+        (reservation or "", crypto or "exit_kind" in line),
     ):
         plan = strict_json(attempt["body"])
         (other,) = [item for item in plan["lines"] if item["item"] == attempt["item"]]
@@ -1815,9 +1976,12 @@ def same_round_available(store, line, *, reservation=None):
         if key != line["position_key"]:
             continue
         if attempt["state"] in {"active", "unknown"} or (
-            crypto and _unresolved_crypto_attempt(attempt)
+            (crypto or other.get("exit_kind") == "trim-third")
+            and _unresolved_crypto_attempt(attempt)
         ):
             return False
+        if not crypto and not quantity_decimal(attempt["filled"]):
+            continue
         token = attempt["token"]
         watermarked = quantity_decimal(position["flat_attempts"].get(token, 0))
         if token not in fills:

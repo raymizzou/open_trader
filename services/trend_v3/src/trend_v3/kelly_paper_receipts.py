@@ -800,10 +800,9 @@ def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root
             closes = [
                 link for link in links
                 if not (
-                    link[1].get("product") == "crypto" and (
-                        link[1].get("exit_kind") == "trim-third"
-                        or link[0]["state"] == "cancelled" and link[4] is None
-                    )
+                    link[1].get("exit_kind") == "trim-third"
+                    or link[1].get("product") == "crypto"
+                    and link[0]["state"] == "cancelled" and link[4] is None
                 )
             ]
             if len(closes) > 1:

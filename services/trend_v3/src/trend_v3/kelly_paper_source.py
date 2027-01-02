@@ -386,7 +386,12 @@ def held_exit_attempts(db, schemas, root, opening, tokens, *, crypto_history=Non
                 history=crypto_history.get(line["position_key"], ())
                 if crypto_history is not None else None,
             )
-        elif has_position_history(schemas) and line.get("product") != "crypto":
+        elif (
+            has_position_history(schemas) and line.get("product") != "crypto"
+            and line.get("exit_kind") != "trim-third"
+        ):
+            origin = line["origin"]
+            earlier_fills = origin["open_fills"] | origin.get("prior_exits", {})
             values = []
             for position in db.execute(
                 "SELECT body FROM position_history WHERE identity=?",
@@ -403,7 +408,7 @@ def held_exit_attempts(db, schemas, root, opening, tokens, *, crypto_history=Non
                     and all(
                         quantity_decimal(watermarks.get(token))
                         == quantity_decimal(fill["quantity"])
-                        for token, fill in line["origin"]["open_fills"].items()
+                        for token, fill in earlier_fills.items()
                     )
                 ):
                     values.append(at)
