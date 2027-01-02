@@ -688,20 +688,24 @@ def _open_positions(db, as_of, *, include_unvalued=False):
         # remove the only independent broker valuation. Do not revive that row.
         and (
             decimal(position.get("unrealized_pnl")) is not None
-            or include_unvalued and position.get("attribution_verified") is True
+            or include_unvalued and (
+                position.get("attribution_verified") is True
+                or position.get("product") == "stock"
+                and position.get("take_profit_attempts")
+            )
         )
     }
 
 
-def _position_attempts(db, positions, as_of, *, include_unreconciled_crypto=False):
+def _position_attempts(db, positions, as_of, *, include_unreconciled_reductions=False):
     candidates = defaultdict(list)
     for row in db.execute(
         "SELECT attempts.*, plans.body, plans.created FROM attempts "
         "JOIN plans ON attempts.plan = plans.id"
     ):
-        filled = quantity_decimal(row["filled"]) or Decimal(0)
+        filled = quantity_decimal(row["filled"])
         unreconciled_terminal = (
-            include_unreconciled_crypto
+            include_unreconciled_reductions
             and row["state"] in {"cancelled", "rejected"}
             and row["reconciled"] is None
         )
@@ -722,7 +726,13 @@ def _position_attempts(db, positions, as_of, *, include_unreconciled_crypto=Fals
         if execution is None:
             continue
         _, line = execution
-        if not filled and unreconciled_terminal and line["product"] != "crypto":
+        if not filled and unreconciled_terminal and line["product"] != "crypto" and (
+            line.get("exit_kind") != "trim-third"
+            or (
+                line["product"] == "stock" and row["state"] == "rejected"
+                and filled == 0
+            )
+        ):
             continue
         key = fingerprint([line["account_identity"]] + [
             line[field] for field in (*_POSITION_FIELDS, "multiplier")
@@ -769,6 +779,7 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
     if not database.exists():
         return []
     trades, sources, snapshots = [], {}, {}
+    trimmed_stocks = None
     with read_execution(database) as (db, schema):
         if not has_position_history(schema):
             return []
@@ -776,6 +787,22 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
         for key, candidates in _position_attempts(db, positions, as_of).items():
             position_at, position = positions[key]
             use_crypto = crypto_kelly and position.get("product") == "crypto"
+            stock_trim = (
+                position.get("product") == "stock"
+                and position.get("take_profit_attempts")
+            )
+            if stock_trim:
+                if trimmed_stocks is None:
+                    from .paper_exit import stock_origins
+
+                    trimmed_stocks = {
+                        row["position"]: row
+                        for row in stock_origins(root, as_of, execution=(db, schema))
+                    }
+                origin = trimmed_stocks.get(key, {}).get("origin")
+                if not origin or not origin.get("take_profit_triggered"):
+                    continue
+                candidates = [row for row in candidates if row[0] == origin["attempt"]]
             if use_crypto:
                 if position.get("attribution_verified") is not True:
                     continue
@@ -841,15 +868,20 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
                     shares = attempt["filled"]
                     if (
                         type(shares) is not int or not 0 < shares <= attempt["quantity"]
-                        or decimal(position["quantity"]) != (
+                        or not stock_trim and decimal(position["quantity"]) != (
                             shares if line["direction"] == "long" else -shares
                         )
                     ):
                         continue
-                    entry_price = cost / shares / multiplier
+                    entry_price = decimal(origin["average_entry"]) if stock_trim else (
+                        cost / shares / multiplier
+                    )
                     if average != entry_price:
                         continue
-                    quantity, price = shares, format(entry_price, "f")
+                    quantity = (
+                        int(decimal(position["quantity"])) if stock_trim else shares
+                    )
+                    price = format(entry_price, "f")
                 group, name, code = _opening_label(source, line, evidence_root)
                 if (
                     (groups is not None and group not in groups)
@@ -1008,9 +1040,12 @@ def _gross_held_exits(root, as_of, *, execution=None):
                 if (
                     line["item"] == row["item"] and line.get("action") == "exit-long"
                     and line.get("product") == "stock"
+                    and line.get("exit_kind") != "trim-third"
                 ):
-                    candidates[line["origin"]["report"]].append(row["token"])
-        for reference, tokens in candidates.items():
+                    origin = line["origin"]
+                    round_key = origin["attempt"] if origin.get("prior_exits") else None
+                    candidates[(origin["report"], round_key)].append(row["token"])
+        for (reference, _), tokens in candidates.items():
             try:
                 date, revision, _ = reference.split("/")
                 info = read_json(
@@ -1049,7 +1084,11 @@ def _gross_held_exits(root, as_of, *, execution=None):
                         continue
                     quantity = sum(fill["quantity"] for fill in fills.values())
                     base = sum(decimal(fill["notional"]) for fill in fills.values())
-                    if quantity != line["quantity"] or base <= 0:
+                    reductions = origin.get("prior_exits", {})
+                    closing_quantity = line["quantity"]
+                    if quantity != closing_quantity + sum(
+                        fill["quantity"] for fill in reductions.values()
+                    ) or base <= 0:
                         continue
                     # Legacy frozen origins lack opened_at. The authenticated
                     # held snapshot is independent proof that the verified fills
@@ -1059,7 +1098,7 @@ def _gross_held_exits(root, as_of, *, execution=None):
                         (line["position_key"],),
                     )]
                     opening_at = instant(opening.info["cutoff"])
-                    proven_open = proven_flat = False
+                    opened_snapshot, flat_marks = None, None
                     for position in positions:
                         body = strict_json(position["body"])
                         observed = instant(position["as_of"])
@@ -1073,10 +1112,17 @@ def _gross_held_exits(root, as_of, *, execution=None):
                             and decimal(body["average_entry"]) == base / quantity
                             and not any(body["flat_attempts"].get(token)
                                         for token in fills)):
-                            proven_open = True
+                            if opened_snapshot is None or observed > opened_snapshot[0]:
+                                opened_snapshot = (observed, body["flat_attempts"])
                         if observed == flat_at and decimal(body["quantity"]) == 0:
-                            proven_flat = True
-                    if not proven_open or not proven_flat:
+                            flat_marks = body["flat_attempts"]
+                    if opened_snapshot is None or flat_marks is None:
+                        continue
+                    if reductions and any(
+                        amount != opened_snapshot[1].get(key)
+                        for key, amount in flat_marks.items()
+                        if key not in {*fills, *reductions, token}
+                    ):
                         continue
                     # First complete cumulative receipt fixes proceeds permanently;
                     # partial observations are never added to later totals.
@@ -1089,7 +1135,8 @@ def _gross_held_exits(root, as_of, *, execution=None):
                         if (at is not None and earliest <= at <= as_of
                             and receipt["state"] in {"filled", "cancelled"}
                             and receipt["order_id"] == attempt["order_id"]
-                            and receipt["quantity"] == quantity == receipt["filled"]
+                            and closing_quantity == receipt["quantity"]
+                            == receipt["filled"]
                             and proceeds is not None and proceeds > 0):
                             complete.append((at, proceeds))
                     if not complete:
@@ -1101,6 +1148,9 @@ def _gross_held_exits(root, as_of, *, execution=None):
                     if len(amounts) != 1:
                         continue
                     (proceeds,) = amounts
+                    if reductions:
+                        proceeds += sum(decimal(fill["notional"])
+                                        for fill in reductions.values())
                     key = (scope["identity"], reference, origin["attempt"])
                     snapshot = report_execution(db, schema, opening)
                     verified_fills = [
@@ -1136,6 +1186,10 @@ def _gross_held_exits(root, as_of, *, execution=None):
                             "instrument_id": line["instrument_id"],
                             "market": line["market"], "product": line["product"],
                             "quantity": quantity, "exit_attempt": token,
+                            **(
+                                {"exit_quantity": closing_quantity}
+                                if reductions else {}
+                            ),
                             "signal": line["signal"],
                         },
                     }
@@ -1164,11 +1218,13 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
             rounds = _gross_held_exits(root, as_of, execution=(db, schema)) or []
             crypto_rows = defaultdict(list)
             for row in frozen:
-                if row.get("state") not in {"due", "pending"}:
+                if (
+                    row.get("state") not in {"due", "pending"}
+                    or row.get("exit_kind") == "trim-third"
+                ):
                     continue
                 if row.get("product") == "crypto":
-                    if row.get("exit_kind") != "trim-third":
-                        crypto_rows[row["position"]].append(row)
+                    crypto_rows[row["position"]].append(row)
                     continue
                 matches = []
                 for trade in rounds:
@@ -1207,6 +1263,13 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                         continue
                     before, now = held[0], latest[0]
                     fills = origin["open_fills"]
+                    reductions = origin.get("prior_exits", {})
+                    closing = execution.get("exit_quantity", execution["quantity"])
+                    observed = before.get("observed_attempts", {})
+                    sold = sum(
+                        observed.get(token, 0)
+                        for token in (*reductions, execution["exit_attempt"])
+                    ) if reductions else 0
                     if (
                         any(
                             body.get("attribution_verified") is not True
@@ -1218,7 +1281,8 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                             or body.get("currency") != trade["currency"]
                             for body in (before, now)
                         )
-                        or decimal(before.get("quantity")) != execution["quantity"]
+                        or decimal(before.get("quantity"))
+                        != execution["quantity"] - sold
                         or decimal(before.get("average_entry"))
                         != trade["base"] / execution["quantity"]
                         or any(
@@ -1227,15 +1291,17 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                         )
                         or decimal(now.get("quantity")) != 0
                         or now.get("flat_attempts", {}).get(execution["exit_attempt"])
-                        != execution["quantity"]
+                        != closing
                         or any(
                             now.get("flat_attempts", {}).get(token) != fill["quantity"]
-                            for token, fill in fills.items()
+                            for token, fill in (fills | reductions).items()
                         )
                         or any(
                             amount > before.get("flat_attempts", {}).get(token, 0)
                             for token, amount in now.get("flat_attempts", {}).items()
-                            if token not in {*fills, execution["exit_attempt"]}
+                            if token not in {
+                                *fills, *reductions, execution["exit_attempt"],
+                            }
                         )
                     ):
                         continue
@@ -1244,7 +1310,7 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                             "exit_attempt": execution["exit_attempt"],
                             "state": "filled",
                             "closed_at": trade["closed_at"],
-                            "filled": execution["quantity"],
+                            "filled": closing,
                             "remaining": 0,
                             "labels": execution["signal"].split("、"),
                         }
@@ -1574,7 +1640,8 @@ def standalone_completed_exits(root, report_day, as_of, *, execution=None):
                     continue
                 exec_info = trade["execution"]
                 origin = exec_info["origin"]
-                fills = origin["open_fills"]
+                fills = origin["open_fills"] | origin.get("prior_exits", {})
+                closing = exec_info.get("exit_quantity", exec_info["quantity"])
                 observations = []
                 for position in db.execute(
                     "SELECT as_of, body FROM position_history WHERE identity=?",
@@ -1603,7 +1670,7 @@ def standalone_completed_exits(root, report_day, as_of, *, execution=None):
                     or now_pos.get("currency") != trade["currency"]
                     or decimal(now_pos.get("quantity")) != 0
                     or now_pos.get("flat_attempts", {}).get(exec_info["exit_attempt"])
-                    != exec_info["quantity"]
+                    != closing
                     or any(
                         now_pos.get("flat_attempts", {}).get(token) != fill["quantity"]
                         for token, fill in fills.items()
@@ -1615,11 +1682,11 @@ def standalone_completed_exits(root, report_day, as_of, *, execution=None):
                     "market": exec_info["market"],
                     "product": exec_info["product"],
                     "currency": trade["currency"],
-                    "quantity": exec_info["quantity"],
+                    "quantity": closing,
                     "exit_attempt": exec_info["exit_attempt"],
                     "state": "filled",
                     "closed_at": trade["closed_at"],
-                    "filled": exec_info["quantity"],
+                    "filled": closing,
                     "remaining": 0,
                     "labels": exec_info["signal"].split("、"),
                 })

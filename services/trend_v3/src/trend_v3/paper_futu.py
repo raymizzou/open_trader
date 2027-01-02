@@ -688,13 +688,18 @@ class FutuPaperBroker:
         (row,) = matches
         position = self.position(row, account)
         available = integer(row.get("can_sell_qty"))
+        expected = line.get("position_quantity", line["quantity"])
         if (
             row.get("trd_env", SIMULATE) != SIMULATE
             or position["currency"] != currency
-            or position["quantity"] != line["quantity"]
-            or decimal(position["average_entry"])
-            != decimal(line["origin"]["average_entry"])
-            or available is None or available != line["quantity"]
+            or position["quantity"] != expected
+            or (
+                not (line["origin"].get("prior_exits")
+                     and line["origin"].get("take_profit_triggered"))
+                and decimal(position["average_entry"])
+                != decimal(line["origin"]["average_entry"])
+            )
+            or available is None or available != expected
             or row.get("position_side", "LONG") != "LONG"
         ):
             return None, "exit_inventory_unverified"
@@ -702,6 +707,11 @@ class FutuPaperBroker:
         if any(
             order.get("order_status") not in TERMINAL
             and order.get("code") in {None, "", code}
+            and not (
+                "exit_kind" in line and order.get("code") == code
+                and order.get("order_status") == "SUBMIT_FAILED"
+                and integer(order.get("dealt_qty")) == 0
+            )
             for order in orders
         ):
             return None, "exit_order_pending"
@@ -820,7 +830,8 @@ class FutuPaperBroker:
                 "id": found, "state": "unknown",
                 "reason": futu_reason(row.get("last_err_msg")),
             }
-        if proportional and status in {"FAILED", "SUBMIT_FAILED"}:
+        if ((proportional or line.get("exit_kind") == "trim-third")
+                and status in {"FAILED", "SUBMIT_FAILED"}):
             if filled != 0:
                 return None
             state = "rejected"

@@ -4,6 +4,7 @@ import base64
 import json
 import sys
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
@@ -43,6 +44,11 @@ QUANTITY = 2000
 MIXED_OPEN_DAY, CN_ONLY_DAY, HK_ONLY_DAY = "2026-12-31", "2027-01-04", "2027-01-05"
 EVENING_EXIT_DAY = "2027-01-06"
 MIXED_CN, MIXED_HK = "SH.699998", "HK.09990"
+SMALL_CN = "SH.699997"
+MANUAL_CN = "SH.699996"
+# The offline broker accepts synthetic sessions on these fixture days.
+# The collector still verifies both report days against the same real calendar data day.
+FIRST_TRIM_DAY, SAME_DATA_DAY = "2027-01-02", "2027-01-03"
 
 
 class StockSDK(FakeSDK):
@@ -52,6 +58,9 @@ class StockSDK(FakeSDK):
         super().__init__(clock)
         self.sellable = True
         self.prices = {}
+        self.trim_fixture = False
+        self.lots = {}
+        self.manual_flat = set()
 
     def request_trading_days(self, *, code, start, end):
         tomorrow = (self.clock().date() + timedelta(days=1)).isoformat()
@@ -65,6 +74,16 @@ class StockSDK(FakeSDK):
         if self.clock().time() < time(9, 30):
             row["update_time"] = self.prior_close
         row["last_price"] = self.prices.get(row["code"], "10")
+        if row["code"] in self.lots:
+            row["lot_size"] = self.lots[row["code"]]
+        return result, [row]
+
+    def get_stock_basicinfo(self, *, market, stock_type, code_list):
+        result, [row] = super().get_stock_basicinfo(
+            market=market, stock_type=stock_type, code_list=code_list,
+        )
+        if row["code"] in self.lots:
+            row["lot_size"] = self.lots[row["code"]]
         return result, [row]
 
     def get_market_state(self, *, code_list):
@@ -77,17 +96,24 @@ class StockSDK(FakeSDK):
 
     def position_list_query(self, *, code=None, **params):
         quantities = {}
+        entry_prices, sold = {}, set()
         for order in self.order_list_query(code=code, **params)[1]:
             sign = 1 if order["trd_side"] == "BUY" else -1
             symbol = order["code"]
             quantities[symbol] = quantities.get(symbol, 0) + sign * order["dealt_qty"]
+            if self.trim_fixture and order["dealt_qty"]:
+                if sign > 0:
+                    entry_prices[symbol] = order["dealt_avg_price"]
+                else:
+                    sold.add(symbol)
         return 0, [
             {"acc_id": self.account, "code": symbol, "currency": self.currency, "qty": quantity,
              "can_sell_qty": quantity if self.sellable else 0,
-             "nominal_price": self.prices.get(symbol, "10"), "cost_price": "10",
+             "nominal_price": self.prices.get(symbol, "10"),
+             "cost_price": "19" if symbol in sold else entry_prices.get(symbol, "10"),
              "cost_price_valid": True, "position_side": "LONG",
              "market_val": str(quantity * 10), "unrealized_pl": "0"}
-            for symbol, quantity in quantities.items() if quantity
+            for symbol, quantity in quantities.items() if quantity and symbol not in self.manual_flat
         ]
 
     def place_order(self, **order):
@@ -96,7 +122,10 @@ class StockSDK(FakeSDK):
             _, [position] = self.position_list_query(
                 code=order["code"], acc_id=order["acc_id"], trd_env=order["trd_env"],
             )
-            assert position["can_sell_qty"] == order["qty"], "unexpected sale quantity"
+            if self.trim_fixture:
+                assert 0 < order["qty"] <= position["can_sell_qty"], order
+            else:
+                assert position["can_sell_qty"] == order["qty"], "unexpected sale quantity"
         result, [filled] = super().place_order(**order)
         filled["dealt_avg_price"] = self.prices.get(order["code"], "10")
         if order["trd_side"] == "SELL" and self.clock().time() < time(9, 30):
@@ -486,7 +515,7 @@ def play(saved, pin, output):
         print(json.dumps({"complete": True}), file=stream, flush=True)
 
 
-def play_hk(saved, pin, output):
+def play_hk(saved, pin, output, *, trim=False):
     """Open two long stocks, miss one market at a time, then close the HK round."""
     home = Path.home()
     config_path = home / CONFIG
@@ -522,6 +551,11 @@ def play_hk(saved, pin, output):
     sdk = MixedStockSDK("mixed", clock)
     cn = sdk.adapters["CN"] = StockSDK(clock)
     hk = sdk.adapters["HK"] = HKStockSDK(clock, database)
+    if trim:
+        cn.trim_fixture = hk.trim_fixture = True
+        cn.prices.update({MIXED_CN: "22", SMALL_CN: "80", MANUAL_CN: "65"})
+        hk.prices[MIXED_HK] = "30"
+        hk.lots[MIXED_HK] = 200
     config = ApprovalConfig(
         home, release_pin=pin, external_base_url="https://reports.example.invalid",
         allowed_feishu_open_ids=(OPERATOR,),
@@ -574,8 +608,9 @@ def play_hk(saved, pin, output):
     def capture_detail(inbox, command, market, code, basis, close, labels):
         exchange, search = code.split(".")
         at = now.isoformat()
-        frame = inbox / f"{market}-detail.png"
-        frame.write_bytes(placeholder_png(f"{market}-{at}"))
+        frame_key = code if trim else market
+        frame = inbox / f"{frame_key}-detail.png"
+        frame.write_bytes(placeholder_png(f"{frame_key}-{at}"))
         digest = sha256(frame.read_bytes()).hexdigest()
         [image] = command("capture-frames", {"records": [{
             "path": frame.name, "sha256": digest, "observed_at": at,
@@ -614,6 +649,12 @@ def play_hk(saved, pin, output):
             if symbol := replacements.get(entry["group"]):
                 [member] = entry["payload"]["members"]
                 member["instrument_id"] = symbol
+                if trim and symbol == "699998.SH":
+                    entry["payload"]["members"].extend([
+                        member | {"instrument_id": "699997.SH", "name": "构造小仓"},
+                        member | {"instrument_id": "699996.SH", "name": "构造手动平仓"},
+                    ])
+                    entry["payload"]["member_count"] = 3
             now = datetime.fromisoformat(entry["observed_at"])
             slot = now.replace(minute=0, second=0, microsecond=0)
             status = replay_submission(entry, None, inbox, now, slot, command,
@@ -622,6 +663,206 @@ def play_hk(saved, pin, output):
         now = datetime.fromisoformat(f"{MIXED_OPEN_DAY}T09:32:00+08:00")
         publish(MIXED_OPEN_DAY, owner)
         maintenance_tick(supervisor)
+        if trim:
+            from trend_v3.kelly_report import _gross_held_exits
+
+            approvals = card_buttons(feishu, supervisor.service.inspect_report(MIXED_OPEN_DAY))
+            for code in (MIXED_CN, SMALL_CN, MIXED_HK, MANUAL_CN):
+                assert callback(approvals[code, "approve"])["type"] == "info"
+            maintenance_tick(supervisor)
+            assert {(order["code"], order["trd_side"], order["qty"]) for order in sdk.orders} == {
+                (MIXED_CN, "BUY", 900), (SMALL_CN, "BUY", 200), (MIXED_HK, "BUY", 600),
+                (MANUAL_CN, "BUY", 300),
+            }, sdk.orders
+            assert watch_codes() == {MIXED_CN, SMALL_CN, MIXED_HK, MANUAL_CN}
+            check(MIXED_OPEN_DAY, "trim-fixture-opened")
+
+            def edition(day, readings, *, context=None, minute=5):
+                nonlocal now
+                now = datetime.fromisoformat(f"{day}T08:{minute:02d}:00+08:00") if context is None else (
+                    now.replace(minute=minute)
+                )
+                owner, inbox, command = context or capture_day(home, day, clock)
+                if context is None:
+                    capture_close_board(inbox, command, readings[0][2])
+                    targets = command("held-watch")["targets"]
+                    assert {
+                        (market, code.split(".")[1], basis)
+                        for market, code, basis, _, _ in readings
+                    } <= {(row["market"], row["search"], row["data_date"]) for row in targets}
+                for market, code, basis, close, labels in readings:
+                    capture_detail(inbox, command, market, code, basis, close, labels)
+                report = publish(day, owner)
+                maintenance_tick(supervisor)
+                return report, (owner, inbox, command)
+
+            def assert_sales(expected):
+                orders = sale_orders()
+                assert sorted(
+                    ((o["code"], o["qty"]) for o in orders), key=lambda order: order[0],
+                ) == sorted(expected, key=lambda order: order[0]), orders
+
+            def reader(day):
+                return Parser((reports / f"{day}.html").read_text()).root
+
+            def check_kelly(day, count, ratio=None, *, name="老登资产代表"):
+                dom = reader(day)
+                [group] = [row for row in dom.all("tr", "kelly-group-row")
+                           if row.all("summary")[0].text().strip() == name]
+                cells = [cell.text() for cell in group.all("td")][:4]
+                assert cells[:2] == [count, count], cells
+                if ratio is not None:
+                    assert cells[2:] == ["100.00%", ratio], cells
+
+            def check_stock_rounds(expected):
+                samples = _gross_held_exits(root, now)
+                assert len(samples) == len(expected), samples
+                assert {
+                    row["code"]: (row["quantity"], row["base"], row["net"])
+                    for row in samples
+                } == expected, samples
+
+            first = [
+                (market, code, MIXED_OPEN_DAY, close, ["开香槟"])
+                for market, code, close in (
+                    ("CN", MIXED_CN, "15:00:00"), ("CN", SMALL_CN, "15:00:00"),
+                    ("CN", MANUAL_CN, "15:00:00"),
+                    ("HK", MIXED_HK, "12:10:00"),
+                )
+            ]
+            cn.prior_close = f"{MIXED_OPEN_DAY} 15:00:00"
+            hk.prior_close = f"{MIXED_OPEN_DAY} 12:10:00"
+            first_signals = [row for row in first if row[1] != SMALL_CN]
+            small_signal = [row for row in first if row[1] == SMALL_CN]
+            report, context = edition(FIRST_TRIM_DAY, first_signals)
+            assert {row["code"]: row["state"] for row in report.selection["held_exits"]["rows"]} == {
+                MIXED_CN: "due", MIXED_HK: "due", SMALL_CN: "pending", MANUAL_CN: "due",
+            }
+            inspection = supervisor.service.inspect_report(FIRST_TRIM_DAY)
+            buttons = card_buttons(feishu, inspection)
+            assert set(buttons) == {(code, action) for code in (MIXED_CN, MIXED_HK, MANUAL_CN)
+                                    for action in ("approve", "deny")}
+            assert_sales([])
+            now = now.replace(hour=9, minute=32)
+            cn.prices[MIXED_CN], hk.prices[MIXED_HK] = "25", "32"
+            for code, quantity in ((MIXED_CN, 300), (MIXED_HK, 200), (MANUAL_CN, 100)):
+                button = buttons[code, "approve"]
+                assert "1/3 止盈（平多）" in button[2] and f"数量 {quantity} 股" in button[2]
+                assert callback(button)["type"] == "info"
+            maintenance_tick(supervisor)
+            expected = [(MIXED_CN, 300), (MIXED_HK, 200), (MANUAL_CN, 100)]
+            assert_sales(expected)
+            check_kelly(FIRST_TRIM_DAY, "0")
+            [cells] = [cells for cells in holding_rows(reader(FIRST_TRIM_DAY))
+                       if cells[0].text().strip() == MIXED_CN.split(".")[1]]
+            assert [cell.text().strip() for cell in cells[1:]] == [
+                "600 股", "¥22.00", "+¥1,800.00",
+            ], [cell.text() for cell in cells]
+            assert any(
+                "构造A股" in row.text() and "600 股" in row.text() and "均价 ¥22" in row.text()
+                for row in reader(FIRST_TRIM_DAY).all("tr", "kelly-order-row")
+            )
+            assert any("已止盈 1/3" in row.text() for row in exit_rows(reader(FIRST_TRIM_DAY)))
+            for code in (MIXED_CN, MIXED_HK):
+                callback(buttons[code, "approve"])
+            supervisor = supervisor_for_stock()
+            reduced, _ = edition(FIRST_TRIM_DAY, small_signal, context=context, minute=35)
+            assert callback(buttons[MIXED_CN, "approve"])["type"] == "error"
+            inspection = supervisor.service.inspect_report(FIRST_TRIM_DAY)
+            [small] = [row for row in reduced.selection["held_exits"]["rows"]
+                       if row["code"] == SMALL_CN]
+            assert small["exit_kind"] == "full-close"
+            small_button = card_buttons(feishu, inspection)[SMALL_CN, "approve"]
+            assert all(text in small_button[2] for text in ("股票平多", "开香槟", "数量 200 股"))
+            assert any(
+                SMALL_CN in row.text() and "开香槟" in row.text() and "待平多" in row.text()
+                for row in exit_rows(reader(FIRST_TRIM_DAY))
+            )
+            assert_sales(expected)
+            cn.prices[SMALL_CN] = "88"
+            assert callback(small_button)["type"] == "info"
+            expected.append((SMALL_CN, 200))
+            maintenance_tick(supervisor)
+            assert_sales(expected)
+            assert watch_codes() == {MIXED_CN, MIXED_HK, MANUAL_CN}
+            rounds = {SMALL_CN: (200, Decimal("16000"), Decimal("1600"))}
+            check_stock_rounds(rounds)
+            check_kelly(FIRST_TRIM_DAY, "1", "10.00%")
+            check(FIRST_TRIM_DAY, "stock-trims-filled")
+
+            same_report, _ = edition(SAME_DATA_DAY, first_signals)
+            assert {
+                row["proof"]["data_date"] for row in same_report.selection["held_exits"]["rows"]
+            } == {MIXED_OPEN_DAY}
+            assert {
+                row["code"]: row["state"] for row in same_report.selection["held_exits"]["rows"]
+            } == {MIXED_CN: "clear", MIXED_HK: "clear", MANUAL_CN: "clear"}
+            assert not any(
+                item.get("approve_token")
+                for item in supervisor.service.inspect_report(SAME_DATA_DAY)["items"]
+            )
+            assert_sales(expected)
+            check(SAME_DATA_DAY, "same-data-day")
+
+            cn.prior_close = f"{CN_ONLY_DAY} 15:00:00"
+            hk.prior_close = f"{CN_ONLY_DAY} 16:10:00"
+            second = [
+                ("CN", MIXED_CN, CN_ONLY_DAY, "15:00:00", ["开香槟"]),
+                ("HK", MIXED_HK, CN_ONLY_DAY, "16:10:00", ["开香槟"]),
+            ]
+            next_report, _ = edition(HK_ONLY_DAY, second)
+            [hk_close] = [row for row in next_report.selection["held_exits"]["rows"]
+                          if row["code"] == MIXED_HK]
+            assert (hk_close["exit_kind"], Decimal(hk_close["quantity"])) == ("full-close", 400)
+            second_buttons = card_buttons(feishu, supervisor.service.inspect_report(HK_ONLY_DAY))
+            now = now.replace(hour=9, minute=32)
+            cn.prices[MIXED_CN] = "20"
+            hk.prices[MIXED_HK] = "33"
+            assert callback(second_buttons[MIXED_CN, "approve"])["type"] == "info"
+            assert callback(second_buttons[MIXED_HK, "approve"])["type"] == "info"
+            expected.extend([(MIXED_CN, 200), (MIXED_HK, 400)])
+            maintenance_tick(supervisor)
+            assert_sales(expected)
+            rounds[MIXED_HK] = (600, Decimal("18000"), Decimal("1600"))
+            check_stock_rounds(rounds)
+            check_kelly(HK_ONLY_DAY, "1", "8.89%", name="港股科技")
+            check_kelly(HK_ONLY_DAY, "1", "10.00%")
+            check(HK_ONLY_DAY, "second-trim-and-small-remainder-flat")
+
+            cn.prior_close = f"{HK_ONLY_DAY} 15:00:00"
+            final = [("CN", MIXED_CN, HK_ONLY_DAY, "15:00:00", ["开香槟", "右侧结束"])]
+            _, context = edition(EVENING_EXIT_DAY, final)
+            buttons = card_buttons(feishu, supervisor.service.inspect_report(EVENING_EXIT_DAY))
+            now = now.replace(hour=9, minute=32)
+            cn.prices[MIXED_CN] = "28"
+            assert callback(buttons[MIXED_CN, "approve"])["type"] == "info"
+            expected.append((MIXED_CN, 400))
+            maintenance_tick(supervisor)
+            assert_sales(expected)
+            assert watch_codes() == {MANUAL_CN}
+            rounds[MIXED_CN] = (900, Decimal("19800"), Decimal("2900"))
+            check_stock_rounds(rounds)
+            check_kelly(EVENING_EXIT_DAY, "2", "12.32%")
+            confirmation = [("CN", MANUAL_CN, HK_ONLY_DAY, "15:00:00", [])]
+            revised, _ = edition(EVENING_EXIT_DAY, confirmation, context=context, minute=35)
+            assert not any(row["code"] == MIXED_CN for row in revised.selection["held_exits"]["rows"])
+            [completed] = [row.text() for row in exit_rows(reader(EVENING_EXIT_DAY))
+                           if MIXED_CN in row.text()]
+            assert "已平仓" in completed and "卖出 400 股" in completed, completed
+            assert_sales(expected)
+            assert any(
+                "构造A股" in row.text() and "14.65%" in row.text()
+                for row in reader(EVENING_EXIT_DAY).all("tr", "kelly-order-row")
+            )
+            cn.manual_flat.add(MANUAL_CN)
+            now = now.replace(minute=36)
+            supervisor._refresh_positions("futu", EVENING_EXIT_DAY, now)
+            maintenance_tick(supervisor)
+            assert watch_codes() == set()
+            check_stock_rounds(rounds)
+            check(EVENING_EXIT_DAY, "stock-flat-one-kelly-round")
+            print(json.dumps({"complete": True}), file=stream, flush=True)
+            return
         for code in (MIXED_CN, MIXED_HK):
             buttons = card_buttons(feishu, supervisor.service.inspect_report(MIXED_OPEN_DAY))
             assert callback(buttons[code, "approve"])["type"] == "info"

@@ -1944,9 +1944,11 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
         assert item["is_exit"] and item["position_quantity"] == position
         assert item["group_name"] and "开香槟" in item["exit_trigger"]
         if trim_qty is None:
-            assert item["state"] == "blocked"
-            assert "碎单保护" in item["reason_text"]
-            assert "approve_token" not in item and not binance_writes(opened.http)
+            assert (item["state"], item["direction_label"], item["quantity"]) == (
+                "actionable", "平多（全平）", position,
+            )
+            assert item["approve_token"] and item["deny_token"]
+            assert not binance_writes(opened.http)
             continue
         assert (item["direction_label"], item["quantity"]) == (
             "1/3 止盈（平多）",

@@ -253,7 +253,10 @@ For the first installation of Publisher, use the idle window after 15:00 work
 settles and before the 16:00 Taipei opener. The scheduled tab collects frames and
 observations. Publisher owns scheduled publication. Scheduled collection reads
 official detail pages for automatic crypto, A-share stock and Hong Kong stock
-holdings. Submit each instrument separately and continue after a rejected
+holdings. A-share and Hong Kong stock longs with a verified 「开香槟」 and no
+full-close signal produce a one-third take-profit item for approval. Round
+the order down to whole lots and retain the remaining shares under the same
+opening. Holdings below three lots produce a full-close item for approval. Submit each instrument separately and continue after a rejected
 observation. The login and security stop rules still apply. Verified observations
 participate in publication comparisons. US stocks and inverse ETF holdings
 remain pending.

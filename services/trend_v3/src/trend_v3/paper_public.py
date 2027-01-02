@@ -585,7 +585,7 @@ def render_exits(rows, *, modern=True):
         ):
             continue
         crypto = row.get("product") == "crypto"
-        trim = crypto and row.get("exit_kind") == "trim-third"
+        trim = row.get("exit_kind") == "trim-third"
         short = crypto and (
             row.get("action") == "exit-short" or row.get("direction") == "short"
         )
@@ -601,6 +601,8 @@ def render_exits(rows, *, modern=True):
                 "当期温度离开右侧",
                 "当期温度离开左侧",
             )
+        else:
+            allowed_reasons += ("开香槟",)
         reasons = (
             [tag for tag in allowed_reasons if tag in labels]
             if isinstance(labels, list)
@@ -617,7 +619,7 @@ def render_exits(rows, *, modern=True):
             and holding_number(row.get("remaining")) == 0
         )
         label = "已平仓" if closed else states[state]
-        if crypto and state == "due":
+        if (crypto or trim) and state == "due":
             label = "待止盈 1/3" if trim else "待平空" if short else "待平多"
         elif trim and state == "filled":
             label = "已止盈 1/3"
@@ -631,7 +633,7 @@ def render_exits(rows, *, modern=True):
         if reason := pending_exit_reason(row.get("reason")):
             details.append(reason)
         quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
-        if state == "due" and crypto:
+        if state == "due" and (crypto or trim):
             inventory = (
                 "sellable" if row.get("sellable") is not None else "position_quantity"
             )
@@ -644,7 +646,7 @@ def render_exits(rows, *, modern=True):
                 ("filled", "买入" if short else "卖出"),
                 ("remaining", "剩余"),
             )
-        if crypto and state == "filled" and trim:
+        if state == "filled" and trim:
             quantities = (("filled", "已成交"),)
         unit = _crypto_unit(code, row.get("currency")) if crypto else "股"
         for field, caption in quantities:

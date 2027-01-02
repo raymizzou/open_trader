@@ -240,9 +240,15 @@ def late_deadline(line, at):
 
 def card_line_key(line):
     if line.get("action") in EXIT_ACTIONS:
+        kind = line.get("exit_kind")
+        if line.get("product") != "crypto" and kind == "trim-third":
+            return [
+                line["position_key"], line["origin"]["attempt"],
+                kind, line["signal_date"],
+            ]
         return [
             line["position_key"], line["origin"]["attempt"],
-            line.get("exit_kind", line["action"]),
+            kind if line.get("product") == "crypto" and kind else line["action"],
         ]
     return [line["economic_instrument"], line["direction"], line["session_date"]]
 
@@ -686,7 +692,10 @@ class PaperEntry:
                         row = row | {"state": "clear"}
                     elif line is not None and same_round_available(store, line):
                         lines.append(line)
-                        if row.get("product") == "crypto":
+                        if (
+                            row.get("product") == "crypto"
+                            or line.get("exit_kind") == "trim-third"
+                        ):
                             row = row | {"order_quantity": line["quantity"]}
                     else:
                         row = row | {"state": "pending"}
@@ -2235,7 +2244,7 @@ class PaperEntry:
             self.restore_order_scope(plan, line)
             available, reason = self.broker.exit_inventory(line)
             if (
-                line.get("product") == "crypto"
+                (line.get("product") == "crypto" or "position_quantity" in line)
                 and reason is None
                 and (
                     quantity_decimal(available)
@@ -3020,6 +3029,7 @@ class PaperEntry:
             }
             if observed_quantity is not None:
                 body["observed_quantity"] = str(observed_quantity)
+            stock_trim = line["product"] == "stock" and bool(take_profit_tokens)
             if actual == 0:
                 # An empty snapshot can precede a new fill reaching account balances.
                 exact_crypto_flat = line["product"] == "crypto" and (
@@ -3053,7 +3063,10 @@ class PaperEntry:
                 body["average_entry"] = str(average) if average is not None else None
                 broker_average = decimal(position.get("average_entry"))
                 pnl = None
-                if average is not None and broker_average is not None:
+                if (
+                    not stock_trim
+                    and average is not None and broker_average is not None
+                ):
                     if not _average_entry_matches(average, broker_average, line):
                         # Equal quantity cannot establish attribution when the
                         # verified cost contradicts the V3 fill ledger.
@@ -3080,6 +3093,10 @@ class PaperEntry:
                     body["take_profit_triggered"] = True
                     body["take_profit_attempts"] = take_profit_tokens
                 body.pop("observed_quantity", None)
+            elif stock_trim and actual is not None and actual > 0:
+                body.update(
+                    quantity=str(actual), take_profit_attempts=take_profit_tokens,
+                )
             elif actual is None and old:
                 body.update(
                     quantity=old.get("quantity")
@@ -3087,6 +3104,8 @@ class PaperEntry:
                     else None,
                     average_entry=old.get("average_entry"),
                 )
+                if stock_trim:
+                    body["take_profit_attempts"] = take_profit_tokens
             updates[key] = body
         with transaction(self.database) as store:
             for key, body in updates.items():

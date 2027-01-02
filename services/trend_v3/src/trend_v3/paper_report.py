@@ -491,8 +491,8 @@ def stored_status(
 
             matches = completed_held_exits(root, selection, now, execution=execution)
             for row in status.get("held_exits", []):
-                if row.get("product") == "crypto" and (
-                    row.get("exit_kind") == "trim-third" or row.get("state") == "filled"
+                if row.get("exit_kind") == "trim-third" or (
+                    row.get("product") == "crypto" and row.get("state") == "filled"
                 ):
                     continue
                 candidates = [
@@ -783,7 +783,10 @@ def with_exit_results(root, info, rows, now, *, crypto_kelly=True):
                 if exact:
                     primary[code].append(record)
             for row in rows:
-                if row.get("state") != "filled":
+                if row.get("state") != "filled" or (
+                    row.get("product") != "crypto"
+                    and row.get("exit_kind") == "trim-third"
+                ):
                     continue
                 code = row["code"]
                 if "exit_attempt" in row:
